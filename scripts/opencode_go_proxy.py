@@ -271,10 +271,13 @@ def stream_gemini(upstream_resp, model: str, wfile, schemas=None):
     calls = {}
     finish = "STOP"
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    for raw in upstream_resp.iter_lines(decode_unicode=True):
-        if not raw or not raw.startswith("data:"):
+    for raw in upstream_resp.iter_lines(decode_unicode=False):
+        if not raw:
             continue
-        data = raw[5:].strip()
+        line = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else raw
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
         if data == "[DONE]":
             break
         try:
@@ -393,6 +396,32 @@ class Proxy(BaseHTTPRequestHandler):
 
         return self._json(404, {"error": {"code": 404, "message": "unknown path"}})
 
+    def _openai_passthrough(self, body: bytes):
+        """Raw OpenAI-compatible passthrough (SSE or JSON), always UTF-8 safe."""
+        headers = self._headers()
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        accepts_sse = "text/event-stream" in (self.headers.get("Accept") or "")
+        if accepts_sse:
+            headers["Accept"] = "text/event-stream"
+        try:
+            r = requests.post(UPSTREAM + "/chat/completions", data=body, headers=headers,
+                              stream=accepts_sse, timeout=600)
+        except Exception as e:
+            return self._json(502, {"error": {"message": str(e)}})
+        if not accepts_sse:
+            return self._json(r.status_code, json.loads(r.content.decode("utf-8", "replace")))
+        self.send_response(r.status_code)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        try:
+            for raw in r.iter_lines(decode_unicode=False):
+                if raw:
+                    chunk_write(self.wfile, raw + b"\n\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.wfile.write(b"0\r\n\r\n")
+
     def _gemini_call(self, model: str, method: str, body: bytes):
         try:
             req = json.loads(body or b"{}")
@@ -413,12 +442,13 @@ class Proxy(BaseHTTPRequestHandler):
             payload["stream"] = True
 
         headers = self._headers()
+        headers["Content-Type"] = "application/json; charset=utf-8"
         if streaming:
             headers["Accept"] = "text/event-stream"
         try:
             r = requests.post(UPSTREAM + ("/chat/completions"),
-                              data=json.dumps(payload), headers=headers,
-                              stream=streaming, timeout=600)
+                              data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                              headers=headers, stream=streaming, timeout=600)
         except Exception as e:
             return self._json(502, {"error": {"code": 502, "message": str(e)}})
 
@@ -440,7 +470,8 @@ class Proxy(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             return
         try:
-            return self._json(200, openai_to_gemini(r.json(), payload["model"], schemas))
+            return self._json(200, openai_to_gemini(
+                json.loads(r.content.decode("utf-8", "replace")), payload["model"], schemas))
         except Exception as e:
             return self._json(502, {"error": {"code": 502, "message": str(e)}})
 

@@ -87,6 +87,29 @@ class TestGeminiAdapter(unittest.TestCase):
         out = proxy._coerce({"WaitMsBeforeAsync": "5000", "IsDaemon": "false", "Ratio": "0.5"}, schema)
         self.assertEqual(out, {"WaitMsBeforeAsync": 5000, "IsDaemon": False, "Ratio": 0.5})
 
+    def test_stream_utf8_decoding(self):
+        """SSE bytes must be decoded as UTF-8, never ISO-8859-1 (no 'prÃ¼fe')."""
+        class FakeUpstream:
+            encoding = None
+
+            def iter_lines(self, decode_unicode=False):
+                for payload in (
+                    'data: {"choices":[{"delta":{"content":"Prüfe die Größe"}}]}',
+                    "data: [DONE]",
+                ):
+                    yield payload.encode("utf-8")
+
+        class FakeWFile:
+            def __init__(self): self.buf = b""
+            def write(self, b): self.buf += b
+            def flush(self): pass
+
+        w = FakeWFile()
+        proxy.stream_gemini(FakeUpstream(), "m", w, {})
+        text = w.buf.decode("utf-8", "replace")
+        self.assertIn("Prüfe die Größe", text)
+        self.assertNotIn("Ã", text)
+
     def test_models_endpoint_payload(self):
         # the model name agy validates against customModelsConfig
         self.assertEqual(proxy.FALLBACK_MODEL, "deepseek-v4.1-flash")
