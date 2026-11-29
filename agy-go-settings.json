@@ -1,0 +1,24 @@
+{
+  "modelProvider": "gemini",
+  "model": "deepseek-v4.1-flash",
+  "customModelsConfig": {
+    "customModels": {
+      "deepseek-v4.1-flash": {
+        "modelId": "deepseek-v4.1-flash",
+        "modelName": "gemini-api://deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash 1017",
+        "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+        "maxTokens": 1000000,
+        "modelFeatures": {
+          "supportsImages": false,
+          "supportsVideo": false,
+          "supportsPdf": true,
+          "supportsAudio": false,
+          "supportsToolCalls": true,
+          "supportsThinking": false,
+          "zeroShotCapable": true
+        }
+      }
+    }
+  }
+}

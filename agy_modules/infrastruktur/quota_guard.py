@@ -1287,6 +1287,12 @@ class MultiAccountManager:
                 try:
                     idx = int(key)
                     if 0 <= idx < len(self.accounts):
+                        # Never apply persisted state to a different account that
+                        # happens to sit on the same index (accounts.json ordering
+                        # changes, e.g. after adding a provider slot).
+                        persisted_name = str(val.get("name") or "")
+                        if persisted_name and persisted_name != self.accounts[idx].name:
+                            continue
                         ex_until = float(val.get("exhausted_until", 0.0))
                         disk_tokens = int(val.get("recent_tokens", 0))
                         disk_last_used = float(val.get("last_used_ts", 0.0))
@@ -3094,8 +3100,19 @@ def _handle_quota_event_smart(
     guard.last_quota_trigger_ts = now
     guard.last_quota_duration = duration
 
-    # 1. Mark current account exhausted
-    account_manager.mark_exhausted(current_account_index, duration, source_ts)
+    # 1. Mark current account exhausted — except a Go gateway whose own usage
+    #    still shows allowance (then it was a provider-side error, not exhaustion)
+    skip_mark = False
+    cur_acc = (
+        account_manager.accounts[current_account_index]
+        if 0 <= current_account_index < len(account_manager.accounts) else None
+    )
+    if cur_acc is not None and cur_acc.is_opencode_go():
+        rt = cur_acc.fetch_realtime_quota()
+        if rt and rt.get("pct", 0.0) > 0.0:
+            skip_mark = True
+    if not skip_mark:
+        account_manager.mark_exhausted(current_account_index, duration, source_ts)
 
     # 2. Select the account with the MOST remaining quota
     best_index, wait_needed, reason = account_manager.select_best_account(exclude_index=current_account_index)

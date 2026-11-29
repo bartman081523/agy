@@ -88,7 +88,7 @@ agy-full --yolo --quota-guard
 
 ## 3a. OpenCode Go Provider Bridge (`scripts/opencode_go_proxy.py`)
 
-OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) speaks OpenAI Chat Completions, but its gateway rejects requests that lack two things a plain OpenAI-compatible client does not send:
+OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) speaks OpenAI Chat Completions — **agy spricht ausschließlich die Gemini-native API** (`POST /v1beta/models/<model>:streamGenerateContent?alt=sse`). Mit einem OpenAI-Endpunkt fällt die CLI kommentarlos auf „Gemini 3.8 Flash" zurück (`model deepseek-v4.1-flash is not recognized`). Zusätzlich verlangt das Go-Gateway:
 
 | Anforderung | Symptom ohne sie | Ursache |
 |---|---|---|
@@ -96,14 +96,22 @@ OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) speaks OpenAI Chat Co
 | Header `x-opencode-session` | `HTTP 400 MissingSessionID` | Gateway-Routing |
 | Frischer OAuth-Access-Token | `HTTP 401` | Token läuft ab (DB-Credential) |
 
-`AccountProfile.apply_to_environment_and_cmd()` kann nur `OPENAI_BASE_URL`/API-Key setzen — keine Extra-Header. Der Proxy schließt die Lücke lokal:
+Der Proxy übersetzt deshalb **beide Richtungen** (Gemini ⇄ OpenAI) und schließt die Header-/Auth-Lücke:
 
 ```text
-agy-Account: provider=custom, base_url=http://127.0.0.1:8849/v1, model=deepseek-v4.1-flash
-Proxy:       scripts/opencode_go_proxy.py → https://opencode.ai/inference/go/openai/v1
-Auth:        liest `credential` (integration_id=opencode, active=1) bei jedem Request frisch aus
-             ~/.local/share/opencode/opencode.db; injiziert Bearer + x-opencode-session + UA
+agy --settings agy-go-settings.json --model deepseek-v4.1-flash
+  env: GEMINI_API_KEY=local-proxy
+       GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8849   (ohne /v1beta!)
+  → Proxy: /v1beta/models/<m>:{generateContent,streamGenerateContent,countTokens}
+           /v1beta/models (Liste), /v1/chat/completions (Passthrough)
+  → https://opencode.ai/inference/go/openai/v1/chat/completions
+  Auth: liest `credential` (integration_id=opencode, active=1) bei jedem Request frisch
+        aus ~/.local/share/opencode/opencode.db
 ```
+
+`agy-go-settings.json` registriert das Modell (`modelProvider: "gemini"` + `customModelsConfig.customModels.deepseek-v4.1-flash`, `modelName: "gemini-api://deepseek-v4.1-flash"`); der Account übergibt die Datei per `cli_prefix` (`--settings …`) und die beiden Env-Variablen. Die globale `settings.json` bleibt unberührt — der Go-Modus gilt nur für Läufe dieses Accounts.
+
+Verifiziert: `agy --settings … --model deepseek-v4.1-flash -p "Reply with exactly: HELLO"` → `HELLO` (kein Gemini-Fallback).
 
 Betrieb als user-Service (`~/.config/systemd/user/opencode-go-proxy.service`, Port 8849). Der Account-API-Key ist ein Dummy (`local-proxy`); die echte Auth kommt immer aus der DB. Ablauf des Tokens (OpenCode muss ihn gelegentlich erneuern) zeigt sich als `401` im Proxy-Log.
 
@@ -111,8 +119,8 @@ Betrieb als user-Service (`~/.config/systemd/user/opencode-go-proxy.service`, Po
 
 - `is_available()` / `remaining_quota_pct()` verstehen Go-Accounts (bei 100 % in einem Fenster wird `exhausted_until` auf das jeweilige `resetsAt` gesetzt).
 - `select_best_account()` sortiert **Google-Accounts zuerst** (Rank 0), Custom-Gateways nur als Fallback (Rank 1); innerhalb einer Stufe gilt: höchster Rest-Quota, dann am längsten ungenutzt.
-- Unlizenzierte Accounts (fehlender `aicode`-Scope / 403) werden nie als „available" gewählt — auch nicht als Earliest-Reset-Fallback, solange ein lizenzierter Slot existiert.
-- `QuotaGuard._is_quota_line()` erkennt zusätzlich OpenAI-kompatible Fehler (`rate_limit_exceeded`, `HTTP 429 Too Many Requests`, `insufficient_quota`, `usage limit`), damit die Rotation auch bei Go-Gateway-429 greift.
+- Unlizenzierte Accounts (fehlender `aicode`-Scope / 403) werden nie als „available" gewählt — auch nicht als Earliest-Reset-Fallback, solange ein lizenzierter Slot existiert. Persistierter Quota-State wird nur auf den **gleichnamigen** Slot angewandt (kein Index-Leak nach Slot-Umsortierung).
+- `QuotaGuard._is_quota_line()` erkennt zusätzlich OpenAI-kompatible Fehler (`rate_limit_exceeded`, `HTTP 429 Too Many Requests`, `insufficient_quota`, `usage limit`), damit die Rotation auch bei Go-Gateway-429 greift. Ein Provider-Fehler auf dem Go-Slot verbrennt **keinen** Cooldown, solange dessen Usage-API noch Rest-Quota meldet.
 
 **Google-Voraussetzung:** Jeder Google-Slot braucht den `aicode`-Scope. Fehlt er (typisch nach Keyring-Import aus einer älteren Session), zeigt `--list-accounts` „Missing Permissions" und der Slot wird übersprungen — Abhilfe: `agy-full --oauth-login` pro Account.
 
