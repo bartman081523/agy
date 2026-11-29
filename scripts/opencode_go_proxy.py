@@ -320,7 +320,7 @@ def stream_gemini(upstream_resp, model: str, wfile, schemas=None):
         args = _coerce(args, (schemas or {}).get(name, {}))
         parts.append({"functionCall": {"name": name, "args": args}})
     if not parts:
-        parts = [{"text": ""}] if not sent_text else []
+        parts = [{"text": ""}]
     chunk_write(wfile, sse("data", {
         "candidates": [{"content": {"parts": parts, "role": "model"},
                         "finishReason": finish, "index": 0}],
