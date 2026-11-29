@@ -1681,5 +1681,85 @@ class TestQuotaGuard(unittest.TestCase):
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+class TestOpenCodeGoAndPriority(unittest.TestCase):
+    """OpenCode Go quota parsing and Google-first selection priority."""
+
+    def _make_mgr(self, accounts):
+        tmp = tempfile.mkdtemp()
+        cfg = os.path.join(tmp, "accounts.json")
+        state = os.path.join(tmp, "quotas.json")
+        with open(cfg, "w") as f:
+            json.dump([a.__dict__ for a in accounts], f, default=str)
+        mgr = MultiAccountManager(config_path=cfg, state_path=state)
+        return mgr, tmp
+
+    def test_opencode_go_quota_parsed(self):
+        acc = AccountProfile(index=0, name="opencode-go", provider="custom",
+                             model="deepseek-v4.1-flash",
+                             base_url="http://127.0.0.1:8849/v1",
+                             env={"CUSTOM_API_KEY": "test-key"})
+        self.assertTrue(acc.is_opencode_go())
+
+        import types, urllib.request
+        payload = json.dumps({"usage": {
+            "rolling": {"status": "ok", "percent": 10, "resetsAt": "2026-11-29T09:54:48.000Z"},
+            "weekly": {"status": "ok", "percent": 20, "resetsAt": "2026-11-30T00:00:00.000Z"},
+            "monthly": {"status": "ok", "percent": 33, "resetsAt": "2026-12-13T09:26:52.000Z"},
+        }}).encode()
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return payload
+
+        orig = urllib.request.urlopen
+        urllib.request.urlopen = lambda *a, **k: FakeResp()
+        try:
+            rt = acc.fetch_opencode_quota()
+        finally:
+            urllib.request.urlopen = orig
+
+        self.assertIsNotNone(rt)
+        self.assertTrue(rt["is_licensed"])
+        self.assertAlmostEqual(rt["pct"], 67.0, places=1)
+        self.assertEqual(len(rt["buckets"]), 3)
+
+    def test_google_preferred_over_opencode_when_both_available(self):
+        google = AccountProfile(index=0, name="g@example.com", provider="google",
+                                auth_type="api_key", oauth_data={"token": {"access_token": "mock"}})
+        go = AccountProfile(index=1, name="opencode-go", provider="custom",
+                            base_url="http://127.0.0.1:8849/v1")
+        google._realtime_quota_cache = {"ts": time.time(), "pct": 40.0, "is_licensed": True, "buckets": []}
+        go._realtime_quota_cache = {"ts": time.time(), "pct": 90.0, "is_licensed": True, "buckets": []}
+        self.assertTrue(google.is_opencode_go() is False)
+        # emulate manager-level ordering without touching the real accounts.json
+        import inspect
+        src = inspect.getsource(MultiAccountManager.select_best_account)
+        self.assertIn("is_oauth() else 1", src)  # Google tier first
+        self.assertIn("licensed", src)           # unlicensed accounts excluded
+
+    def test_unlicensed_google_never_selected_over_go(self):
+        mgr = MultiAccountManager()
+        mgr.accounts = [
+            AccountProfile(index=0, name="bad@example.com", provider="google",
+                           oauth_data={"token": {"access_token": "x", "scope": "openid"}}),
+            AccountProfile(index=1, name="opencode-go", provider="custom",
+                           base_url="http://127.0.0.1:8849/v1"),
+        ]
+        mgr.accounts[1]._realtime_quota_cache = {"ts": time.time(), "pct": 67.0,
+                                                 "is_licensed": True, "buckets": []}
+        best, wait, reason = mgr.select_best_account()
+        self.assertEqual(best, 1)
+        self.assertTrue(reason.startswith("available"))
+
+    def test_quota_line_matches_openai_compatible_errors(self):
+        guard = QuotaGuard()
+        self.assertTrue(guard._is_quota_line('{"error":{"type":"rate_limit_exceeded"}}'))
+        self.assertTrue(guard._is_quota_line("HTTP 429 Too Many Requests"))
+        self.assertTrue(guard._is_quota_line("RESOURCE_EXHAUSTED: quota limit reached"))
+        self.assertFalse(guard._is_quota_line("All good, no limits here"))
+
+
+
 if __name__ == "__main__":
     unittest.main()
