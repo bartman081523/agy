@@ -107,6 +107,15 @@ Auth:        liest `credential` (integration_id=opencode, active=1) bei jedem Re
 
 Betrieb als user-Service (`~/.config/systemd/user/opencode-go-proxy.service`, Port 8849). Der Account-API-Key ist ein Dummy (`local-proxy`); die echte Auth kommt immer aus der DB. Ablauf des Tokens (OpenCode muss ihn gelegentlich erneuern) zeigt sich als `401` im Proxy-Log.
 
+**Quota & Auto-Switch:** `AccountProfile.fetch_opencode_quota()` fragt `https://opencode.ai/zen/go/v1/usage` ab (rolling/weekly/monthly `percent` + `resetsAt`, 60 s Cache) und liefert den Rest-Prozentsatz an denselben Mechanismus, den die Google-Accounts nutzen:
+
+- `is_available()` / `remaining_quota_pct()` verstehen Go-Accounts (bei 100 % in einem Fenster wird `exhausted_until` auf das jeweilige `resetsAt` gesetzt).
+- `select_best_account()` sortiert **Google-Accounts zuerst** (Rank 0), Custom-Gateways nur als Fallback (Rank 1); innerhalb einer Stufe gilt: höchster Rest-Quota, dann am längsten ungenutzt.
+- Unlizenzierte Accounts (fehlender `aicode`-Scope / 403) werden nie als „available" gewählt — auch nicht als Earliest-Reset-Fallback, solange ein lizenzierter Slot existiert.
+- `QuotaGuard._is_quota_line()` erkennt zusätzlich OpenAI-kompatible Fehler (`rate_limit_exceeded`, `HTTP 429 Too Many Requests`, `insufficient_quota`, `usage limit`), damit die Rotation auch bei Go-Gateway-429 greift.
+
+**Google-Voraussetzung:** Jeder Google-Slot braucht den `aicode`-Scope. Fehlt er (typisch nach Keyring-Import aus einer älteren Session), zeigt `--list-accounts` „Missing Permissions" und der Slot wird übersprungen — Abhilfe: `agy-full --oauth-login` pro Account.
+
 ---
 
 ## 4. Multi-Account `/login` & Google OAuth Upstream Integration

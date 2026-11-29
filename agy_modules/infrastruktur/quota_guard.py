@@ -825,8 +825,98 @@ class AccountProfile:
         self.oauth_data = dict(oauth_data or {})
         self._realtime_quota_cache: Optional[Dict[str, Any]] = None
 
+    def is_opencode_go(self) -> bool:
+        """True for an OpenCode Go gateway account (custom provider + opencode base/name)."""
+        name = str(self.name or "").lower()
+        base = str(self.base_url or "").lower()
+        return (
+            self.provider == "custom"
+            and ("opencode" in name or "opencode.ai" in base or ":8849" in base)
+        )
+
+    def _opencode_token(self) -> Optional[str]:
+        """Static key from env, else the freshest OAuth access token from OpenCode's DB."""
+        key = str((self.env or {}).get("CUSTOM_API_KEY", "")).strip()
+        if key and key != "local-proxy":
+            return key
+        try:
+            import sqlite3
+            db = os.path.expanduser("~/.local/share/opencode/opencode.db")
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            try:
+                row = con.execute(
+                    "SELECT value FROM credential WHERE integration_id='opencode' AND active=1"
+                ).fetchone()
+            finally:
+                con.close()
+            if row:
+                return json.loads(row[0]).get("access")
+        except Exception:
+            return None
+        return None
+
+    def fetch_opencode_quota(self, allow_network: bool = True) -> Optional[Dict[str, Any]]:
+        """Query OpenCode Go's usage endpoint (rolling/weekly/monthly percent used)."""
+        now = time.time()
+        cached = getattr(self, "_realtime_quota_cache", None)
+        if cached and (now - cached.get("ts", 0) < 60.0):
+            return cached
+        if not allow_network:
+            return cached
+
+        token = self._opencode_token()
+        if not token:
+            return cached
+
+        import urllib.request
+        req = urllib.request.Request(
+            "https://opencode.ai/zen/go/v1/usage",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "opencode/1.5.8 (linux; x86_64)",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return cached
+
+        usage = data.get("usage", {}) or {}
+        used_pct = 0.0
+        buckets = []
+        exhausted_resets = []
+        for window in ("rolling", "weekly", "monthly"):
+            entry = usage.get(window) or {}
+            percent = float(entry.get("percent", 0.0))
+            used_pct = max(used_pct, percent)
+            reset_iso = entry.get("resetsAt")
+            reset_ts = _parse_iso_z(reset_iso) if reset_iso else None
+            if percent >= 100.0 and reset_ts:
+                exhausted_resets.append(reset_ts)
+            buckets.append({
+                "window": window,
+                "displayName": f"Go {window} usage",
+                "fraction": max(0.0, 1.0 - percent / 100.0),
+                "pct": max(0.0, 100.0 - percent),
+                "resetTime": reset_iso,
+            })
+
+        result = {
+            "ts": now,
+            "pct": max(0.0, 100.0 - used_pct),
+            "is_licensed": True,
+            "buckets": buckets,
+        }
+        if exhausted_resets:
+            result["reset_ts"] = min(exhausted_resets)
+        self._realtime_quota_cache = result
+        return result
+
     def fetch_realtime_quota(self, force: bool = False, allow_network: bool = True) -> Optional[Dict[str, Any]]:
-        """Query official Google Quota API for realtime quota status."""
+        """Query official Google Quota API (or OpenCode Go usage) for realtime quota status."""
+        if self.is_opencode_go():
+            return self.fetch_opencode_quota(allow_network=allow_network)
         if not self.is_oauth():
             return None
 
@@ -959,6 +1049,16 @@ class AccountProfile:
                     return False
                 if rt.get("pct", 0.0) <= 0.0:
                     return False
+        elif self.is_opencode_go():
+            rt = self.fetch_realtime_quota(allow_network=allow_network)
+            if rt:
+                if not rt.get("is_licensed", True):
+                    return False
+                if rt.get("pct", 0.0) <= 0.0:
+                    reset_ts = rt.get("reset_ts")
+                    if reset_ts and reset_ts > now:
+                        self.exhausted_until = float(reset_ts)
+                    return False
         return True
 
     def remaining_cooldown(self, now: Optional[float] = None) -> float:
@@ -977,7 +1077,7 @@ class AccountProfile:
         if not self.is_available(now, allow_network=allow_network):
             return 0.0
 
-        if self.is_oauth():
+        if self.is_oauth() or self.is_opencode_go():
             rt = self.fetch_realtime_quota(allow_network=allow_network)
             if rt:
                 if not rt.get("is_licensed", True):
@@ -1545,16 +1645,15 @@ class MultiAccountManager:
             if exclude_index is None or acc.index != exclude_index
         ]
         # Filter out accounts without active license (e.g. 403 Subscription Required)
-        valid_candidates = []
+        licensed = []
         for acc in candidates:
-            if acc.is_oauth():
-                rt = acc.fetch_realtime_quota()
-                if rt and not rt.get("is_licensed", True):
-                    continue
-            valid_candidates.append(acc)
+            rt = acc.fetch_realtime_quota()
+            if rt is not None and not rt.get("is_licensed", True):
+                continue
+            licensed.append(acc)
 
-        if valid_candidates:
-            candidates = valid_candidates
+        if licensed:
+            candidates = licensed
         if not candidates:
             # Fallback to current if only 1 account exists
             acc = self.accounts[0] if self.accounts else AccountProfile(0)
@@ -1563,14 +1662,18 @@ class MultiAccountManager:
         # 1. Accounts available right now
         available = [acc for acc in candidates if acc.is_available(now)]
         if available:
-            # Sort by highest remaining quota %; tie-breaker: least recently used
-            available.sort(key=lambda a: (a.remaining_quota_pct(now), -a.last_used_ts), reverse=True)
+            # Google accounts are the primary pool; custom gateways (OpenCode Go) are
+            # only a fallback once no Google account has quota. Inside a tier sort by
+            # highest remaining quota %, then least recently used.
+            available.sort(key=lambda a: (0 if a.is_oauth() else 1,
+                                          -a.remaining_quota_pct(now),
+                                          a.last_used_ts))
             best = available[0]
             pct = best.remaining_quota_pct(now)
             return (best.index, 0.0, f"available_{pct:.0f}%")
 
-        # 2. All exhausted: select the one that resets earliest
-        candidates.sort(key=lambda a: a.remaining_cooldown(now))
+        # 2. All exhausted: select the one that resets earliest (licensed first)
+        candidates.sort(key=lambda a: (0 if a in licensed else 1, a.remaining_cooldown(now)))
         best = candidates[0]
         wait_needed = best.remaining_cooldown(now)
         return (best.index, wait_needed, f"earliest_reset_{wait_needed:.0f}s")
@@ -1676,6 +1779,8 @@ class MultiAccountManager:
                                 break
                             rt = acc.fetch_realtime_quota()
                             if rt and not rt.get("is_licensed", True):
+                                break
+                            if not acc.is_available():
                                 break
                         self._persist_active_index_if_changed(acc.index)
                         return acc.index
@@ -1828,6 +1933,21 @@ class QuotaGuard:
             return compute_remaining_seconds(duration_seconds, source_timestamp)
         return max(0.0, duration_seconds)
 
+    @staticmethod
+    def _is_quota_line(line: str) -> bool:
+        """Match Google (RESOURCE_EXHAUSTED) and OpenAI-compatible (429/rate limit) quota errors."""
+        low = line.lower()
+        if "RESOURCE_EXHAUSTED" in line:
+            return True
+        if "quota" in low and any(k in low for k in ("limit", "reach", "reset", "exceed", "exhaust", "insuff")):
+            return True
+        if any(k in low for k in ("rate_limit_exceeded", "rate limit exceeded", "insufficient_quota",
+                                  "allowance exhaust", "exceeded your current quota", "usage limit")):
+            return True
+        if "429" in line and ("too many requests" in low or "rate limit" in low):
+            return True
+        return False
+
     def scan_for_quota_error(
         self,
         text_or_log_path: Optional[str] = None,
@@ -1846,7 +1966,7 @@ class QuotaGuard:
                 lines = text_or_log_path.splitlines()
                 # Reverse search: last error line wins!
                 for line in reversed(lines):
-                    if "RESOURCE_EXHAUSTED" in line or ("quota" in line.lower() and ("limit" in line.lower() or "reach" in line.lower() or "reset" in line.lower())):
+                    if self._is_quota_line(line):
                         line_ts = parse_log_line_timestamp(line)
                         if min_timestamp is not None and line_ts is not None and line_ts < min_timestamp:
                             continue
@@ -1880,7 +2000,7 @@ class QuotaGuard:
             lines = new_data.splitlines()
             # Reverse search: newest line wins
             for line in reversed(lines):
-                if "RESOURCE_EXHAUSTED" in line or ("quota" in line.lower() and ("limit" in line.lower() or "reach" in line.lower() or "reset" in line.lower())):
+                if self._is_quota_line(line):
                     line_ts = parse_log_line_timestamp(line)
                     if min_timestamp is not None:
                         if line_ts is None or line_ts < min_timestamp:
