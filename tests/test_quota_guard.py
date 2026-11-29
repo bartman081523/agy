@@ -1739,10 +1739,13 @@ class TestOpenCodeGoAndPriority(unittest.TestCase):
         self.assertIn("licensed", src)           # unlicensed accounts excluded
 
     def test_unlicensed_google_never_selected_over_go(self):
-        mgr = MultiAccountManager()
+        tmp = tempfile.mkdtemp()
+        mgr = MultiAccountManager(config_path=os.path.join(tmp, "accounts.json"),
+                                  state_path=os.path.join(tmp, "quotas.json"))
         mgr.accounts = [
             AccountProfile(index=0, name="bad@example.com", provider="google",
-                           oauth_data={"token": {"access_token": "x", "scope": "openid"}}),
+                           oauth_data={"token": {"access_token": "x", "refresh_token": "r",
+                                                 "scope": "openid"}}),
             AccountProfile(index=1, name="opencode-go", provider="custom",
                            base_url="http://127.0.0.1:8849/v1"),
         ]
