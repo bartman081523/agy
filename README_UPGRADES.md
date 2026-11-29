@@ -113,7 +113,7 @@ agy --settings agy-go-settings.json --model deepseek-v4.1-flash
 
 Verifiziert: `agy --settings … --model deepseek-v4.1-flash -p "Reply with exactly: HELLO"` → `HELLO` (kein Gemini-Fallback).
 
-Betrieb als user-Service (`~/.config/systemd/user/opencode-go-proxy.service`, Port 8849). Der Account-API-Key ist ein Dummy (`local-proxy`); die echte Auth kommt immer aus der DB. Ablauf des Tokens (OpenCode muss ihn gelegentlich erneuern) zeigt sich als `401` im Proxy-Log.
+Betrieb als user-Service: `./scripts/install_opencode_go_service.sh` erzeugt `~/.config/systemd/user/opencode-go-proxy.service` mit dem **absoluten Pfad dieses Checkouts** (funktioniert damit auch aus `~/.local/share/agy-mod`), aktiviert und startet ihn; `--uninstall` entfernt ihn wieder. Port via `OPENCODE_GO_PORT` (Default 8849). Der Account-API-Key ist ein Dummy (`local-proxy`); die echte Auth kommt immer aus der DB. Ablauf des Tokens (OpenCode muss ihn gelegentlich erneuern) zeigt sich als `401` im Proxy-Log.
 
 **Quota & Auto-Switch:** `AccountProfile.fetch_opencode_quota()` fragt `https://opencode.ai/zen/go/v1/usage` ab (rolling/weekly/monthly `percent` + `resetsAt`, 60 s Cache) und liefert den Rest-Prozentsatz an denselben Mechanismus, den die Google-Accounts nutzen:
 
