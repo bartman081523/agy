@@ -1630,6 +1630,56 @@ class TestQuotaGuard(unittest.TestCase):
             self.assertEqual(acc_unlicensed.remaining_quota_pct(), 0.0)
             self.assertFalse(acc_unlicensed.is_available())
 
+    def test_statusline_non_blocking_and_tail_seek(self):
+        """Statusline must not block on network calls or keyring and must parse context fill efficiently."""
+        import tempfile
+        import shutil
+        from unittest.mock import patch
+        from agy_modules.infrastruktur.quota_guard import MultiAccountManager, get_statusline_string, get_latest_context_fill
+
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            cfg_file = os.path.join(tmp_dir, "accounts.json")
+            state_file = os.path.join(tmp_dir, "account_quotas.json")
+            with open(cfg_file, "w") as f:
+                json.dump([{"name": "FastAcc", "provider": "google", "auth_type": "oauth", "oauth_data": {"token": {"access_token": "mock"}}}], f)
+
+            with open(state_file, "w") as f:
+                json.dump({
+                    "_active": 0,
+                    "0": {
+                        "name": "FastAcc",
+                        "rt_quota": {"pct": 85.0, "is_licensed": True, "buckets": [{"window": "5h", "pct": 85.0}]}
+                    }
+                }, f)
+
+            mgr = MultiAccountManager(config_path=cfg_file, state_path=state_file)
+            self.assertEqual(mgr.get_active_account_index(fast_only=True), 0)
+
+            # Ensure urlopen is NEVER called during statusline rendering
+            with patch("urllib.request.urlopen", side_effect=RuntimeError("Network call blocked!")):
+                line = get_statusline_string(mgr)
+                self.assertIn("AGY", line)
+                self.assertIn("85%", line)
+                self.assertIn("5h:85%", line)
+
+            # Test transcript tail-seek on a large synthetic transcript
+            fake_log_dir = os.path.join(tmp_dir, ".gemini", "antigravity-cli", "brain", "fake-session", ".system_generated", "logs")
+            os.makedirs(fake_log_dir, exist_ok=True)
+            big_transcript = os.path.join(fake_log_dir, "transcript.jsonl")
+            with open(big_transcript, "w") as f:
+                for i in range(5000):
+                    f.write(json.dumps({"type": "noise", "data": "x" * 200}) + "\n")
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 120000, "output_tokens": 3456}) + "\n")
+
+            with patch("os.path.expanduser", return_value=tmp_dir):
+                used, max_ctx, pct = get_latest_context_fill()
+                self.assertEqual(used, 123456)
+                self.assertEqual(max_ctx, 1048576)
+                self.assertAlmostEqual(pct, (123456 / 1048576) * 100.0, places=2)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
