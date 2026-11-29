@@ -54,6 +54,56 @@ def fresh_token() -> str:
     return json.loads(row[0])["access"]
 
 
+_TYPE_MAP = {"STRING": "string", "NUMBER": "number", "INTEGER": "integer",
+             "BOOLEAN": "boolean", "ARRAY": "array", "OBJECT": "object", "NULL": "null"}
+
+
+def _norm_schema(node):
+    """Lowercase Gemini JSON-schema types (INTEGER -> integer) recursively."""
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "type" and isinstance(v, str):
+                out[k] = _TYPE_MAP.get(v.upper(), v.lower())
+            else:
+                out[k] = _norm_schema(v)
+        return out
+    if isinstance(node, list):
+        return [_norm_schema(x) for x in node]
+    return node
+
+
+def _coerce(value, schema):
+    """Coerce model-provided argument values to the tool's declared JSON types."""
+    if not isinstance(schema, dict):
+        return value
+    t = schema.get("type")
+    t = t.lower() if isinstance(t, str) else ""
+    if isinstance(value, str):
+        if t == "integer":
+            try:
+                return int(float(value))
+            except ValueError:
+                return value
+        if t == "number":
+            try:
+                return float(value)
+            except ValueError:
+                return value
+        if t == "boolean":
+            low = value.strip().lower()
+            if low in ("true", "1", "yes"):
+                return True
+            if low in ("false", "0", "no"):
+                return False
+    if t == "object" and isinstance(value, dict):
+        props = schema.get("properties") or {}
+        return {k: _coerce(v, props.get(k, {})) for k, v in value.items()}
+    if t == "array" and isinstance(value, list):
+        return [_coerce(v, schema.get("items") or {}) for v in value]
+    return value
+
+
 # --------------------------------------------------------------------------
 # Gemini  ->  OpenAI (request)
 # --------------------------------------------------------------------------
@@ -70,6 +120,13 @@ def _parts_text(parts) -> str:
 
 
 def gemini_to_openai(req: dict) -> dict:
+    """Translate Gemini contents into OpenAI messages, linking tool calls by name.
+
+    Gemini sends tool results as `contents[{role: "user", parts: [{functionResponse: ...}]}]`
+    (not role "function"), so they must be split out and given the tool_call_id of the
+    matching assistant call — otherwise the model never sees the result and re-issues
+    the same tool call in a loop.
+    """
     messages = []
     sys_instr = req.get("systemInstruction") or req.get("system_instruction")
     if sys_instr:
@@ -77,26 +134,54 @@ def gemini_to_openai(req: dict) -> dict:
         if txt:
             messages.append({"role": "system", "content": txt})
 
+    call_seq = 0
+    call_ids_by_name = {}
+
+    def _calls_of(parts):
+        return [p["functionCall"] for p in parts
+                if isinstance(p, dict) and "functionCall" in p]
+
     for content in req.get("contents", []) or []:
         role = (content.get("role") or "user").lower()
         parts = content.get("parts") or []
-        text = _parts_text([p for p in parts if not (isinstance(p, dict) and "functionCall" in p)])
-        calls = [p["functionCall"] for p in parts if isinstance(p, dict) and "functionCall" in p]
+
         if role == "model":
+            calls = _calls_of(parts)
+            text = _parts_text([p for p in parts if not (isinstance(p, dict) and "functionCall" in p)])
             msg = {"role": "assistant", "content": text or None}
             if calls:
-                msg["tool_calls"] = [{
-                    "id": f"call_{i}_{int(time.time())}",
-                    "type": "function",
-                    "function": {"name": c.get("name", "tool"),
-                                 "arguments": json.dumps(c.get("args", {}), ensure_ascii=False)},
-                } for i, c in enumerate(calls)]
+                tool_calls = []
+                for c in calls:
+                    name = c.get("name", "tool")
+                    call_id = f"call_{name}_{call_seq}"
+                    call_seq += 1
+                    call_ids_by_name[name] = call_id
+                    tool_calls.append({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name,
+                                     "arguments": json.dumps(c.get("args", {}), ensure_ascii=False)},
+                    })
+                msg["tool_calls"] = tool_calls
             messages.append(msg)
-        elif role == "function" or role == "tool":
-            messages.append({"role": "tool", "tool_call_id": content.get("toolCallId", "call_0"),
-                             "content": text})
-        else:
+            continue
+
+        # user turn: split function responses (Gemini) from plain text
+        fn_resps = [p for p in parts if isinstance(p, dict) and "functionResponse" in p]
+        text = _parts_text([p for p in parts if not (isinstance(p, dict) and "functionResponse" in p)])
+        for p in fn_resps:
+            fr = p.get("functionResponse") or {}
+            name = fr.get("name", "tool")
+            tool_call_id = call_ids_by_name.get(name) or f"call_{name}_0"
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": json.dumps(fr.get("response", {}), ensure_ascii=False),
+            })
+        if text:
             messages.append({"role": "user", "content": text})
+        elif not fn_resps:
+            messages.append({"role": "user", "content": ""})
 
     payload = {"messages": messages}
     gen = req.get("generationConfig") or {}
@@ -108,23 +193,35 @@ def gemini_to_openai(req: dict) -> dict:
         payload["top_p"] = gen["topP"]
 
     tools = []
+    schemas = {}
     for t in req.get("tools", []) or []:
         for fn in t.get("functionDeclarations", []) or []:
+            name = fn.get("name", "tool")
+            raw_params = (fn.get("parametersJsonSchema")
+                          or fn.get("parameters")
+                          or {"type": "object", "properties": {}})
+            if isinstance(raw_params, str):
+                try:
+                    raw_params = json.loads(raw_params)
+                except Exception:
+                    raw_params = {"type": "object", "properties": {}}
+            params = _norm_schema(raw_params)
+            schemas[name] = params
             tools.append({"type": "function", "function": {
-                "name": fn.get("name", "tool"),
+                "name": name,
                 "description": fn.get("description", ""),
-                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+                "parameters": params,
             }})
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-    return payload
+    return payload, schemas
 
 
 # --------------------------------------------------------------------------
 # OpenAI  ->  Gemini (response)
 # --------------------------------------------------------------------------
-def openai_to_gemini(resp: dict, model: str) -> dict:
+def openai_to_gemini(resp: dict, model: str, schemas=None) -> dict:
     choice = (resp.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
     parts = []
@@ -132,11 +229,13 @@ def openai_to_gemini(resp: dict, model: str) -> dict:
         parts.append({"text": msg["content"]})
     for tc in msg.get("tool_calls") or []:
         fn = tc.get("function") or {}
+        name = fn.get("name", "tool")
         try:
             args = json.loads(fn.get("arguments") or "{}")
         except Exception:
             args = {"raw": fn.get("arguments")}
-        parts.append({"functionCall": {"name": fn.get("name", "tool"), "args": args}})
+        args = _coerce(args, (schemas or {}).get(name, {}))
+        parts.append({"functionCall": {"name": name, "args": args}})
     if not parts:
         parts = [{"text": ""}]
     usage = resp.get("usage") or {}
@@ -165,7 +264,7 @@ def chunk_write(wfile, data: bytes):
     wfile.flush()
 
 
-def stream_gemini(upstream_resp, model: str, wfile):
+def stream_gemini(upstream_resp, model: str, wfile, schemas=None):
     """Translate OpenAI SSE deltas into Gemini alt=sse events."""
     text_buf = []
     sent_text = False
@@ -204,15 +303,19 @@ def stream_gemini(upstream_resp, model: str, wfile):
                     slot["args"] += fn["arguments"]
             if choice.get("finish_reason"):
                 finish = FINISH.get(choice["finish_reason"], "STOP")
+    if os.environ.get("OPENCODE_GO_DEBUG"):
+        sys.stderr.write("[debug] raw tool args: " + json.dumps({k: v for k, v in calls.items()})[:500] + "\n")
     parts = []
     if text_buf and not sent_text:
         parts.append({"text": "".join(text_buf)})
     for slot in calls.values():
+        name = slot["name"] or "tool"
         try:
             args = json.loads(slot["args"] or "{}")
         except Exception:
             args = {"raw": slot["args"]}
-        parts.append({"functionCall": {"name": slot["name"] or "tool", "args": args}})
+        args = _coerce(args, (schemas or {}).get(name, {}))
+        parts.append({"functionCall": {"name": name, "args": args}})
     if not parts:
         parts = [{"text": ""}] if not sent_text else []
     chunk_write(wfile, sse("data", {
@@ -295,7 +398,15 @@ class Proxy(BaseHTTPRequestHandler):
             req = json.loads(body or b"{}")
         except Exception:
             return self._json(400, {"error": {"code": 400, "message": "invalid json"}})
-        payload = gemini_to_openai(req)
+        payload, schemas = gemini_to_openai(req)
+        if os.environ.get("OPENCODE_GO_DEBUG"):
+            roles = [(m.get("role"), (m.get("content") or "")[:60],
+                      m.get("tool_calls") and [tc["function"]["name"] for tc in m["tool_calls"]],
+                      m.get("tool_call_id")) for m in payload["messages"]]
+            sys.stderr.write(f"[debug] {method} model={model} tools={len(payload.get('tools') or [])} msgs={roles}\n")
+            if method == "streamGenerateContent":
+                sys.stderr.write("[debug] run_command schema: " + json.dumps(schemas.get("run_command", {}))[:500] + "\n")
+            sys.stderr.flush()
         payload["model"] = model or FALLBACK_MODEL
         streaming = method == "streamGenerateContent"
         if streaming:
@@ -323,13 +434,13 @@ class Proxy(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             try:
-                stream_gemini(r, payload["model"], self.wfile)
+                stream_gemini(r, payload["model"], self.wfile, schemas)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             self.wfile.write(b"0\r\n\r\n")
             return
         try:
-            return self._json(200, openai_to_gemini(r.json(), payload["model"]))
+            return self._json(200, openai_to_gemini(r.json(), payload["model"], schemas))
         except Exception as e:
             return self._json(502, {"error": {"code": 502, "message": str(e)}})
 

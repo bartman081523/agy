@@ -25,7 +25,7 @@ class TestGeminiAdapter(unittest.TestCase):
             "tools": [{"functionDeclarations": [
                 {"name": "get_time", "description": "clock", "parameters": {"type": "object"}}]}],
         }
-        out = proxy.gemini_to_openai(req)
+        out, _schemas = proxy.gemini_to_openai(req)
         self.assertEqual(out["messages"][0], {"role": "system", "content": "be brief"})
         self.assertEqual(out["messages"][1], {"role": "user", "content": "hi"})
         self.assertEqual(out["messages"][2], {"role": "assistant", "content": "hello"})
@@ -52,6 +52,40 @@ class TestGeminiAdapter(unittest.TestCase):
         part = g["candidates"][0]["content"]["parts"][0]
         self.assertEqual(part["functionCall"]["name"], "get_time")
         self.assertEqual(part["functionCall"]["args"]["tz"], "UTC")
+
+    def test_parameters_json_schema_and_function_response(self):
+        """agy sends parametersJsonSchema; tool results arrive as role=user functionResponse."""
+        req = {
+            "contents": [
+                {"role": "user", "parts": [{"text": "run it"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "run_command",
+                                                              "args": {"CommandLine": "echo hi"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {
+                    "name": "run_command", "response": {"output": "hi", "exitCode": 0}}}]},
+            ],
+            "tools": [{"functionDeclarations": [{
+                "name": "run_command",
+                "parametersJsonSchema": {"type": "object", "properties": {
+                    "CommandLine": {"type": "string"},
+                    "WaitMsBeforeAsync": {"type": "integer"}}}}]}],
+        }
+        payload, schemas = proxy.gemini_to_openai(req)
+        # schema travelled through, with types intact
+        self.assertEqual(schemas["run_command"]["properties"]["WaitMsBeforeAsync"]["type"], "integer")
+        # assistant tool call + matching tool result
+        roles = [m["role"] for m in payload["messages"]]
+        self.assertEqual(roles, ["user", "assistant", "tool"])
+        call_id = payload["messages"][1]["tool_calls"][0]["id"]
+        self.assertEqual(payload["messages"][2]["tool_call_id"], call_id)
+        self.assertIn("hi", payload["messages"][2]["content"])
+
+    def test_argument_type_coercion(self):
+        schema = {"type": "object", "properties": {
+            "WaitMsBeforeAsync": {"type": "integer"},
+            "IsDaemon": {"type": "boolean"},
+            "Ratio": {"type": "number"}}}
+        out = proxy._coerce({"WaitMsBeforeAsync": "5000", "IsDaemon": "false", "Ratio": "0.5"}, schema)
+        self.assertEqual(out, {"WaitMsBeforeAsync": 5000, "IsDaemon": False, "Ratio": 0.5})
 
     def test_models_endpoint_payload(self):
         # the model name agy validates against customModelsConfig

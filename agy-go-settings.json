@@ -17,7 +17,8 @@
           "supportsToolCalls": true,
           "supportsThinking": false,
           "zeroShotCapable": true
-        }
+        },
+        "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE"
       }
     }
   }
