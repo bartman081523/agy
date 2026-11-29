@@ -267,23 +267,29 @@ def get_latest_context_fill(session_id: Optional[str] = None, target_window: Opt
         if not os.path.exists(tp):
             continue
         try:
-            with open(tp, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-                for line in reversed(lines):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                        if obj.get("type") == "PLANNER_RESPONSE" and obj.get("input_tokens") is not None:
-                            inp = obj.get("input_tokens") or 0
-                            out = obj.get("output_tokens") or 0
-                            cache = obj.get("cache_read_tokens") or 0
-                            total = inp + cache + out
-                            pct = min(100.0, (total / window_size) * 100.0)
-                            return (total, window_size, pct)
-                    except Exception:
-                        continue
+            sz = os.path.getsize(tp)
+            if sz == 0:
+                continue
+            read_size = min(sz, 65536)
+            with open(tp, "rb") as f:
+                f.seek(sz - read_size)
+                chunk = f.read(read_size).decode("utf-8", errors="ignore")
+            lines = chunk.splitlines()
+            for line in reversed(lines):
+                line = line.strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if obj.get("type") == "PLANNER_RESPONSE" and obj.get("input_tokens") is not None:
+                        inp = obj.get("input_tokens") or 0
+                        out = obj.get("output_tokens") or 0
+                        cache = obj.get("cache_read_tokens") or 0
+                        total = inp + cache + out
+                        pct = min(100.0, (total / window_size) * 100.0)
+                        return (total, window_size, pct)
+                except Exception:
+                    continue
         except Exception:
             continue
 
@@ -819,7 +825,7 @@ class AccountProfile:
         self.oauth_data = dict(oauth_data or {})
         self._realtime_quota_cache: Optional[Dict[str, Any]] = None
 
-    def fetch_realtime_quota(self, force: bool = False) -> Optional[Dict[str, Any]]:
+    def fetch_realtime_quota(self, force: bool = False, allow_network: bool = True) -> Optional[Dict[str, Any]]:
         """Query official Google Quota API for realtime quota status."""
         if not self.is_oauth():
             return None
@@ -829,10 +835,13 @@ class AccountProfile:
         if not force and cached and (now - cached.get("ts", 0) < 60.0):
             return cached
 
+        if not allow_network:
+            return cached
+
         self.ensure_fresh_token()
         access_tok = self.oauth_data.get("token", {}).get("access_token")
         if not access_tok:
-            return None
+            return cached
 
         import urllib.request
         import urllib.error
@@ -847,7 +856,7 @@ class AccountProfile:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 buckets = []
                 min_fraction = 1.0
@@ -937,14 +946,14 @@ class AccountProfile:
                 pass
         return False
 
-    def is_available(self, now: Optional[float] = None) -> bool:
+    def is_available(self, now: Optional[float] = None, allow_network: bool = True) -> bool:
         now = time.time() if now is None else now
         if now < self.exhausted_until:
             return False
         if self.is_oauth():
             if not self.has_required_scopes():
                 return False
-            rt = self.fetch_realtime_quota()
+            rt = self.fetch_realtime_quota(allow_network=allow_network)
             if rt:
                 if not rt.get("is_licensed", True):
                     return False
@@ -956,7 +965,7 @@ class AccountProfile:
         now = time.time() if now is None else now
         return max(0.0, self.exhausted_until - now)
 
-    def remaining_quota_pct(self, now: Optional[float] = None, token_capacity: int = 1_000_000) -> float:
+    def remaining_quota_pct(self, now: Optional[float] = None, token_capacity: int = 1_000_000, allow_network: bool = True) -> float:
         now = time.time() if now is None else now
         # Cooldown expired: auto-replenish
         if self.exhausted_until > 0 and now >= self.exhausted_until:
@@ -965,11 +974,11 @@ class AccountProfile:
             self.recent_tokens = 0
 
         # In active cooldown: strictly 0%
-        if not self.is_available(now):
+        if not self.is_available(now, allow_network=allow_network):
             return 0.0
 
         if self.is_oauth():
-            rt = self.fetch_realtime_quota()
+            rt = self.fetch_realtime_quota(allow_network=allow_network)
             if rt:
                 if not rt.get("is_licensed", True):
                     return 0.0
@@ -1089,11 +1098,12 @@ class AccountProfile:
             "last_used_ts": self.last_used_ts,
             "auth_type": self.auth_type,
             "oauth_data": self.oauth_data,
+            "rt_quota": getattr(self, "_realtime_quota_cache", None),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AccountProfile":
-        return cls(
+        prof = cls(
             index=int(data.get("index", 0)),
             name=str(data.get("name", "")),
             provider=str(data.get("provider", "google")),
@@ -1108,6 +1118,9 @@ class AccountProfile:
             auth_type=str(data.get("auth_type", "oauth" if data.get("oauth_data") else "api_key")),
             oauth_data=dict(data.get("oauth_data", {})),
         )
+        if "rt_quota" in data and isinstance(data["rt_quota"], dict):
+            prof._realtime_quota_cache = dict(data["rt_quota"])
+        return prof
 
 
 class MultiAccountManager:
@@ -1193,6 +1206,9 @@ class MultiAccountManager:
                         else:
                             self.accounts[idx].recent_tokens = max(self.accounts[idx].recent_tokens, disk_tokens)
                         self.accounts[idx].last_used_ts = eff_last_used
+
+                        if "rt_quota" in val and isinstance(val["rt_quota"], dict):
+                            self.accounts[idx]._realtime_quota_cache = val["rt_quota"]
                 except Exception:
                     continue
         except Exception:
@@ -1240,6 +1256,15 @@ class MultiAccountManager:
                 effective_last_used = max(disk_last_used, acc.last_used_ts)
                 if effective_last_used > 0 and (now - effective_last_used) >= 3600.0:
                     effective_tokens = 0
+
+                acc.exhausted_until = effective_ex
+                acc.last_reset_duration = effective_dur
+                acc.recent_tokens = effective_tokens
+                acc.last_used_ts = effective_last_used
+
+                # Preserve cached realtime quota from disk if not yet populated in memory
+                if not getattr(acc, "_realtime_quota_cache", None) and isinstance(disk_item.get("rt_quota"), dict):
+                    acc._realtime_quota_cache = disk_item["rt_quota"]
 
                 acc.exhausted_until = effective_ex
                 acc.last_reset_duration = effective_dur
@@ -1621,8 +1646,22 @@ class MultiAccountManager:
         except Exception:
             pass
 
-    def get_active_account_index(self) -> int:
+    def get_active_account_index(self, fast_only: bool = False) -> int:
         """Get currently active account index, synchronized with system keyring."""
+        # Fast path for latency-critical callers (e.g. statusline): read directly from state_path
+        if fast_only:
+            if os.path.exists(self.state_path):
+                try:
+                    with open(self.state_path, "r", encoding="utf-8") as f:
+                        saved = json.load(f)
+                    if "_active" in saved and isinstance(saved["_active"], int):
+                        idx = saved["_active"]
+                        if 0 <= idx < len(self.accounts):
+                            return idx
+                except Exception:
+                    pass
+            return 0
+
         # 1. Primary source of truth for Google OAuth: Linux Secret-Service Keyring
         keyring_data = get_keyring_oauth_data()
         if keyring_data:
@@ -2091,11 +2130,11 @@ class TUIStatusBar:
         acc = self.account_manager.accounts[idx] if idx < len(self.account_manager.accounts) else None
 
         # Quota part
-        if acc and not acc.is_available(now):
+        if acc and not acc.is_available(now, allow_network=False):
             rem = format_remaining_time(acc.remaining_cooldown(now))
             quota_part = f"Quota: ⚠ 0% (in {rem})"
         elif acc:
-            pct = acc.remaining_quota_pct(now)
+            pct = acc.remaining_quota_pct(now, allow_network=False)
             quota_part = f"Quota: ● {pct:.0f}%"
         else:
             quota_part = "Quota: ● 100%"
@@ -2130,21 +2169,21 @@ def get_statusline_string(account_manager: Optional[MultiAccountManager] = None)
 
     now = time.time()
     num_acc = max(1, len(account_manager.accounts))
-    idx = account_manager.get_active_account_index()
+    idx = account_manager.get_active_account_index(fast_only=True)
     acc = account_manager.accounts[idx] if idx < len(account_manager.accounts) else None
 
-    # Quota health
-    if acc and not acc.is_available(now):
+    # Quota health (fast, zero blocking network calls)
+    if acc and not acc.is_available(now, allow_network=False):
         if acc.is_oauth() and isinstance(getattr(acc, "_realtime_quota_cache", None), dict) and acc._realtime_quota_cache.get("is_licensed") is False:
             quota_part = "Quota: ⚠ No License (403)"
         else:
             rem = format_remaining_time(acc.remaining_cooldown(now))
             quota_part = f"Quota: ⚠ 0% (in {rem})"
     elif acc:
-        pct = acc.remaining_quota_pct(now)
+        pct = acc.remaining_quota_pct(now, allow_network=False)
         rt = getattr(acc, "_realtime_quota_cache", None)
         if not rt and acc.is_oauth():
-            rt = acc.fetch_realtime_quota(force=False)
+            rt = acc.fetch_realtime_quota(force=False, allow_network=False)
         detail_str = ""
         if rt and rt.get("buckets"):
             b_map = {b.get("window"): b for b in rt["buckets"]}
