@@ -86,6 +86,29 @@ agy-full --yolo --quota-guard
 
 ---
 
+## 3a. OpenCode Go Provider Bridge (`scripts/opencode_go_proxy.py`)
+
+OpenCode Go (`https://opencode.ai/inference/go/openai/v1`) speaks OpenAI Chat Completions, but its gateway rejects requests that lack two things a plain OpenAI-compatible client does not send:
+
+| Anforderung | Symptom ohne sie | Ursache |
+|---|---|---|
+| Nicht-Browser `User-Agent` | `HTTP 403` (`error code: 1010`) | Cloudflare-Signaturblock |
+| Header `x-opencode-session` | `HTTP 400 MissingSessionID` | Gateway-Routing |
+| Frischer OAuth-Access-Token | `HTTP 401` | Token läuft ab (DB-Credential) |
+
+`AccountProfile.apply_to_environment_and_cmd()` kann nur `OPENAI_BASE_URL`/API-Key setzen — keine Extra-Header. Der Proxy schließt die Lücke lokal:
+
+```text
+agy-Account: provider=custom, base_url=http://127.0.0.1:8849/v1, model=deepseek-v4.1-flash
+Proxy:       scripts/opencode_go_proxy.py → https://opencode.ai/inference/go/openai/v1
+Auth:        liest `credential` (integration_id=opencode, active=1) bei jedem Request frisch aus
+             ~/.local/share/opencode/opencode.db; injiziert Bearer + x-opencode-session + UA
+```
+
+Betrieb als user-Service (`~/.config/systemd/user/opencode-go-proxy.service`, Port 8849). Der Account-API-Key ist ein Dummy (`local-proxy`); die echte Auth kommt immer aus der DB. Ablauf des Tokens (OpenCode muss ihn gelegentlich erneuern) zeigt sich als `401` im Proxy-Log.
+
+---
+
 ## 4. Multi-Account `/login` & Google OAuth Upstream Integration
 
 Verwaltet dynamisch beliebig viele Account-Slots ($N \ge 1$) ohne Beschränkung. Unterstützt flexible Modell-Provider analog zu OpenCode sowie die **exakte Google-OAuth-Methode der Upstream-Version**.
