@@ -29,7 +29,7 @@ jobs:
 
       - name: Verify launcher permissions
         run: |
-          chmod +x bin/* install.sh tests/run_all_tests.sh
+          chmod +x bin/* install.sh tests/run_all_tests.sh antigravity-history-mcp/run_server.sh
 
       - name: Run all AGY test suites
         run: |
