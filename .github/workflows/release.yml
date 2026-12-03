@@ -34,7 +34,7 @@ jobs:
 
       - name: Make scripts executable
         run: |
-          chmod +x bin/* install.sh tests/run_all_tests.sh
+          chmod +x bin/* install.sh tests/run_all_tests.sh antigravity-history-mcp/run_server.sh
 
       - name: Run verification test suite
         run: |

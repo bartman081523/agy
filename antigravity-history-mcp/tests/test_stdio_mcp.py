@@ -2,14 +2,17 @@
 Integration test for stdio MCP protocol against run_server.sh.
 """
 import json
+import os
 import subprocess
 import unittest
 
 
 class TestStdioMCPProtocol(unittest.TestCase):
     def test_initialize_and_list_tools(self):
+        mcp_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        runner = os.path.join(mcp_dir, "run_server.sh")
         proc = subprocess.Popen(
-            ["/run/media/julian/ML6/agy/antigravity-history-mcp/run_server.sh"],
+            [runner],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -28,6 +28,8 @@ class TestTaskAutomation(unittest.TestCase):
         self.assertIn("Background Tasks", text)
         self.assertIn("in_progress", text)
         self.assertIn("done", text)
+        self.assertIn("Post-Push CI Verification", text)
+        self.assertIn("gh run list", text)
 
     def test_install_task_automation_rule(self):
         rule_path = install_task_automation_rule(self.test_dir)
