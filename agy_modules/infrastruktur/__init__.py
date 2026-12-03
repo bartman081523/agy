@@ -1,7 +1,7 @@
 """AGY Infrastructure Modules"""
 from .context_manager import ContextManager
 from .audio_token_guard import AudioTokenGuard
-from .mcp_sync import sync_mcp_servers
+from .mcp_sync import sync_mcp_servers, ensure_antigravity_history_mcp_ready
 from .skills_sync import sync_claude_skills, normalize_skill_frontmatter
 from .updater import check_for_updates, self_update, get_current_version
 from .quota_guard import (

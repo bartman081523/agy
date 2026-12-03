@@ -2,7 +2,13 @@
 Tests for Antigravity MCP Server tools.
 """
 import json
+import os
+import sys
 import unittest
+
+_MCP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _MCP_DIR not in sys.path:
+    sys.path.insert(0, _MCP_DIR)
 
 import server
 
@@ -86,6 +92,11 @@ class TestAntigravityMCPTools(unittest.TestCase):
         list_res = server.list_skills()
         list_data = parse_mcp_output(list_res)
         self.assertIn("skills", list_data)
+        if list_data["count"] == 0 and not (
+            os.path.isdir(os.path.expanduser("~/.gemini/config/skills"))
+            or os.path.isdir(os.path.expanduser("~/.claude/skills"))
+        ):
+            self.skipTest("No local skills directory present")
         self.assertGreater(list_data["count"], 0)
 
         # Search skills
@@ -97,6 +108,8 @@ class TestAntigravityMCPTools(unittest.TestCase):
         list_res = server.list_rules()
         list_data = parse_mcp_output(list_res)
         self.assertIn("rules", list_data)
+        if list_data["count"] == 0 and not os.path.isdir(os.path.expanduser("~/.gemini/config/rules")):
+            self.skipTest("No local rules directory present")
         self.assertGreater(list_data["count"], 0)
 
 

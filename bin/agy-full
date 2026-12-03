@@ -252,12 +252,14 @@ while [ $# -gt 0 ]; do
         --compress)
             export AGY_COMPRESS="$2"
             export AGY_COMPRESS_TOKENS="$(python3 -c "from agy_modules.infrastruktur.quota_guard import parse_token_size; print(parse_token_size('$2'))")"
+            export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_COMPRESS_TOKENS}"
             shift 2
             ;;
         --compress=*)
             c_val="${1#*=}"
             export AGY_COMPRESS="$c_val"
             export AGY_COMPRESS_TOKENS="$(python3 -c "from agy_modules.infrastruktur.quota_guard import parse_token_size; print(parse_token_size('$c_val'))")"
+            export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_COMPRESS_TOKENS}"
             shift
             ;;
         --provider)
@@ -326,7 +328,7 @@ if os.path.exists(os.path.join(cwd, '.git')) or os.path.exists(os.path.join(cwd,
 
 if '${AGY_INFRASTRUCTURE}' == '1':
     from agy_modules.infrastruktur import sync_mcp_servers, sync_claude_skills
-    sync_mcp_servers()
+    sync_mcp_servers(install_history_deps=('${IS_PROBE}' == '0'))
     sync_claude_skills(workspace_dir=cwd)
 
 for t in set(targets):
@@ -364,6 +366,16 @@ fi
 
 # Synchronize active account credentials to keyring and environment
 eval "$(python3 "${REPO_DIR}/agy_modules/infrastruktur/quota_guard.py" --sync-active-account --export-env 2>/dev/null || true)"
+
+# Ensure native agy auto-compaction actually triggers (upstream ignores AGY_COMPRESS
+# and raised defaults on 1M / custom models past the degradation point).
+if [ -z "${AGY_CLI_AUTO_COMPACT_OVERRIDE:-}" ] && [ "${AGY_AUTO_COMPACT:-1}" != "0" ]; then
+    if [ -n "${AGY_COMPRESS_TOKENS:-}" ]; then
+        export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_COMPRESS_TOKENS}"
+    elif [ "${AGY_SYMCOMP}" = "1" ]; then
+        export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_DEFAULT_AUTO_COMPACT:-262144}"
+    fi
+fi
 
 if [ "$QUOTA_GUARD_ACTIVE" = "1" ]; then
     GUARD_ARGS=()
