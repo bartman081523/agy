@@ -154,12 +154,14 @@ while [ $# -gt 0 ]; do
         --compress)
             export AGY_COMPRESS="$2"
             export AGY_COMPRESS_TOKENS="$(python3 -c "from agy_modules.infrastruktur.quota_guard import parse_token_size; print(parse_token_size('$2'))")"
+            export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_COMPRESS_TOKENS}"
             shift 2
             ;;
         --compress=*)
             c_val="${1#*=}"
             export AGY_COMPRESS="$c_val"
             export AGY_COMPRESS_TOKENS="$(python3 -c "from agy_modules.infrastruktur.quota_guard import parse_token_size; print(parse_token_size('$c_val'))")"
+            export AGY_CLI_AUTO_COMPACT_OVERRIDE="${AGY_COMPRESS_TOKENS}"
             shift
             ;;
         --provider)
@@ -213,7 +215,11 @@ fi
 
 # Sync MCP and Skills configuration if infrastructure is active
 if [ "${AGY_INFRASTRUCTURE}" = "1" ]; then
-    python3 "${REPO_DIR}/agy_modules/infrastruktur/mcp_sync.py" >/dev/null 2>&1 || true
+    if [ "$IS_PROBE" = "0" ]; then
+        python3 "${REPO_DIR}/agy_modules/infrastruktur/mcp_sync.py" --install-deps >/dev/null 2>&1 || true
+    else
+        python3 "${REPO_DIR}/agy_modules/infrastruktur/mcp_sync.py" >/dev/null 2>&1 || true
+    fi
     python3 "${REPO_DIR}/agy_modules/infrastruktur/skills_sync.py" >/dev/null 2>&1 || true
 fi
 

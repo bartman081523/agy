@@ -1762,6 +1762,286 @@ class TestOpenCodeGoAndPriority(unittest.TestCase):
         self.assertTrue(guard._is_quota_line("RESOURCE_EXHAUSTED: quota limit reached"))
         self.assertFalse(guard._is_quota_line("All good, no limits here"))
 
+    def test_auto_compact_override_wiring(self):
+        """--compress, AGY_SYMCOMP=1, and OpenCode Go must wire AGY_CLI_AUTO_COMPACT_OVERRIDE."""
+        from agy_modules.infrastruktur.quota_guard import (
+            DEFAULT_AUTO_COMPACT_TOKENS,
+            resolve_auto_compact_override,
+        )
+
+        # 1. Explicit user override wins over everything
+        self.assertEqual(
+            resolve_auto_compact_override({
+                "AGY_CLI_AUTO_COMPACT_OVERRIDE": "80%",
+                "AGY_COMPRESS": "128k",
+                "AGY_SYMCOMP": "1",
+            }),
+            "80%",
+        )
+
+        # 2. Opt-out via AGY_AUTO_COMPACT=0 disables automatic override
+        self.assertIsNone(
+            resolve_auto_compact_override({"AGY_AUTO_COMPACT": "0", "AGY_SYMCOMP": "1"})
+        )
+
+        # 3. --compress / AGY_COMPRESS converts to exact token count
+        self.assertEqual(resolve_auto_compact_override({"AGY_COMPRESS": "128k"}), "131072")
+        self.assertEqual(resolve_auto_compact_override({"AGY_COMPRESS_TOKENS": "200000"}), "200000")
+
+        # 4. Default 256K for AGY_SYMCOMP=1 (agy-full) or OpenCode Go custom proxy
+        self.assertEqual(
+            resolve_auto_compact_override({"AGY_SYMCOMP": "1"}),
+            str(DEFAULT_AUTO_COMPACT_TOKENS),
+        )
+        self.assertEqual(
+            resolve_auto_compact_override({"AGY_PROVIDER": "custom", "AGY_BASE_URL": "http://127.0.0.1:8849/v1"}),
+            str(DEFAULT_AUTO_COMPACT_TOKENS),
+        )
+
+        # 5. Profile application forwards AGY_CLI_AUTO_COMPACT_OVERRIDE into child env
+        go = AccountProfile(
+            index=0,
+            name="opencode-go",
+            provider="custom",
+            model="deepseek-v4.1-flash",
+            base_url="http://127.0.0.1:8849/v1",
+        )
+        _, env_go = go.apply_to_environment_and_cmd(["agy"], {})
+        self.assertEqual(env_go.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), str(DEFAULT_AUTO_COMPACT_TOKENS))
+
+        _, env_compress = go.apply_to_environment_and_cmd(["agy"], {"AGY_COMPRESS": "128k"})
+        self.assertEqual(env_compress.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "131072")
+
+
+class TestOAuthScopesAndMockCacheGuard(unittest.TestCase):
+    """Regression tests for commits 599d3d2, 3c524c4, a48a671 & mock-cache fix."""
+
+    def test_has_required_scopes_rejects_explicit_non_aicode_even_without_refresh_token(self):
+        acc_bad = AccountProfile(
+            name="unscoped",
+            index=0,
+            provider="google",
+            oauth_data={"token": {"access_token": "at", "scope": "openid email profile"}},
+        )
+        self.assertFalse(acc_bad.has_required_scopes())
+
+        acc_good = AccountProfile(
+            name="scoped",
+            index=1,
+            provider="google",
+            oauth_data={"token": {"access_token": "at", "scope": "openid https://www.googleapis.com/auth/aicode"}},
+        )
+        self.assertTrue(acc_good.has_required_scopes())
+
+        # Empty scope with no refresh_token stays backwards-compatible (True)
+        acc_legacy = AccountProfile(
+            name="legacy",
+            index=2,
+            provider="google",
+            oauth_data={"token": {"access_token": "at"}},
+        )
+        self.assertTrue(acc_legacy.has_required_scopes())
+
+    def test_get_upstream_oauth_credentials_ignores_and_never_caches_mock_values(self):
+        from unittest.mock import patch
+        from agy_modules.infrastruktur import quota_guard as qg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = os.path.join(tmp, ".gemini", "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            cache_file = os.path.join(cli_dir, ".oauth_credentials_cache.json")
+
+            # Seed poisoned mock cache
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"client_id": "mock-client-id.apps.googleusercontent.com", "client_secret": "mock-client-secret-placeholder"}, f)
+
+            # With no binary installed, fallback returns mock values in memory but writes nothing to cache!
+            with patch.dict(os.environ, {"HOME": tmp}), \
+                 patch("shutil.which", return_value=None), \
+                 patch.object(os.path, "expanduser", side_effect=lambda p: p.replace("~", tmp, 1) if p.startswith("~") else p):
+                os.remove(cache_file)
+                cid, sec = qg.get_upstream_oauth_credentials()
+                self.assertTrue(cid.startswith("mock-"))
+                self.assertFalse(os.path.exists(cache_file), "Mock credentials must never be persisted to cache")
+
+            # Non-mock cached credentials ARE returned directly from cache
+            with open(cache_file, "w", encoding="utf-8") as f:
+                json.dump({"client_id": "real-cid-123.apps.googleusercontent.com", "client_secret": "real-sec-456"}, f)
+            with patch.object(os.path, "expanduser", side_effect=lambda p: p.replace("~", tmp, 1) if p.startswith("~") else p):
+                cid2, sec2 = qg.get_upstream_oauth_credentials()
+                self.assertEqual((cid2, sec2), ("real-cid-123.apps.googleusercontent.com", "real-sec-456"))
+
+
+class TestAccountCooldownsSyncAndKeyringGuard(unittest.TestCase):
+    """Regression tests for commits 599d3d2 and 3c524c4."""
+
+    def test_reset_all_cooldowns_preserves_active_index(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "account_quotas.json")
+            cfg_path = os.path.join(tmp, "accounts.json")
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            acc0 = AccountProfile(name="a0", index=0, exhausted_until=time.time() + 900)
+            acc1 = AccountProfile(name="a1", index=1, exhausted_until=time.time() + 900)
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump([acc0.to_dict(), acc1.to_dict()], f)
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump({"_active": 1}, f)
+
+            mgr = MultiAccountManager(config_path=cfg_path, state_path=state_path, ledger_path=ledger_path)
+            mgr.reset_all_cooldowns()
+
+            with open(state_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved.get("_active"), 1)
+            self.assertEqual(mgr.accounts[0].exhausted_until, 0.0)
+            self.assertEqual(mgr.accounts[1].exhausted_until, 0.0)
+
+    def test_sync_active_credentials_switches_away_from_unlicensed_or_unscoped(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "account_quotas.json")
+            cfg_path = os.path.join(tmp, "accounts.json")
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            acc_bad = AccountProfile(
+                name="bad@example.com",
+                index=0,
+                provider="google",
+                oauth_data={"id_token_email": "bad@example.com", "token": {"access_token": "a", "scope": "openid email"}},
+            )
+            acc_ok = AccountProfile(
+                name="ok@example.com",
+                index=1,
+                provider="google",
+                oauth_data={"id_token_email": "ok@example.com", "token": {"access_token": "b", "scope": "https://www.googleapis.com/auth/aicode", "expiry": time.time() + 3600}},
+            )
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump([acc_bad.to_dict(), acc_ok.to_dict()], f)
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump({"_active": 0}, f)
+
+            mgr = MultiAccountManager(config_path=cfg_path, state_path=state_path, ledger_path=ledger_path)
+            with patch("agy_modules.infrastruktur.quota_guard.get_keyring_oauth_data", return_value={"id_token_email": "bad@example.com"}), \
+                 patch("agy_modules.infrastruktur.quota_guard.set_keyring_oauth_data") as mset, \
+                 patch.object(mgr.accounts[1], "ensure_fresh_token", return_value=True), \
+                 patch.object(mgr.accounts[1], "fetch_realtime_quota", return_value={"is_licensed": True, "pct": 95.0}):
+                # Active index getter ignores unscoped keyring account
+                self.assertEqual(mgr.get_active_account_index(), 1)
+
+                # Direct sync when _active points at bad also switches to ok
+                with patch.object(mgr, "get_active_account_index", return_value=0):
+                    chosen = mgr.sync_active_credentials()
+                    self.assertIs(chosen, mgr.accounts[1])
+                    self.assertGreaterEqual(mset.call_count, 1)
+
+
+class TestPopenIoRetryAndStatuslineLicense(unittest.TestCase):
+    """Regression tests for commits f926179 (_popen_with_io_retry) and 1fdd1fb (No License statusline)."""
+
+    def test_popen_with_io_retry_retries_transient_eio_and_etxtbsy(self):
+        import errno
+        from unittest.mock import patch
+        from agy_modules.infrastruktur.quota_guard import _popen_with_io_retry
+
+        calls = {"n": 0}
+        sentinel = object()
+
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.EIO, "Input/output error")
+            if calls["n"] == 2:
+                raise OSError(errno.ETXTBSY, "Text file busy")
+            return sentinel
+
+        with patch("agy_modules.infrastruktur.quota_guard.time.sleep"):
+            res = _popen_with_io_retry(flaky, max_retries=3, delay=0.0)
+        self.assertIs(res, sentinel)
+        self.assertEqual(calls["n"], 3)
+
+        enoent_calls = {"n": 0}
+
+        def missing():
+            enoent_calls["n"] += 1
+            raise OSError(errno.ENOENT, "No such file")
+
+        with self.assertRaises(OSError):
+            _popen_with_io_retry(missing, max_retries=3, delay=0.0)
+        self.assertEqual(enoent_calls["n"], 1)
+
+    def test_statusline_shows_no_license_403_and_cooldown(self):
+        from unittest.mock import patch
+        from agy_modules.infrastruktur.quota_guard import get_statusline_string
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "accounts.json")
+            state_path = os.path.join(tmp, "account_quotas.json")
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            acc = AccountProfile(
+                name="unlicensed",
+                index=0,
+                provider="google",
+                auth_type="oauth",
+                oauth_data={"token": {"access_token": "x"}},
+                exhausted_until=time.time() + 120,
+            )
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump([acc.to_dict()], f)
+            mgr = MultiAccountManager(config_path=cfg_path, state_path=state_path, ledger_path=ledger_path)
+            mgr.accounts[0]._realtime_quota_cache = {"is_licensed": False, "pct": 0.0}
+            with patch.object(mgr, "get_active_account_index", return_value=0), \
+                 patch("agy_modules.infrastruktur.quota_guard.get_latest_context_fill", return_value=(1000, 100000, 1.0)):
+                line = get_statusline_string(mgr)
+            self.assertIn("No License (403)", line)
+
+
+class TestAgyFullLauncherEndToEnd(unittest.TestCase):
+    """End-to-end launcher test for SSH stripping (a48a671) and auto-compact overrides."""
+
+    def test_agy_full_strips_ssh_vars_and_sets_auto_compact_override(self):
+        import subprocess
+        repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        launcher = os.path.join(repo_dir, "bin", "agy-full")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_agy = os.path.join(tmp, "mock_agy.sh")
+            env_dump = os.path.join(tmp, "child_env.json")
+            with open(mock_agy, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    'python3 -c \'import json, os; open(os.environ["MOCK_ENV_DUMP"], "w").write(json.dumps(dict(os.environ)))\'\n'
+                )
+            os.chmod(mock_agy, 0o755)
+
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "BASE_AGY": mock_agy,
+                "MOCK_ENV_DUMP": env_dump,
+                "SSH_CLIENT": "1.2.3.4 123 22",
+                "SSH_CONNECTION": "1.2.3.4 123 5.6.7.8 22",
+                "SSH_TTY": "/dev/pts/9",
+                "DBUS_SESSION_BUS_ADDRESS": "",
+            }
+
+            common_flags = [
+                "--no-epistemic", "--no-symbolic", "--no-socratic",
+                "--no-infra", "--no-quota-guard", "--no-tui-status",
+            ]
+            p1 = subprocess.run([launcher, *common_flags], env=base_env, cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            with open(env_dump, "r", encoding="utf-8") as f:
+                child1 = json.load(f)
+            self.assertNotIn("SSH_CLIENT", child1)
+            self.assertNotIn("SSH_CONNECTION", child1)
+            self.assertNotIn("SSH_TTY", child1)
+            self.assertEqual(child1.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "262144")
+
+            p2 = subprocess.run([launcher, *common_flags, "--compress", "128k"], env=base_env, cwd=tmp, capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            with open(env_dump, "r", encoding="utf-8") as f:
+                child2 = json.load(f)
+            self.assertEqual(child2.get("AGY_CLI_AUTO_COMPACT_OVERRIDE"), "131072")
 
 
 if __name__ == "__main__":

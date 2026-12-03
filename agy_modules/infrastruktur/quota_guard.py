@@ -113,6 +113,40 @@ def parse_token_size(size_str: Optional[str]) -> int:
         return 1_048_576
 
 
+DEFAULT_AUTO_COMPACT_TOKENS = 262_144  # 256K: matches historical agy compact threshold & avoids >450k context rot
+
+
+def resolve_auto_compact_override(env: Dict[str, str]) -> Optional[str]:
+    """Compute effective AGY_CLI_AUTO_COMPACT_OVERRIDE value for upstream `agy`.
+
+    Precedence:
+      1. Explicit `AGY_CLI_AUTO_COMPACT_OVERRIDE` already set by the user -> keep it.
+      2. Opt-out via `AGY_AUTO_COMPACT=0` -> return None.
+      3. `--compress` / `AGY_COMPRESS_TOKENS` / `AGY_COMPRESS` -> convert to token count.
+      4. `AGY_SYMCOMP=1` or OpenCode Go / custom proxy (`:8849`) -> default 256K (`262144`)
+         (unless overridden via `AGY_DEFAULT_AUTO_COMPACT`).
+    """
+    existing = str(env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "")).strip()
+    if existing:
+        return existing
+    if str(env.get("AGY_AUTO_COMPACT", "1")).strip() == "0":
+        return None
+
+    compress_raw = str(env.get("AGY_COMPRESS_TOKENS") or env.get("AGY_COMPRESS") or "").strip()
+    if compress_raw:
+        return str(parse_token_size(compress_raw))
+
+    is_symcomp = str(env.get("AGY_SYMCOMP", "")).strip() == "1"
+    base_url = str(env.get("AGY_BASE_URL") or env.get("GOOGLE_GEMINI_BASE_URL") or env.get("OPENAI_BASE_URL") or "")
+    is_custom_proxy = str(env.get("AGY_PROVIDER", "")).strip().lower() == "custom" or ":8849" in base_url
+    if is_symcomp or is_custom_proxy:
+        default_spec = str(env.get("AGY_DEFAULT_AUTO_COMPACT", "")).strip()
+        if default_spec:
+            return str(parse_token_size(default_spec))
+        return str(DEFAULT_AUTO_COMPACT_TOKENS)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Duration parsing
 # ---------------------------------------------------------------------------
@@ -458,7 +492,12 @@ def get_upstream_oauth_credentials() -> tuple[str, str]:
                 cdata = json.load(cf)
             cached_cid = cdata.get("client_id", "")
             cached_sec = cdata.get("client_secret", "")
-            if cached_cid and cached_sec:
+            if (
+                cached_cid
+                and cached_sec
+                and not cached_cid.startswith("mock-")
+                and not cached_sec.startswith("mock-")
+            ):
                 return cached_cid, cached_sec
         except Exception:
             pass
@@ -488,23 +527,27 @@ def get_upstream_oauth_credentials() -> tuple[str, str]:
             except Exception:
                 continue
 
+    is_mock = False
     # Fallback to CI mock credentials if running in environments without the upstream binary
     if not cid:
         cid = "mock-client-id.apps.googleusercontent.com"
+        is_mock = True
     if not sec:
         sec = "mock-client-secret-placeholder"
+        is_mock = True
 
-    try:
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        with open(cache_path, "w", encoding="utf-8") as cf:
-            json.dump({
-                "binary_path": os.path.expanduser("~/.local/bin/agy"),
-                "mtime": time.time(),
-                "client_id": cid,
-                "client_secret": sec,
-            }, cf)
-    except Exception:
-        pass
+    if not is_mock:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as cf:
+                json.dump({
+                    "binary_path": os.path.expanduser("~/.local/bin/agy"),
+                    "mtime": time.time(),
+                    "client_id": cid,
+                    "client_secret": sec,
+                }, cf)
+        except Exception:
+            pass
 
     return cid, sec
 
@@ -993,14 +1036,14 @@ class AccountProfile:
         if not self.is_oauth():
             return True
         tok = self.oauth_data.get("token", {})
-        refresh_tok = tok.get("refresh_token")
-        if not refresh_tok:
-            return True
         scope_str = tok.get("scope", "")
         if "aicode" in scope_str:
             return True
         if scope_str and "aicode" not in scope_str:
             return False
+        refresh_tok = tok.get("refresh_token")
+        if not refresh_tok:
+            return True
 
         # In mock / test environments, allow
         acc_tok = str(tok.get("access_token", ""))
@@ -1180,6 +1223,10 @@ class AccountProfile:
 
         if self.base_url:
             out_env["AGY_BASE_URL"] = self.base_url
+
+        compact_override = resolve_auto_compact_override(out_env)
+        if compact_override:
+            out_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = compact_override
 
         return out_cmd, out_env
 
@@ -4369,12 +4416,14 @@ if __name__ == "__main__":
             toks = parse_token_size(c_val)
             os.environ["AGY_COMPRESS"] = str(c_val)
             os.environ["AGY_COMPRESS_TOKENS"] = str(toks)
+            os.environ["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(toks)
             i += 2
         elif arg.startswith("--compress="):
             c_val = arg.split("=", 1)[1]
             toks = parse_token_size(c_val)
             os.environ["AGY_COMPRESS"] = str(c_val)
             os.environ["AGY_COMPRESS_TOKENS"] = str(toks)
+            os.environ["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = str(toks)
             i += 1
         elif arg in ("--provider",) and i + 1 < len(args):
             os.environ["AGY_PROVIDER"] = args[i + 1].lower()

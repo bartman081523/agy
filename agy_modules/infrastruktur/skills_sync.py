@@ -114,7 +114,7 @@ def sync_claude_skills(
     stamp_file = os.path.join(gemini_config_dir, ".skills_sync_stamp")
     dir_mtime = os.path.getmtime(claude_skills_dir) if os.path.exists(claude_skills_dir) else 0
     needs_normalization = True
-    if os.path.exists(stamp_file):
+    if not dry_run and os.path.exists(stamp_file):
         try:
             with open(stamp_file, "r", encoding="utf-8") as sf:
                 if float(sf.read().strip()) == dir_mtime:

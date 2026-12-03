@@ -100,5 +100,69 @@ description: 'A completely clean description.'
         self.assertGreater(res["total_skills"], 50)
 
 
+    def test_stamp_caching_and_dry_run_still_validates(self):
+        """Regression for commit 3014ee9: dry_run=False writes/uses stamp, dry_run=True never skips broken files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            claude_dir = os.path.join(tmp, "claude_skills")
+            gemini_cfg = os.path.join(tmp, "gemini_cfg")
+            skill_dir = os.path.join(claude_dir, "good-skill")
+            os.makedirs(skill_dir)
+            skill_md = os.path.join(skill_dir, "SKILL.md")
+            with open(skill_md, "w", encoding="utf-8") as f:
+                f.write("---\nname: good-skill\ndescription: Works cleanly.\n---\n\nBody.\n")
+
+            res1 = sync_claude_skills(claude_skills_dir=claude_dir, gemini_config_dir=gemini_cfg, dry_run=False)
+            self.assertEqual(res1["errors"], [])
+            stamp = os.path.join(gemini_cfg, ".skills_sync_stamp")
+            self.assertTrue(os.path.exists(stamp))
+
+            # Modify SKILL.md inside subdir (parent dir mtime unchanged!) with unclosed frontmatter missing description
+            with open(skill_md, "w", encoding="utf-8") as f:
+                f.write("---\nname: good-skill\n")
+
+            # dry_run=True MUST still detect the invalid file despite matching stamp
+            res_dry = sync_claude_skills(claude_skills_dir=claude_dir, gemini_config_dir=gemini_cfg, dry_run=True)
+            self.assertEqual(len(res_dry["errors"]), 1)
+
+            # Adding a new subdir bumps dir_mtime and invalidates stamp cache
+            new_skill = os.path.join(claude_dir, "added-skill")
+            os.makedirs(new_skill)
+            with open(os.path.join(new_skill, "SKILL.md"), "w", encoding="utf-8") as f:
+                f.write("---\nname: added-skill\ndescription: New.\n---\n")
+            res2 = sync_claude_skills(claude_skills_dir=claude_dir, gemini_config_dir=gemini_cfg, dry_run=False)
+            self.assertEqual(res2["total_skills"], 2)
+
+    def test_sanitize_skills_strips_leaks_and_preserves_whitelist(self):
+        from scripts.sanitize_skills import export_sanitized_skills, sanitize_text, verify_skills_dir
+
+        raw = (
+            "Path /home/julian/secret/file and /run/media/julian/ML6/agy/work "
+            "plus Ursula Schulte and Julian Schulte-Eckardt.\n"
+        )
+        cleaned = sanitize_text(raw, "other-skill/SKILL.md")
+        self.assertNotIn("Julian Schulte-Eckardt", cleaned)
+        self.assertNotIn("Ursula Schulte", cleaned)
+        self.assertNotIn("/home/julian", cleaned)
+        self.assertIn("~/projects", cleaned)
+
+        # Whitelisted StoryWriter files preserve Mustermann-mapped character names but strip paths & dev user
+        sw_cleaned = sanitize_text(raw, "StoryWriterMind.json.txt")
+        self.assertIn("Ursula Schulte", sw_cleaned)
+        self.assertNotIn("/home/julian", sw_cleaned)
+        self.assertNotIn("Julian Schulte-Eckardt", sw_cleaned)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src")
+            dst = os.path.join(tmp, "dst")
+            os.makedirs(os.path.join(src, "demo"))
+            with open(os.path.join(src, "demo", "SKILL.md"), "w", encoding="utf-8") as f:
+                f.write(raw)
+
+            self.assertTrue(len(verify_skills_dir(src)) > 0)
+            count = export_sanitized_skills(src, dst)
+            self.assertEqual(count, 1)
+            self.assertEqual(verify_skills_dir(dst), [])
+
+
 if __name__ == "__main__":
     unittest.main()

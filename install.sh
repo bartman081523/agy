@@ -4,6 +4,7 @@
 #
 # Universal installer for the Antigravity Full-Stack Suite, including:
 #   - Full-Stack Mod Launcher (agy-full, agy-modular, agy-epistemic, etc.)
+#   - Bundled Antigravity History MCP Server (antigravity-history-mcp)
 #   - Universal Prompts from bartman081523/prompts
 #   - Sanitized Antigravity & Claude Skills Hub
 #   - Multi-Account Quota Guard & Native Bubbletea Statusline
@@ -11,7 +12,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/google-antigravity/antigravity-cli/main/install.sh | bash
 #   or locally:
-#   ./install.sh [--help] [--dry-run] [--no-skills] [--no-prompts]
+#   ./install.sh [--help] [--dry-run] [--no-skills] [--no-prompts] [--no-mcp]
 # ==============================================================================
 
 set -euo pipefail
@@ -37,6 +38,7 @@ GITHUB_REPO="bartman081523/agy"
 DRY_RUN=0
 INSTALL_SKILLS=1
 INSTALL_PROMPTS=1
+INSTALL_MCP=1
 
 show_help() {
     cat << EOF
@@ -49,6 +51,7 @@ Options:
   --dry-run       Preview actions without making changes
   --no-skills     Skip installing skills
   --no-prompts    Skip cloning prompts repository
+  --no-mcp        Skip installing and registering antigravity-history MCP
   --help, -h      Show this help message
 EOF
 }
@@ -63,6 +66,9 @@ for arg in "$@"; do
             ;;
         --no-prompts)
             INSTALL_PROMPTS=0
+            ;;
+        --no-mcp)
+            INSTALL_MCP=0
             ;;
         --help|-h)
             show_help
@@ -270,7 +276,31 @@ if [ "$INSTALL_SKILLS" = "1" ]; then
     fi
 fi
 
-# 7. Configure Native StatusLine and Task Rules
+# 7. Install & Register Antigravity History MCP Server
+if [ "$INSTALL_MCP" = "1" ]; then
+    echo "${CYAN}--> Installing and registering antigravity-history MCP server...${RESET}"
+    MCP_DIR="${TARGET_REPO_DIR}/antigravity-history-mcp"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "    [dry-run] Would ensure fastmcp runtime in ${MCP_DIR}/venv and register antigravity-history in ${HOME}/.gemini/config/mcp_config.json"
+    else
+        if [ -f "${MCP_DIR}/run_server.sh" ]; then
+            chmod +x "${MCP_DIR}/run_server.sh"
+        fi
+        MCP_SYNC_OUT="$(python3 "${TARGET_REPO_DIR}/agy_modules/infrastruktur/mcp_sync.py" --install-deps 2>/dev/null || true)"
+        if echo "${MCP_SYNC_OUT}" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('status')=='synced' else 1)" 2>/dev/null; then
+            HIST_STATUS="$(echo "${MCP_SYNC_OUT}" | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('antigravity_history') or {}).get('status','unknown'))" 2>/dev/null || echo "unknown")"
+            if [ "${HIST_STATUS}" = "error" ]; then
+                echo "${YELLOW}    ⚠ antigravity-history MCP registered in ${HOME}/.gemini/config/mcp_config.json, but fastmcp install failed (retry online via ${MCP_DIR}/run_server.sh).${RESET}"
+            else
+                echo "    ✓ antigravity-history MCP ready (${HIST_STATUS}) and registered in ${HOME}/.gemini/config/mcp_config.json"
+            fi
+        else
+            echo "${YELLOW}    Notice: antigravity-history MCP registration finished with warnings.${RESET}"
+        fi
+    fi
+fi
+
+# 8. Configure Native StatusLine and Task Rules
 echo "${CYAN}--> Configuring native StatusLine and global task rules...${RESET}"
 if [ "$DRY_RUN" = "0" ]; then
     python3 "${TARGET_REPO_DIR}/agy_modules/infrastruktur/quota_guard.py" --setup-statusline 2>/dev/null || true
@@ -286,7 +316,7 @@ install_task_automation_rule(global_rules)
     sync 2>/dev/null || true
 fi
 
-# 8. Check PATH configuration
+# 9. Check PATH configuration
 echo ""
 case ":${PATH}:" in
     *":${BIN_DIR}:"*)
@@ -302,13 +332,14 @@ echo "${GREEN}${BOLD}✓ Antigravity Full-Stack Mod successfully installed!${RES
 echo "${GREEN}${BOLD}================================================================${RESET}"
 echo ""
 echo "Installed Launchers in ${BOLD}${BIN_DIR}${RESET}:"
-echo "  • ${CYAN}agy-full${RESET}        - Full-stack agent (Epistemic + Symbolic + Socratic + SymComp + Quota)"
-echo "  • ${CYAN}agy-modular${RESET}     - Configurable stack with modular flags"
-echo "  • ${CYAN}agy-epistemic${RESET}   - Rigorous empirical falsification mode"
-echo "  • ${CYAN}agy-symbolic${RESET}    - Cognitive construct tracking mode"
-echo "  • ${CYAN}agy-socratic${RESET}    - Dialectical three-move inquiry mode"
-echo "  • ${CYAN}agy-symcomp${RESET}     - Autonomous construct token compactor"
-echo "  • ${CYAN}agy-login${RESET}       - Interactive Multi-Account & Google OAuth Manager"
+echo "  • ${CYAN}agy-full${RESET}            - Full-stack agent (Epistemic + Symbolic + Socratic + SymComp + Quota)"
+echo "  • ${CYAN}agy-modular${RESET}         - Configurable stack with modular flags"
+echo "  • ${CYAN}agy-epistemic${RESET}       - Rigorous empirical falsification mode"
+echo "  • ${CYAN}agy-symbolic${RESET}        - Cognitive construct tracking mode"
+echo "  • ${CYAN}agy-socratic${RESET}        - Dialectical three-move inquiry mode"
+echo "  • ${CYAN}agy-symcomp${RESET}         - Autonomous construct token compactor"
+echo "  • ${CYAN}agy-login${RESET}           - Interactive Multi-Account & Google OAuth Manager"
+echo "  • ${CYAN}antigravity-history${RESET} - Bundled MCP server (~/.gemini/config/mcp_config.json)"
 echo ""
 
 if [ "$PATH_CONFIGURED" = "0" ]; then
