@@ -3,22 +3,37 @@
 Standard library only: `http.server` for HTTP, `ThreadingHTTPServer` so a
 long-lived SSE subscriber cannot block a request. No Node, no Bun, no OpenCode.
 
-Endpoints (see `__init__` for the verified contract):
+Endpoints (see `schema` for the verified contract):
 
-    GET  /api/info
-    GET  /api/session
-    POST /api/session
-    GET  /api/session/<id>
-    GET  /api/session/<id>/message
-    POST /api/session/<id>/prompt
-    GET  /api/event
+    GET  /api/info                          GET  /api/mcp
+    GET  /api/session                       GET  /api/project
+    POST /api/session                       PATCH /api/project/<id>
+    GET  /api/session/<id>                  GET  /api/location
+    PATCH /api/session/<id>                 POST /api/location/reload
+    DELETE /api/session/<id>                GET  /api/agent
+    GET  /api/session/<id>/message          GET  /api/config
+    GET  /api/session/<id>/message/<msg>    GET  /api/config/shell
+    POST /api/session/<id>/prompt           GET  /api/vcs
+    GET  /api/session/<id>/inbox            GET  /api/vcs/status
+    POST /api/session/<id>/interrupt        GET  /api/vcs/branch
+    POST /api/session/<id>/revert/stage     GET  /api/vcs/diff
+    GET  /api/session/<id>/diff             GET  /api/credential
+    GET  /api/session/<id>/permission       POST /api/credential
+    GET  /api/session/active                GET  /api/event
+    POST /api/pair                          GET  /auth/connect/<code>
 
 Auth
 ----
-HTTP Basic with any username and the configured password, a bearer session
-token, or a pairing code — the same three the App already sends. With no
-password configured the server is open, which is only safe on loopback; the
-CLI refuses to bind a non-loopback address without one.
+HTTP Basic with any username, a bearer token, or a session cookie — each
+carrying either the configured password or a session token the pairing flow
+issued. With no password configured the server is open, which is only safe on
+loopback; the CLI refuses to bind a non-loopback address without one.
+
+Pairing
+-------
+`POST /api/pair` issues a single-use code; `GET /auth/connect/<code>` redeems
+it for a session token, which the App then stores in place of the password.
+Rotating the password revokes every token at once.
 
 Writes
 ------
@@ -43,18 +58,50 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import schema
 from .lan import PeerRegistry
+from .pairing import (
+    CredentialStore,
+    PairingStore,
+    SESSION_TTL_SECONDS,
+    issue_session,
+    resolve_password,
+    stored_endpoint,
+    verify_session,
+)
 from .sources import AntigravitySource, ConversationMeta
 
 DEFAULT_PORT = 47800
-DEFAULT_VERSION = "1.6.0"
 
 # Event names the App subscribes to; a subscription filter arrives as
 # ?types=server.connected&types=session.* in the query string.
 EVENT_CONNECTED = "server.connected"
+
+# The App reads this cookie name from the pairing redirect. It is the one
+# opencode derives from the host, kept fixed here because the connector
+# serves one address per process.
+SESSION_COOKIE = "opencode_session"
+
+
+def default_version() -> str:
+    """The version this checkout is, read from `VERSION` next to the package.
+
+    Hard-coding it meant a running connector kept reporting an old version
+    after an update, which made a fixed build look broken.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (os.path.join(here, "..", "..", "VERSION"),
+                      os.path.join(here, "..", "VERSION")):
+        try:
+            with open(os.path.normpath(candidate), "r", encoding="utf-8") as handle:
+                value = handle.read().strip()
+            if value:
+                return value
+        except OSError:
+            continue
+    return "0.0.0"
 
 
 class EventBus:
@@ -150,17 +197,20 @@ class ConnectorState:
     """Everything a request handler needs, built once."""
 
     def __init__(self, source: AntigravitySource, password: Optional[str] = None,
-                 version: str = DEFAULT_VERSION, tmp_dir: Optional[str] = None,
+                 version: Optional[str] = None, tmp_dir: Optional[str] = None,
                  agy_command: Optional[List[str]] = None,
-                 hostname: Optional[str] = None) -> None:
+                 hostname: Optional[str] = None,
+                 state_dir: Optional[str] = None) -> None:
         self.source = source
         self.password = password
-        self.version = version
+        self.version = version or default_version()
         self.tmp_dir = tmp_dir or "/tmp"
         self.agy_command = agy_command or ["agy"]
         self.hostname = hostname or socket.gethostname()
         self.events = EventBus()
         self.peers: List[Any] = []
+        self.pairing = PairingStore(directory=state_dir)
+        self.credentials = CredentialStore(directory=state_dir)
         self._sessions: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -228,15 +278,28 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         password = self.state.password
         if not password:
             return True
+
+        def accepted(candidate: str) -> bool:
+            """The password itself, or a session token this password signed.
+
+            The App stores whatever the pairing flow returned, so a token has
+            to work everywhere the password does — otherwise the first request
+            after pairing fails.
+            """
+            if not candidate:
+                return False
+            if hmac.compare_digest(candidate, password):
+                return True
+            return verify_session(candidate, password)
+
         header = self.headers.get("authorization", "")
         if not header:
             # Browsers pass a session token as a cookie after pairing.
             cookie = self.headers.get("cookie", "")
             for part in cookie.split(";"):
                 name, _, value = part.strip().partition("=")
-                if name in ("opencode_session", "agy_session") and value:
-                    if hmac.compare_digest(value.strip(), password):
-                        return True
+                if name in (SESSION_COOKIE, "agy_session") and value:
+                    return accepted(unquote(value.strip()))
             return False
         if header.lower().startswith("basic "):
             try:
@@ -244,9 +307,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             except Exception:
                 return False
             _, _, supplied = decoded.partition(":")
-            return hmac.compare_digest(supplied, password)
+            return accepted(supplied)
         if header.lower().startswith("bearer "):
-            return hmac.compare_digest(header.split(" ", 1)[1].strip(), password)
+            return accepted(header.split(" ", 1)[1].strip())
         return False
 
     def do_OPTIONS(self) -> None:  # noqa: N802
@@ -258,6 +321,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
 
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
     def do_DELETE(self) -> None:  # noqa: N802
         self._dispatch("DELETE")
 
@@ -267,16 +333,46 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
 
+        # Pairing first: `/auth/connect/<code>` is not under /api, and the
+        # session routes below would otherwise never see it.
+        if path.startswith("/auth/connect/") and method == "GET":
+            return self._handle_connect(unquote(path[len("/auth/connect/"):]))
+
         if path in ("/api/info", "/api/server/info") and method == "GET":
             return self._handle_info()
         if path == "/api/project" and method == "GET":
             return self._handle_projects(query)
+        if path.startswith("/api/project/") and method == "PATCH":
+            return self._handle_project_update(path[len("/api/project/"):])
         if path == "/api/location" and method == "GET":
             return self._handle_location(query)
+        if path == "/api/location/reload" and method == "POST":
+            return self._handle_location_reload(query)
         if path == "/api/agent" and method == "GET":
             return self._handle_agents(query)
         if path == "/api/config" and method == "GET":
             return self._handle_config()
+        if path == "/api/config/shell" and method == "GET":
+            return self._handle_shells()
+        if path == "/api/mcp" and method == "GET":
+            return self._handle_mcp(query)
+        if path == "/api/vcs" and method == "GET":
+            return self._handle_vcs_info(query)
+        if path == "/api/vcs/status" and method == "GET":
+            return self._handle_vcs_status(query)
+        if path == "/api/vcs/branch" and method == "GET":
+            return self._handle_vcs_branch(query)
+        if path == "/api/vcs/diff" and method == "GET":
+            return self._handle_vcs_diff(query)
+        if path == "/api/credential":
+            if method == "GET":
+                return self._handle_credential_list()
+            if method == "POST":
+                return self._handle_credential_create()
+        if path.startswith("/api/credential/"):
+            return self._handle_credential_item(method, path[len("/api/credential/"):])
+        if path == "/api/permission/request" and method == "GET":
+            return self._handle_permission_requests(query)
         if path == "/api/session/active" and method == "GET":
             return self._handle_active()
         if path == "/api/session":
@@ -289,16 +385,53 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if path == "/api/pair" and method == "POST":
             return self._handle_pair()
 
-        match = re.match(r"^/api/session/([^/]+)(?:/(message|prompt))?$", path)
+        match = re.match(
+            r"^/api/session/([^/]+)(?:/(message|prompt|inbox|interrupt|background"
+            r"|diff|permission|view|revert/stage|revert/commit|revert|model"
+            r"|move)(?:/([^/]+))?)?$",
+            path,
+        )
         if match:
             session_id_value = unquote(match.group(1))
             tail = match.group(2)
-            if tail is None and method == "GET":
-                return self._handle_session_get(session_id_value)
+            extra = unquote(match.group(3)) if match.group(3) else None
+            if tail is None:
+                if method == "GET":
+                    return self._handle_session_get(session_id_value)
+                if method == "PATCH":
+                    return self._handle_session_update(session_id_value)
+                if method == "DELETE":
+                    return self._handle_session_remove(session_id_value)
             if tail == "message" and method == "GET":
+                if extra:
+                    return self._handle_message_get(session_id_value, extra)
                 return self._handle_messages(session_id_value, query)
             if tail == "prompt" and method == "POST":
                 return self._handle_prompt(session_id_value)
+            if tail == "inbox" and method == "GET":
+                return self._handle_inbox_list(session_id_value)
+            if tail == "inbox" and method == "DELETE":
+                return self._handle_noop(204)
+            if tail == "interrupt" and method == "POST":
+                return self._handle_interrupt(session_id_value)
+            if tail == "background" and method == "POST":
+                return self._handle_noop(204)
+            if tail == "diff" and method == "GET":
+                return self._handle_session_diff(session_id_value)
+            if tail == "permission" and method == "GET":
+                return self._handle_session_permissions(session_id_value)
+            if tail == "view" and method == "POST":
+                return self._handle_noop(204)
+            if tail == "revert/stage" and method == "POST":
+                return self._handle_revert_stage(session_id_value)
+            if tail == "revert/commit" and method == "POST":
+                return self._handle_noop(204)
+            if tail == "revert" and method == "DELETE":
+                return self._handle_noop(204)
+            if tail == "model" and method == "POST":
+                return self._handle_noop(204)
+            if tail == "move" and method == "POST":
+                return self._handle_noop(204)
 
         # Anything else: an explicit 404 rather than a silent hang.
         self._error("NotFoundError", f"No route for {method} {path}", 404)
@@ -319,11 +452,55 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._json(payload)
 
     def _handle_pair(self) -> None:
+        """`POST /api/pair` — a single-use code, valid for five minutes.
+
+        Returning the password here (as an earlier version did) made the App
+        store the long-lived secret in place of a token, and left the
+        `/auth/connect/<code>` link that `opencode pair` prints dead.
+        """
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        # The App exchanges a pairing code for a token; with a single shared
-        # password the token is the password itself, so pairing is idempotent.
-        self._json({"code": self.state.password or "", "expires_in": 300})
+        if not self.state.password:
+            return self._error("ForbiddenError",
+                               "Pairing needs a password; start with --password", 403)
+        self._json(self.state.pairing.issue())
+
+    def _handle_connect(self, code: str) -> None:
+        """`GET /auth/connect/<code>` — redeem a code for a session token.
+
+        Browsers get a cookie and a redirect to the app; a JSON client gets
+        `{token}`. Either way the code is spent, so a leaked link cannot be
+        replayed. The wording of the failure matches opencode's, which the App
+        shows verbatim.
+        """
+        password = self.state.password
+        if not password:
+            return self._error("ForbiddenError",
+                               "Pairing needs a password; start with --password", 403)
+        if not self.state.pairing.consume(code):
+            return self._error(
+                "UnauthorizedError",
+                "This pairing link expired or was already used. "
+                "Run agy-connector pair to get a new one.",
+                401,
+            )
+
+        token = issue_session(password)
+        if not token:
+            return self._error("UnauthorizedError", "Cannot issue a session token", 401)
+
+        accept = self.headers.get("accept", "")
+        if "text/html" in accept:
+            cookie = (f"{SESSION_COOKIE}={quote(token)}; Path=/; HttpOnly; "
+                      f"SameSite=Lax; Max-Age={SESSION_TTL_SECONDS}")
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/")
+            self.send_header("Set-Cookie", cookie)
+            self.send_header("Content-Length", "0")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            return
+        self._json({"token": token})
 
     def _handle_projects(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/project` — the App's project switcher.
@@ -391,6 +568,379 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         self._json(schema.active_sessions([]))
+
+    # -- endpoints the App calls beyond listing ------------------------------
+    def _handle_noop(self, status: int = 204) -> None:
+        """A mutation the connector has no state for, answered honestly.
+
+        The App validates every response against a schema, so a wrong shape is
+        worse than an empty one. 204 means "accepted, nothing to report",
+        which is true: there is no agent loop here to interrupt, no revert
+        boundary to stage, no model to switch.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({}, status)
+
+    def _handle_session_update(self, session_id_value: str) -> None:
+        """`PATCH /api/session/<id>` — title/archived are not persisted here.
+
+        Antigravity's own database is append-only from this side, so accepting
+        the change and reporting nothing is the honest answer; a 404 would
+        make the App drop the session from its list.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if schema.conversation_id(session_id_value) is None \
+                and self.state.lookup_session(session_id_value) is None:
+            return self._error("InvalidRequestError", "Malformed session id", 400)
+        body = self._read_json(allow_empty=True) or {}
+        local = self.state.lookup_session(session_id_value)
+        if local is not None:
+            if isinstance(body.get("title"), str) and body["title"].strip():
+                local["title"] = body["title"].strip()
+                local["time"]["updated"] = schema.now_ms()
+                self.state.events.publish("session.updated", {"session": local})
+        self._json({}, 204)
+
+    def _handle_session_remove(self, session_id_value: str) -> None:
+        """`DELETE /api/session/<id>` — only locally created sessions go."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        with self.state._lock:
+            existed = self.state._sessions.pop(session_id_value, None) is not None
+        if existed:
+            self.state.events.publish("session.deleted", {"sessionID": session_id_value})
+            return self._json({}, 204)
+        if schema.conversation_id(session_id_value) is not None:
+            return self._error("ForbiddenError",
+                               "Antigravity conversations are read-only here", 403)
+        self._error("SessionNotFoundError", "Session not found", 404)
+
+    def _handle_message_get(self, session_id_value: str, message_id: str) -> None:
+        """`GET /api/session/<id>/message/<msgID>` — one message by ID."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        conversation = schema.conversation_id(session_id_value)
+        if conversation is None or not self.state.source.exists(conversation):
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        for message in self._conversation_messages(conversation):
+            if message["id"] == message_id:
+                return self._json({"data": message})
+        self._error("MessageNotFoundError", "Message not found", 404)
+
+    def _conversation_messages(self, conversation: str) -> List[Dict[str, Any]]:
+        turns = self.state.source.turns(conversation)
+        messages: List[Dict[str, Any]] = []
+        for turn in turns:
+            if turn["role"] == "user":
+                messages.append(schema.user_message(
+                    schema.message_id(conversation, turn["idx"], "u"),
+                    turn["time_ms"] if "time_ms" in turn else schema.now_ms(),
+                    turn["text"],
+                ))
+            else:
+                messages.append(schema.assistant_message(
+                    schema.message_id(conversation, turn["idx"], "a"),
+                    turn["time_ms"] if "time_ms" in turn else schema.now_ms(),
+                    [schema.text_part(turn["text"])],
+                ))
+        return messages
+
+    def _handle_inbox_list(self, session_id_value: str) -> None:
+        """`GET /api/session/<id>/inbox` — nothing is queued for delivery.
+
+        True by construction: a prompt runs as its own agy process, so there is
+        no queue between the App and an agent.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if schema.conversation_id(session_id_value) is None \
+                and self.state.lookup_session(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._json({"data": []})
+
+    def _handle_interrupt(self, session_id_value: str) -> None:
+        """`POST /api/session/<id>/interrupt` — `{interrupted: false}`.
+
+        The schema requires the field, and `false` is the truth: no execution
+        is owned by this process.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if schema.conversation_id(session_id_value) is None \
+                and self.state.lookup_session(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._json({"interrupted": False})
+
+    def _handle_session_diff(self, session_id_value: str) -> None:
+        """`GET /api/session/<id>/diff` — `{data: []}`.
+
+        Antigravity does not record per-turn file snapshots the way opencode
+        does, so there is no diff to report. An empty list decodes cleanly.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if schema.conversation_id(session_id_value) is None \
+                and self.state.lookup_session(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._json({"data": []})
+
+    def _handle_session_permissions(self, session_id_value: str) -> None:
+        """`GET /api/session/<id>/permission` — no pending requests."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({"data": []})
+
+    def _handle_revert_stage(self, session_id_value: str) -> None:
+        """`POST /api/session/<id>/revert/stage` — no revert boundary.
+
+        The response must carry `data.messageID`, so the requested one is
+        echoed back with no files attached. Staging is a no-op because nothing
+        was ever snapshotted.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json(allow_empty=True) or {}
+        message_id = body.get("messageID") or schema.message_id(
+            schema.conversation_id(session_id_value) or "0" * 32, 0, "u")
+        self._json({"data": {"messageID": message_id}})
+
+    def _handle_permission_requests(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/permission/request` — wrapped as `{location, data}`."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({"location": {"directory": directory}, "data": []})
+
+    def _handle_shells(self) -> None:
+        """`GET /api/config/shell` — the shells the connector can offer.
+
+        Empty is honest: prompts run through `agy`, not through a terminal the
+        App drives. A wrong option shape would break its settings screen.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json([])
+
+    def _handle_mcp(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/mcp` — `{location, data}` of MCP servers.
+
+        The connector's own peer tools are exposed over MCP to *agents*, not to
+        the App, so the App sees none. Empty is the correct answer.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({"location": {"directory": directory}, "data": []})
+
+    def _handle_location_reload(self, query: Dict[str, List[str]]) -> None:
+        """`POST /api/location/reload` — nothing is cached to invalidate."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({}, 204)
+
+    def _handle_project_update(self, project_id: str) -> None:
+        """`PATCH /api/project/<id>` — echoes the project it knows.
+
+        Names live in Antigravity's own store; renaming is accepted and has no
+        effect here rather than failing the App's settings screen.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json(allow_empty=True) or {}
+        for meta in self.state.source.list_conversations(limit=500):
+            directory = _first_directory(meta.workspace)
+            if not directory:
+                continue
+            candidate = meta.project_id or _project_id_for(directory)
+            if candidate != project_id:
+                continue
+            return self._json(schema.project_info(
+                project_id=candidate,
+                canonical=directory,
+                created=meta.last_modified_ms,
+                updated=meta.last_modified_ms,
+                name=body.get("name") or os.path.basename(directory.rstrip("/")),
+            ))
+        self._error("ProjectNotFoundError", "Project not found", 404)
+
+    # -- credentials -------------------------------------------------------
+    def _handle_credential_list(self) -> None:
+        """`GET /api/credential` — `{data: [entry]}`."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({"data": self.state.credentials.list()})
+
+    def _handle_credential_create(self) -> None:
+        """`POST /api/credential` — stores one integration credential.
+
+        The value is a secret. It goes to a 0600 file and is echoed back only
+        in this response, which is what the App expects; it is never logged.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        integration_id = (body.get("integrationID") or "").strip()
+        if not integration_id:
+            return self._error("InvalidRequestError", "integrationID is required", 400)
+        value = body.get("value")
+        if not isinstance(value, dict):
+            return self._error("InvalidRequestError", "value must be an object", 400)
+        try:
+            entry = self.state.credentials.create(
+                integration_id=integration_id,
+                label=(body.get("label") or integration_id),
+                value=value,
+                credential_id=body.get("id"),
+                activate=body.get("activate", True),
+            )
+        except ValueError as exc:
+            return self._error("ConflictError", str(exc), 409)
+        self._json({"data": entry})
+
+    def _handle_credential_item(self, method: str, remainder: str) -> None:
+        """`/api/credential/<id>` and `/api/credential/<id>/activate`."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        credential_id, _, action = remainder.partition("/")
+        credential_id = unquote(credential_id)
+
+        if action == "activate" and method == "POST":
+            if self.state.credentials.activate(credential_id):
+                return self._json({}, 204)
+            return self._error("NotFoundError", "Credential not found", 404)
+
+        if method == "PATCH" and not action:
+            body = self._read_json(allow_empty=True) or {}
+            label = body.get("label")
+            if not isinstance(label, str) or not label.strip():
+                return self._error("InvalidRequestError", "label is required", 400)
+            if self.state.credentials.update(credential_id, label=label) is None:
+                return self._error("NotFoundError", "Credential not found", 404)
+            return self._json({}, 204)
+
+        if method == "DELETE" and not action:
+            if self.state.credentials.remove(credential_id):
+                return self._json({}, 204)
+            return self._error("NotFoundError", "Credential not found", 404)
+
+        self._error("NotFoundError", f"No route for {method} /api/credential/{remainder}", 404)
+
+    # -- version control ---------------------------------------------------
+    def _git(self, directory: str, *args: str) -> Optional[str]:
+        """Run git in `directory`; None when it is not a repository.
+
+        Read-only by construction: only the plumbing the App asks for.
+        """
+        try:
+            result = subprocess.run(
+                ["git", "-C", directory, *args],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout
+
+    def _vcs_directory(self, query: Dict[str, List[str]]) -> str:
+        directory = (query.get("directory") or [None])[0]
+        if directory:
+            return directory
+        newest = self.state.source.list_conversations(limit=1)
+        return (_first_directory(newest[0].workspace) if newest else "") \
+            or os.path.expanduser("~")
+
+    def _handle_vcs_info(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/vcs` — `{location, data: {branch: {current, default}}}`."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._vcs_directory(query)
+        branch: Dict[str, Any] = {}
+        current = self._git(directory, "rev-parse", "--abbrev-ref", "HEAD")
+        if current:
+            branch["current"] = current.strip()
+        default = self._git(directory, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        if default:
+            branch["default"] = default.strip().split("/")[-1]
+        info: Dict[str, Any] = {"branch": branch}
+        if branch:
+            info["provider"] = "git"
+        self._json({"location": {"directory": directory}, "data": info})
+
+    def _handle_vcs_status(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/vcs/status` — uncommitted files, as the App lists them."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._vcs_directory(query)
+        raw = self._git(directory, "status", "--porcelain") or ""
+        statuses: List[Dict[str, Any]] = []
+        for line in raw.splitlines():
+            if len(line) < 4:
+                continue
+            code, _, path = line[:2], line[2], line[3:]
+            kind = "modified"
+            if "A" in code or "?" in code:
+                kind = "added"
+            elif "D" in code:
+                kind = "deleted"
+            statuses.append({"file": path, "additions": 0,
+                             "deletions": 0, "status": kind})
+        self._json({"location": {"directory": directory}, "data": statuses})
+
+    def _handle_vcs_branch(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/vcs/branch` — a flat array of branch names."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._vcs_directory(query)
+        raw = self._git(directory, "branch", "--format=%(refname:short)") or ""
+        names = [line.strip() for line in raw.splitlines() if line.strip()]
+        search = (query.get("search") or [None])[0]
+        if search:
+            names = [name for name in names if search in name]
+        try:
+            limit = int((query.get("limit") or ["200"])[0])
+        except ValueError:
+            limit = 200
+        self._json({"location": {"directory": directory}, "data": names[:limit]})
+
+    def _handle_vcs_diff(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/vcs/diff` — per-file patches against HEAD.
+
+        `mode` decides the range; only `working` has a meaning here, and it is
+        what the App opens by default.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._vcs_directory(query)
+        raw = self._git(directory, "diff", "HEAD", "--numstat") or ""
+        patches: Dict[str, str] = {}
+        patch_raw = self._git(directory, "diff", "HEAD") or ""
+        for block in patch_raw.split("diff --git "):
+            if not block.strip():
+                continue
+            header, _, body = block.partition("\n")
+            parts = header.split(" b/")
+            if len(parts) < 2:
+                continue
+            patches[parts[1].strip()] = "diff --git " + block
+        diffs: List[Dict[str, Any]] = []
+        for line in raw.splitlines():
+            fields = line.split("\t")
+            if len(fields) < 3:
+                continue
+            additions, deletions, path = fields[0], fields[1], fields[2]
+            diffs.append({
+                "file": path,
+                "patch": patches.get(path, ""),
+                "additions": int(additions) if additions.isdigit() else 0,
+                "deletions": int(deletions) if deletions.isdigit() else 0,
+                "status": "modified",
+            })
+        self._json({"location": {"directory": directory}, "data": diffs})
 
     def _handle_session_list(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
@@ -473,20 +1023,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("SessionNotFoundError", "Session not found", 404)
 
         turns = self.state.source.turns(conversation)
-        messages: List[Dict[str, Any]] = []
-        for turn in turns[-limit:]:
-            if turn["role"] == "user":
-                messages.append(schema.user_message(
-                    schema.message_id(conversation, turn["idx"], "u"),
-                    turn["time_ms"] if "time_ms" in turn else schema.now_ms(),
-                    turn["text"],
-                ))
-            else:
-                messages.append(schema.assistant_message(
-                    schema.message_id(conversation, turn["idx"], "a"),
-                    turn["time_ms"] if "time_ms" in turn else schema.now_ms(),
-                    [schema.text_part(turn["text"])],
-                ))
+        messages: List[Dict[str, Any]] = self._conversation_messages(conversation)
+        messages = messages[-limit:] if limit < len(messages) else messages
 
         if messages:
             last = turns[-1]
@@ -649,12 +1187,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             self.state.events.unsubscribe(channel)
 
     # -- helpers ----------------------------------------------------------
-    def _read_json(self) -> Optional[Dict[str, Any]]:
+    def _read_json(self, allow_empty: bool = False) -> Optional[Dict[str, Any]]:
         try:
             length = int(self.headers.get("content-length") or 0)
         except ValueError:
             length = 0
         if length <= 0:
+            if allow_empty:
+                return {}
             self._error("InvalidRequestError", "Body required", 400)
             return None
         if length > 4 * 1024 * 1024:
@@ -705,8 +1245,9 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
           password: Optional[str] = None, conv_dir: Optional[str] = None,
           summaries_db: Optional[str] = None,
           agy_command: Optional[List[str]] = None,
-          version: str = DEFAULT_VERSION,
-          peers: Optional[List[Any]] = None) -> ThreadingHTTPServer:
+          version: Optional[str] = None,
+          peers: Optional[List[Any]] = None,
+          state_dir: Optional[str] = None) -> ThreadingHTTPServer:
     """Build (but do not start) the connector server."""
     if not password and not is_loopback(host):
         raise ValueError(
@@ -716,7 +1257,7 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
 
     source = AntigravitySource(conv_dir=conv_dir, summaries_db=summaries_db)
     state = ConnectorState(source, password=password, version=version,
-                          agy_command=agy_command)
+                          agy_command=agy_command, state_dir=state_dir)
     if peers:
         state.peers = peers
 
@@ -727,6 +1268,95 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
     return server
 
 
+def _print_pairing(host: str, port: int, password: str,
+                   state_dir: Optional[str] = None) -> int:
+    """`agy-connector pair` — issue a code and print the links to open.
+
+    The same shape `opencode pair` prints, because the App's scanner and its
+    paste field both expect `/auth/connect/<code>`. Links work once.
+    """
+    from .pairing import PairingStore
+
+    store = PairingStore(directory=state_dir)
+    issued = store.issue()
+    code = issued["code"]
+    minutes = max(1, int(issued["expires_in"] / 60))
+
+    addresses: List[str] = []
+    if is_loopback(host):
+        addresses.append(f"http://127.0.0.1:{port}")
+    else:
+        addresses.append(f"http://{host}:{port}")
+        # The LAN address is what the phone can actually reach; the bind
+        # address may be 0.0.0.0, which is not routable.
+        if host in ("0.0.0.0", "::"):
+            try:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                probe.connect(("192.168.255.255", 1))
+                local = probe.getsockname()[0]
+                probe.close()
+                if local and local != "0.0.0.0":
+                    addresses.append(f"http://{local}:{port}")
+            except OSError:
+                pass
+
+    print("")
+    print(f"  Open a link to connect. Links work once and expire in {minutes} minutes.")
+    print("")
+    for address in addresses:
+        print(f"  {address}/auth/connect/{code}")
+    print("")
+    print(f"  Password (if the App asks instead): {password}")
+    print("")
+    return 0
+
+
+def _service_command(action: str, host: str, port: int) -> int:
+    """`agy-connector service install|uninstall|status|restart`."""
+    from . import service as svc
+
+    if action == "install":
+        try:
+            info = svc.install(host=host, port=port)
+        except FileNotFoundError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"mode: {info['mode']}")
+        if info.get("unit"):
+            print(f"unit: {info['unit']}")
+        print(f"started: {'yes' if info.get('started') else 'no'}")
+        if info.get("detail"):
+            print(f"detail: {info['detail']}")
+        print(f"listening: http://{info['host']}:{info['port']}")
+        print(f"password: {info['password']}")
+        print("")
+        print("Connect the App with `agy-connector pair`, or type that password.")
+        return 0 if info.get("started") else 1
+
+    if action == "uninstall":
+        info = svc.uninstall()
+        print(f"stopped: {'yes' if info['stopped'] else 'nothing was running'}")
+        for path in info["removed"]:
+            print(f"removed: {path}")
+        return 0
+
+    if action == "restart":
+        info = svc.restart(host=host, port=port)
+        print(f"mode: {info['mode']}")
+        print(f"ok: {'yes' if info.get('ok', info.get('started')) else 'no'}")
+        if info.get("detail"):
+            print(f"detail: {info['detail']}")
+        return 0 if info.get("ok", info.get("started")) else 1
+
+    info = svc.status()
+    print(f"mode: {info['mode']}")
+    print(f"running: {'yes' if info['running'] else 'no'}")
+    for key in ("unit", "pid", "log", "detail"):
+        if info.get(key) not in (None, ""):
+            print(f"{key}: {info[key]}")
+    return 0 if info["running"] else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     import argparse
 
@@ -734,11 +1364,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="agy-connector",
         description="Serve Antigravity sessions to the OpenCode App (no OpenCode needed).",
     )
-    parser.add_argument("--host", default="127.0.0.1",
+    parser.add_argument("--host", default=None,
                         help="bind address (non-loopback requires --password)")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--password", default=os.environ.get("AGY_CONNECTOR_PASSWORD"),
                         help="shared password; also read from AGY_CONNECTOR_PASSWORD")
+    parser.add_argument("--state-dir", default=None,
+                        help="where pairing codes, credentials and the password live")
     parser.add_argument("--conv-dir", help="Antigravity conversations directory")
     parser.add_argument("--summaries-db", help="conversation_summaries.db path")
     parser.add_argument("--peer", action="append", default=[],
@@ -754,7 +1386,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="print readiness and exit (launcher validation)")
     parser.add_argument("--status", action="store_true",
                         help="print what would be served and exit")
+    parser.add_argument("command", nargs="?", choices=["serve", "pair", "service"],
+                        help="pair: print a pairing link; service: install|status|restart")
+    parser.add_argument("action", nargs="?",
+                        help="service action: install, uninstall, status, restart")
     args = parser.parse_args(argv)
+
+    stored = resolve_password(state_dir=args.state_dir)
+    if stored and not args.password:
+        args.password = stored
+    stored_host, stored_port = stored_endpoint(args.state_dir)
+
+    host = args.host or stored_host or ("0.0.0.0" if args.password else "127.0.0.1")
+    port = args.port or stored_port or DEFAULT_PORT
 
     if args.probe or args.status:
         source = AntigravitySource(conv_dir=args.conv_dir,
@@ -765,6 +1409,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"CONNECTOR: conversations={total} peers={len(peers)} "
                   f"transport={'http' if args.password else 'http(local)'} ok=1")
             return 0
+        print(f"version: {default_version()}")
         print(f"conversations: {total}")
         print(f"conversations dir: {source.conv_dir}")
         print(f"summaries db: {source.summaries_db}")
@@ -774,12 +1419,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                   + (f" (v{version})" if version else ""))
         return 0
 
-    password = args.password
-    if args.print_password and not password:
+    if args.command == "pair":
+        if not args.password:
+            print("error: pairing needs a password; start the server with "
+                  "--password or install the service", file=sys.stderr)
+            return 2
+        return _print_pairing(host, port, args.password, args.state_dir)
+
+    if args.command == "service":
+        action = args.action or "status"
+        if action not in ("install", "uninstall", "status", "restart"):
+            print(f"error: unknown service action {action!r}", file=sys.stderr)
+            return 2
+        return _service_command(action, host, port)
+
+    if args.print_password and not args.password:
         import secrets
 
-        password = secrets.token_urlsafe(32)
-        print(password, flush=True)
+        args.password = secrets.token_urlsafe(32)
+        print(args.password, flush=True)
 
     if args.quiet:
         os.environ["AGY_CONNECTOR_QUIET"] = "1"
@@ -794,21 +1452,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         server = serve(
-            host=args.host,
-            port=args.port,
-            password=password,
+            host=host,
+            port=port,
+            password=args.password,
             conv_dir=args.conv_dir,
             summaries_db=args.summaries_db,
             peers=peers,
+            state_dir=args.state_dir,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    host, port = server.server_address[:2]
-    print(f"connector listening on http://{host}:{port}", flush=True)
-    if password:
-        print(f"password: {password}", flush=True)
+    bound_host, bound_port = server.server_address[:2]
+    print(f"connector listening on http://{bound_host}:{bound_port}", flush=True)
+    print(f"version: {default_version()}", flush=True)
+    if args.password:
+        print("password: configured (not echoed; use `agy-connector pair`)", flush=True)
     else:
         print("no password (loopback only)", flush=True)
 

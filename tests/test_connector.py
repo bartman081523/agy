@@ -3,6 +3,7 @@
 The contract shapes here are the ones read from a live server's `/openapi.json`;
 these tests keep the mapping honest, not the upstream schema.
 """
+import http.client
 import json
 import os
 import sqlite3
@@ -337,6 +338,370 @@ class TestHttpContract(unittest.TestCase):
         payload = self._get(
             "/api/session?parentID=null&archived=false&order=desc&limit=50")
         self.assertTrue(all("parentID" not in item for item in payload["data"]))
+
+
+class TestPairingFlow(unittest.TestCase):
+    """The exchange `opencode pair` and the App's scanner depend on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        summaries = os.path.join(self.tmp.name, "summaries.db")
+        _steps_db(os.path.join(self.tmp.name, f"{CID}.db"), [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Hallo")),
+        ])
+        _summaries_db(summaries, [
+            (CID, "Titel", "", 1, "2026-12-13 09:00:00+00:00",
+             '["file:///tmp"]', "proj"),
+        ])
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            summaries_db=summaries, state_dir=self.state.name)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       kwargs={"poll_interval": 0.1}, daemon=True)
+        self.thread.start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _request(self, path, method="GET", password="pw", body=None,
+                 headers=None):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        if password:
+            request.add_header("Authorization",
+                               "Basic " + b64encode(f"opencode:{password}".encode()).decode())
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                raw = response.read().decode()
+                return response.status, (json.loads(raw) if raw else None), response.headers
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode()
+            return exc.code, (json.loads(raw) if raw else None), exc.headers
+
+    def _pair(self):
+        status, payload, _ = self._request("/api/pair", method="POST", body={})
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def test_pair_returns_a_single_use_code_not_the_password(self):
+        """Returning the password here made the App store the long-lived secret."""
+        payload = self._pair()
+        self.assertIn("code", payload)
+        self.assertIn("expires_in", payload)
+        self.assertEqual(payload["expires_in"], 300)
+        self.assertNotEqual(payload["code"], "pw")
+
+    def test_each_pair_issues_a_new_code(self):
+        self.assertNotEqual(self._pair()["code"], self._pair()["code"])
+
+    def test_connect_returns_a_token_that_authenticates(self):
+        code = self._pair()["code"]
+        status, payload, _ = self._request(f"/auth/connect/{code}", password=None)
+        self.assertEqual(status, 200, payload)
+        token = payload["token"]
+        self.assertNotEqual(token, "pw")
+        status, info, _ = self._request("/api/info", password=token)
+        self.assertEqual(status, 200, info)
+        self.assertIn("version", info)
+
+    def test_connect_link_works_only_once(self):
+        code = self._pair()["code"]
+        first, _, _ = self._request(f"/auth/connect/{code}", password=None)
+        second, payload, _ = self._request(f"/auth/connect/{code}", password=None)
+        self.assertEqual(first, 200)
+        self.assertEqual(second, 401)
+        self.assertIn("expired or was already used", payload["message"])
+
+    def test_unknown_code_is_401(self):
+        status, payload, _ = self._request("/auth/connect/nope", password=None)
+        self.assertEqual(status, 401)
+        self.assertEqual(payload["_tag"], "UnauthorizedError")
+
+    def test_browser_gets_a_cookie_and_a_redirect(self):
+        code = self._pair()["code"]
+        # http.client has no redirect logic, so the 302 and its headers are
+        # visible instead of being followed to `/` and reported as a 404.
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request("GET", f"/auth/connect/{code}",
+                               headers={"Accept": "text/html"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 302)
+            cookie = response.getheader("Set-Cookie") or ""
+            self.assertIn("opencode_session=", cookie)
+            self.assertIn("HttpOnly", cookie)
+            self.assertEqual(response.getheader("Location"), "/")
+        finally:
+            connection.close()
+
+    def test_token_works_as_bearer_and_as_cookie(self):
+        code = self._pair()["code"]
+        _, payload, _ = self._request(f"/auth/connect/{code}", password=None)
+        token = payload["token"]
+        status, _, _ = self._request("/api/info", password=None,
+                                     headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(status, 200)
+        status, _, _ = self._request("/api/info", password=None,
+                                     headers={"Cookie": f"opencode_session={token}"})
+        self.assertEqual(status, 200)
+
+    def test_wrong_token_is_rejected(self):
+        status, _, _ = self._request("/api/info", password="1234.deadbeef")
+        self.assertEqual(status, 401)
+
+    def test_pairing_needs_a_password(self):
+        """An open loopback server cannot issue tokens that mean anything."""
+        tmp = tempfile.TemporaryDirectory()
+        state = tempfile.TemporaryDirectory()
+        server = serve(port=0, conv_dir=tmp.name, state_dir=state.name)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+        try:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/pair", method="POST", data=b"{}")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(request, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+            tmp.cleanup()
+            state.cleanup()
+
+
+class TestCredentialEndpoints(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            state_dir=self.state.name)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _request(self, path, method="GET", body=None):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                raw = response.read().decode()
+                return response.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode()
+            return exc.code, (json.loads(raw) if raw else None)
+
+    def test_empty_list(self):
+        status, payload = self._request("/api/credential")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {"data": []})
+
+    def test_create_list_activate_remove(self):
+        value = {"type": "key", "key": "s3cret"}
+        status, payload = self._request("/api/credential", method="POST", body={
+            "integrationID": "github", "label": "GitHub", "value": value})
+        self.assertEqual(status, 200, payload)
+        entry = payload["data"]
+        self.assertTrue(entry["active"])
+        self.assertEqual(entry["value"], value)
+
+        status, payload = self._request("/api/credential")
+        self.assertEqual(len(payload["data"]), 1)
+
+        status, _ = self._request(f"/api/credential/{entry['id']}", method="PATCH",
+                                  body={"label": "Renamed"})
+        self.assertEqual(status, 204)
+
+        status, _ = self._request(f"/api/credential/{entry['id']}/activate",
+                                  method="POST")
+        self.assertEqual(status, 204)
+
+        status, _ = self._request(f"/api/credential/{entry['id']}", method="DELETE")
+        self.assertEqual(status, 204)
+        self.assertEqual(self._request("/api/credential")[1], {"data": []})
+
+    def test_duplicate_id_conflicts(self):
+        body = {"id": "cred_x", "integrationID": "github", "label": "A",
+                "value": {"type": "key", "key": "k"}}
+        self.assertEqual(self._request("/api/credential", method="POST", body=body)[0], 200)
+        self.assertEqual(self._request("/api/credential", method="POST", body=body)[0], 409)
+
+    def test_missing_integration_id_is_400(self):
+        status, payload = self._request("/api/credential", method="POST",
+                                        body={"value": {"type": "key", "key": "k"}})
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["_tag"], "InvalidRequestError")
+
+
+class TestAppSurface(unittest.TestCase):
+    """The endpoints the App calls beyond listing sessions.
+
+    A wrong shape fails its client-side schema check, which is worse than an
+    honest empty answer, so each of these asserts the exact body.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        _steps_db(os.path.join(self.tmp.name, f"{CID}.db"), [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Frage")),
+            (1, 15, _pb_string(1, "Antwort")),
+        ])
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            state_dir=self.state.name)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _request(self, path, method="GET", body=None):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                raw = response.read().decode()
+                return response.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode()
+            return exc.code, (json.loads(raw) if raw else None)
+
+    def test_inbox_is_an_empty_data_list(self):
+        self.assertEqual(self._request(f"/api/session/ses_{CID}/inbox"),
+                         (200, {"data": []}))
+
+    def test_inbox_cancel_is_204(self):
+        self.assertEqual(self._request(
+            f"/api/session/ses_{CID}/inbox/msg_x", method="DELETE")[0], 204)
+
+    def test_interrupt_reports_nothing_running(self):
+        self.assertEqual(self._request(
+            f"/api/session/ses_{CID}/interrupt", method="POST"),
+            (200, {"interrupted": False}))
+
+    def test_session_update_is_204(self):
+        self.assertEqual(self._request(
+            f"/api/session/ses_{CID}", method="PATCH", body={"title": "Neu"})[0], 204)
+
+    def test_session_diff_is_empty(self):
+        self.assertEqual(self._request(f"/api/session/ses_{CID}/diff"),
+                         (200, {"data": []}))
+
+    def test_session_permissions_are_empty(self):
+        self.assertEqual(self._request(f"/api/session/ses_{CID}/permission"),
+                         (200, {"data": []}))
+
+    def test_revert_stage_echoes_the_message(self):
+        status, payload = self._request(
+            f"/api/session/ses_{CID}/revert/stage", method="POST",
+            body={"messageID": "msg_abc"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"]["messageID"], "msg_abc")
+
+    def test_revert_commit_and_clear_are_204(self):
+        self.assertEqual(self._request(
+            f"/api/session/ses_{CID}/revert/commit", method="POST")[0], 204)
+        self.assertEqual(self._request(
+            f"/api/session/ses_{CID}/revert", method="DELETE")[0], 204)
+
+    def test_message_by_id(self):
+        status, payload = self._request(f"/api/session/ses_{CID}/message")
+        self.assertEqual(status, 200)
+        message_id = payload["data"][0]["id"]
+        status, single = self._request(
+            f"/api/session/ses_{CID}/message/{message_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(single["data"]["id"], message_id)
+
+    def test_unknown_message_is_404(self):
+        self.assertEqual(self._request(
+            f"/api/session/ses_{CID}/message/msg_nope")[0], 404)
+
+    def test_mcp_is_wrapped_in_location(self):
+        status, payload = self._request("/api/mcp")
+        self.assertEqual(status, 200)
+        self.assertIn("location", payload)
+        self.assertEqual(payload["data"], [])
+
+    def test_shells_is_a_list(self):
+        self.assertEqual(self._request("/api/config/shell"), (200, []))
+
+    def test_permission_requests_are_wrapped(self):
+        status, payload = self._request("/api/permission/request")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"], [])
+        self.assertIn("directory", payload["location"])
+
+    def test_location_reload_is_204(self):
+        self.assertEqual(self._request("/api/location/reload", method="POST")[0], 204)
+
+    def test_vcs_info_answers_even_outside_a_repository(self):
+        status, payload = self._request("/api/vcs?directory=/nonexistent")
+        self.assertEqual(status, 200)
+        self.assertIn("branch", payload["data"])
+
+    def test_vcs_status_is_a_list(self):
+        status, payload = self._request("/api/vcs/status?directory=/nonexistent")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"], [])
+
+    def test_vcs_branch_is_a_list(self):
+        status, payload = self._request("/api/vcs/branch?directory=/nonexistent")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"], [])
+
+    def test_vcs_diff_is_a_list(self):
+        status, payload = self._request("/api/vcs/diff?directory=/nonexistent&mode=working")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"], [])
+
+    def test_project_update_unknown_is_404(self):
+        self.assertEqual(self._request(
+            "/api/project/nope", method="PATCH", body={"name": "x"})[0], 404)
+
+    def test_version_comes_from_the_version_file(self):
+        """A hard-coded default made an updated build keep reporting the old one."""
+        status, payload = self._request("/api/info")
+        self.assertEqual(status, 200)
+        with open(os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "VERSION"), encoding="utf-8") as handle:
+            self.assertEqual(payload["version"], handle.read().strip())
 
 
 class TestLoopbackGuard(unittest.TestCase):
