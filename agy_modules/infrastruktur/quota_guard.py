@@ -253,8 +253,31 @@ def format_remaining_time(seconds: float) -> str:
 # Log discovery & Context Fill
 # ---------------------------------------------------------------------------
 
-def find_latest_active_log_file() -> Optional[str]:
-    """Find the most recent CLI log file in ~/.gemini/antigravity-cli/."""
+def find_latest_active_log_file(pid: Optional[int] = None) -> Optional[str]:
+    """Find the active CLI log file for the current session or fallback to cli.log."""
+    env_log = os.environ.get("AGY_SESSION_LOG_FILE", "").strip()
+    if env_log and os.path.exists(env_log):
+        return env_log
+
+    if pid is not None and pid > 0:
+        fd_dir = f"/proc/{pid}/fd"
+        if os.path.isdir(fd_dir):
+            try:
+                candidates: List[str] = []
+                for entry in os.listdir(fd_dir):
+                    try:
+                        target = os.readlink(os.path.join(fd_dir, entry))
+                    except OSError:
+                        continue
+                    base = os.path.basename(target)
+                    if base.startswith("cli-") and base.endswith(".log") and os.path.exists(target):
+                        candidates.append(target)
+                if candidates:
+                    candidates.sort(key=lambda p: (0 if "cli-guard-" in os.path.basename(p) else 1, -os.path.getmtime(p)))
+                    return candidates[0]
+            except Exception:
+                pass
+
     home = os.path.expanduser("~")
     base_dir = os.path.join(home, ".gemini", "antigravity-cli")
     symlink_path = os.path.join(base_dir, "cli.log")
@@ -268,6 +291,26 @@ def find_latest_active_log_file() -> Optional[str]:
             files.sort(key=os.path.getmtime, reverse=True)
             return files[0]
     return None
+
+
+def _build_session_log_path(relaunch_index: int = 0) -> str:
+    """Create a unique per-session log path in ~/.gemini/antigravity-cli/log/."""
+    log_dir = os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "log")
+    os.makedirs(log_dir, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return os.path.join(log_dir, f"cli-guard-{stamp}_{os.getpid()}_{relaunch_index}.log")
+
+
+def _inject_session_log_arg(cmd: List[str], session_log_path: str) -> Tuple[List[str], str]:
+    """Ensure an agy command writes to an isolated --log-file unless user specified one."""
+    for idx, arg in enumerate(cmd):
+        if arg == "--log-file" and idx + 1 < len(cmd):
+            return list(cmd), cmd[idx + 1]
+        if arg.startswith("--log-file="):
+            return list(cmd), arg.split("=", 1)[1]
+    if len(cmd) > 0:
+        return [cmd[0], "--log-file", session_log_path] + cmd[1:], session_log_path
+    return ["--log-file", session_log_path], session_log_path
 
 
 def get_latest_context_fill(session_id: Optional[str] = None, target_window: Optional[int] = None) -> Tuple[int, int, float]:
@@ -898,10 +941,24 @@ class AccountProfile:
             return None
         return None
 
+    @staticmethod
+    def _is_expired_zero_cache(cached: Optional[Dict[str, Any]], now: float) -> bool:
+        """True if a zeroed cache entry already passed its reset_ts cooldown boundary."""
+        if not isinstance(cached, dict) or not cached.get("is_licensed", True):
+            return False
+        try:
+            pct = float(cached.get("pct", 100.0))
+        except (TypeError, ValueError):
+            pct = 100.0
+        reset_ts = cached.get("reset_ts")
+        return pct <= 0.0 and bool(reset_ts) and now >= float(reset_ts)
+
     def fetch_opencode_quota(self, allow_network: bool = True) -> Optional[Dict[str, Any]]:
         """Query OpenCode Go's usage endpoint (rolling/weekly/monthly percent used)."""
         now = time.time()
         cached = getattr(self, "_realtime_quota_cache", None)
+        if self._is_expired_zero_cache(cached, now):
+            cached = None
         if cached and (now - cached.get("ts", 0) < 60.0):
             return cached
         if not allow_network:
@@ -926,6 +983,8 @@ class AccountProfile:
             return cached
 
         usage = data.get("usage", {}) or {}
+        if not isinstance(usage, dict) or not any(usage.get(w) for w in ("rolling", "weekly", "monthly")):
+            return cached
         used_pct = 0.0
         buckets = []
         exhausted_resets = []
@@ -965,13 +1024,15 @@ class AccountProfile:
 
         now = time.time()
         cached = getattr(self, "_realtime_quota_cache", None)
+        if self._is_expired_zero_cache(cached, now):
+            cached = None
         if not force and cached and (now - cached.get("ts", 0) < 60.0):
             return cached
 
         if not allow_network:
             return cached
 
-        self.ensure_fresh_token()
+        self.ensure_fresh_token(sync_keyring=False)
         access_tok = self.oauth_data.get("token", {}).get("access_token")
         if not access_tok:
             return cached
@@ -992,11 +1053,15 @@ class AccountProfile:
             with urllib.request.urlopen(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 buckets = []
+                exhausted_resets = []
                 min_fraction = 1.0
                 for g in data.get("groups", []):
                     for b in g.get("buckets", []):
                         frac = float(b.get("remainingFraction", 0.0))
                         rt = b.get("resetTime")
+                        reset_ts = _parse_iso_z(rt) if rt else None
+                        if frac <= 0.0 and reset_ts:
+                            exhausted_resets.append(reset_ts)
                         min_fraction = min(min_fraction, frac)
                         buckets.append({
                             "window": b.get("window"),
@@ -1005,6 +1070,8 @@ class AccountProfile:
                             "pct": frac * 100.0,
                             "resetTime": rt,
                         })
+                if not buckets:
+                    return cached
                 pct = max(0.0, min(100.0, min_fraction * 100.0))
                 res = {
                     "ts": now,
@@ -1012,6 +1079,8 @@ class AccountProfile:
                     "is_licensed": True,
                     "buckets": buckets,
                 }
+                if exhausted_resets:
+                    res["reset_ts"] = min(exhausted_resets)
                 self._realtime_quota_cache = res
                 return res
         except urllib.error.HTTPError as e:
@@ -1031,15 +1100,20 @@ class AccountProfile:
         except Exception:
             return cached
 
+    @staticmethod
+    def _has_antigravity_api_scope(scope_str: str) -> bool:
+        """Accept either aicode or cloud-platform scope (legacy Antigravity/Gemini OAuth tokens)."""
+        return "aicode" in scope_str or "cloud-platform" in scope_str
+
     def has_required_scopes(self) -> bool:
-        """Check if OAuth account has the mandatory https://www.googleapis.com/auth/aicode scope."""
+        """Check if OAuth account has the required Antigravity API scope (aicode or cloud-platform)."""
         if not self.is_oauth():
             return True
         tok = self.oauth_data.get("token", {})
         scope_str = tok.get("scope", "")
-        if "aicode" in scope_str:
+        if self._has_antigravity_api_scope(scope_str):
             return True
-        if scope_str and "aicode" not in scope_str:
+        if scope_str and not self._has_antigravity_api_scope(scope_str):
             return False
         refresh_tok = tok.get("refresh_token")
         if not refresh_tok:
@@ -1054,12 +1128,12 @@ class AccountProfile:
         if cached_scope is not None:
             return cached_scope
 
-        self.ensure_fresh_token()
+        self.ensure_fresh_token(sync_keyring=False)
         tok = self.oauth_data.get("token", {})
         scope_str = tok.get("scope", "")
-        if "aicode" in scope_str:
+        if self._has_antigravity_api_scope(scope_str):
             return True
-        if scope_str and "aicode" not in scope_str:
+        if scope_str and not self._has_antigravity_api_scope(scope_str):
             return False
 
         acc_tok = tok.get("access_token")
@@ -1070,11 +1144,11 @@ class AccountProfile:
                 with urllib.request.urlopen(url, timeout=5) as t_resp:
                     tinfo = json.loads(t_resp.read().decode())
                     granted = tinfo.get("scope", "")
-                    has_aicode = "https://www.googleapis.com/auth/aicode" in granted or "aicode" in granted
-                    self._cached_has_aicode = has_aicode
+                    has_scope = self._has_antigravity_api_scope(granted)
+                    self._cached_has_aicode = has_scope
                     tok["scope"] = granted
                     self.oauth_data["token"] = tok
-                    return has_aicode
+                    return has_scope
             except Exception:
                 pass
         return False
@@ -1106,7 +1180,18 @@ class AccountProfile:
 
     def remaining_cooldown(self, now: Optional[float] = None) -> float:
         now = time.time() if now is None else now
-        return max(0.0, self.exhausted_until - now)
+        rem = max(0.0, self.exhausted_until - now)
+        if rem <= 0.0:
+            rt = getattr(self, "_realtime_quota_cache", None)
+            if isinstance(rt, dict) and rt.get("is_licensed", True):
+                try:
+                    pct = float(rt.get("pct", 100.0))
+                except (TypeError, ValueError):
+                    pct = 100.0
+                reset_ts = rt.get("reset_ts")
+                if pct <= 0.0 and reset_ts:
+                    rem = max(0.0, float(reset_ts) - now)
+        return rem
 
     def remaining_quota_pct(self, now: Optional[float] = None, token_capacity: int = 1_000_000, allow_network: bool = True) -> float:
         now = time.time() if now is None else now
@@ -1143,7 +1228,7 @@ class AccountProfile:
     def is_oauth(self) -> bool:
         return self.provider == "google" and (self.auth_type == "oauth" or bool(self.oauth_data.get("token")))
 
-    def ensure_fresh_token(self) -> bool:
+    def ensure_fresh_token(self, sync_keyring: bool = False) -> bool:
         """Ensure OAuth access token is valid, refreshing if needed."""
         if not self.is_oauth():
             return True
@@ -1182,7 +1267,8 @@ class AccountProfile:
             token_info["expiry"] = future_exp.isoformat()
             self.oauth_data["token"] = token_info
             self.oauth_data["last_refresh_ts"] = now
-            set_keyring_oauth_data(self.oauth_data)
+            if sync_keyring:
+                set_keyring_oauth_data(self.oauth_data)
             return True
         return False
 
@@ -1190,6 +1276,30 @@ class AccountProfile:
         """Apply account profile credentials, provider defaults, and flags to cmd & env."""
         out_cmd = list(cmd)
         out_env = dict(env)
+        explicit_env_keys = set(self.env.keys())
+
+        if self.is_oauth():
+            # Prevent stale gateway/provider variables from previous rotations leaking into Google OAuth
+            for stale_key in (
+                "GOOGLE_GEMINI_BASE_URL",
+                "GEMINI_API_KEY",
+                "CUSTOM_API_KEY",
+                "OPENAI_BASE_URL",
+                "ANTHROPIC_PROVIDER",
+                "ANTHROPIC_API_KEY",
+                "OLLAMA_BASE_URL",
+                "AGY_BASE_URL",
+            ):
+                if stale_key not in explicit_env_keys:
+                    out_env.pop(stale_key, None)
+            if not self.model:
+                for stale_model_key in ("AGY_MODEL", "MODEL"):
+                    if stale_model_key not in explicit_env_keys:
+                        out_env.pop(stale_model_key, None)
+        else:
+            for stale_oauth_key in ("GOOGLE_OAUTH_ACCESS_TOKEN", "GEMINI_OAUTH_TOKEN"):
+                if stale_oauth_key not in explicit_env_keys:
+                    out_env.pop(stale_oauth_key, None)
 
         if self.cli_prefix:
             out_cmd.extend(self.cli_prefix)
@@ -1208,7 +1318,7 @@ class AccountProfile:
 
         # Google OAuth handling
         if self.is_oauth():
-            self.ensure_fresh_token()
+            self.ensure_fresh_token(sync_keyring=True)
             set_keyring_oauth_data(self.oauth_data)
             access_tok = self.oauth_data.get("token", {}).get("access_token")
             if access_tok:
@@ -1218,6 +1328,21 @@ class AccountProfile:
         if self.model:
             out_env["AGY_MODEL"] = self.model
             out_env["MODEL"] = self.model
+            if self.provider == "custom":
+                # Fixed gateway profiles (e.g. OpenCode Go) must override any prior provider's --model flag
+                cleaned_cmd: List[str] = []
+                idx = 0
+                while idx < len(out_cmd):
+                    a = out_cmd[idx]
+                    if a == "--model" and idx + 1 < len(out_cmd):
+                        idx += 2
+                        continue
+                    if a.startswith("--model="):
+                        idx += 1
+                        continue
+                    cleaned_cmd.append(a)
+                    idx += 1
+                out_cmd = cleaned_cmd
             if "--model" not in out_cmd and not any(a.startswith("--model=") for a in out_cmd):
                 out_cmd.extend(["--model", self.model])
 
@@ -1322,6 +1447,27 @@ class MultiAccountManager:
         # Default fallback: single default account unless accounts.json defines multiple
         self.accounts.append(AccountProfile(index=0, name="Default", provider="google", cli_prefix=[]))
 
+    @staticmethod
+    def _pick_newer_rt_quota(
+        mem_rt: Optional[Dict[str, Any]], disk_rt: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Merge realtime quota cache entries by freshest timestamp so stale processes cannot overwrite disk."""
+        if not isinstance(mem_rt, dict) and not isinstance(disk_rt, dict):
+            return None
+        if not isinstance(mem_rt, dict):
+            return dict(disk_rt)
+        if not isinstance(disk_rt, dict):
+            return dict(mem_rt)
+        try:
+            mem_ts = float(mem_rt.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            mem_ts = 0.0
+        try:
+            disk_ts = float(disk_rt.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            disk_ts = 0.0
+        return dict(mem_rt) if mem_ts >= disk_ts else dict(disk_rt)
+
     def _load_quota_state(self) -> None:
         """Load persisted quota readiness and token metrics."""
         if not os.path.exists(self.state_path):
@@ -1361,7 +1507,10 @@ class MultiAccountManager:
                         self.accounts[idx].last_used_ts = eff_last_used
 
                         if "rt_quota" in val and isinstance(val["rt_quota"], dict):
-                            self.accounts[idx]._realtime_quota_cache = val["rt_quota"]
+                            self.accounts[idx]._realtime_quota_cache = self._pick_newer_rt_quota(
+                                getattr(self.accounts[idx], "_realtime_quota_cache", None),
+                                val["rt_quota"],
+                            )
                 except Exception:
                     continue
         except Exception:
@@ -1415,14 +1564,11 @@ class MultiAccountManager:
                 acc.recent_tokens = effective_tokens
                 acc.last_used_ts = effective_last_used
 
-                # Preserve cached realtime quota from disk if not yet populated in memory
-                if not getattr(acc, "_realtime_quota_cache", None) and isinstance(disk_item.get("rt_quota"), dict):
-                    acc._realtime_quota_cache = disk_item["rt_quota"]
-
-                acc.exhausted_until = effective_ex
-                acc.last_reset_duration = effective_dur
-                acc.recent_tokens = effective_tokens
-                acc.last_used_ts = effective_last_used
+                # Keep whichever realtime quota cache entry has the fresher timestamp
+                disk_rt = disk_item.get("rt_quota") if isinstance(disk_item, dict) else None
+                acc._realtime_quota_cache = self._pick_newer_rt_quota(
+                    getattr(acc, "_realtime_quota_cache", None), disk_rt
+                )
 
                 data[k] = acc.to_dict()
 
@@ -1458,6 +1604,7 @@ class MultiAccountManager:
                 for acc in self.accounts
             ],
         }
+        self.persist_quota_state()
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self.ledger_path)), exist_ok=True)
             with open(self.ledger_path, "a", encoding="utf-8") as f:
@@ -1652,6 +1799,7 @@ class MultiAccountManager:
                 "is_available": acc.is_available(now),
                 "cooldown_s": acc.remaining_cooldown(now),
             })
+        self.persist_quota_state()
         return res
 
     def mark_exhausted(self, index: int, duration_seconds: float, source_ts: Optional[float] = None) -> None:
@@ -1669,6 +1817,8 @@ class MultiAccountManager:
             acc.last_used_ts = now
             if hasattr(acc, "_realtime_quota_cache") and isinstance(acc._realtime_quota_cache, dict):
                 acc._realtime_quota_cache["pct"] = 0.0
+                acc._realtime_quota_cache["ts"] = now
+                acc._realtime_quota_cache["reset_ts"] = acc.exhausted_until
             self.persist_quota_state()
             self.record_quota_ledger(trigger=f"exhausted_acc_{index + 1}")
 
@@ -1697,9 +1847,11 @@ class MultiAccountManager:
             acc for acc in self.accounts
             if exclude_index is None or acc.index != exclude_index
         ]
-        # Filter out accounts without active license (e.g. 403 Subscription Required)
+        # Filter out accounts without active license (e.g. 403 Subscription Required) or required scopes
         licensed = []
         for acc in candidates:
+            if acc.is_oauth() and not acc.has_required_scopes():
+                continue
             rt = acc.fetch_realtime_quota()
             if rt is not None and not rt.get("is_licensed", True):
                 continue
@@ -1723,12 +1875,14 @@ class MultiAccountManager:
                                           a.last_used_ts))
             best = available[0]
             pct = best.remaining_quota_pct(now)
+            self.persist_quota_state()
             return (best.index, 0.0, f"available_{pct:.0f}%")
 
         # 2. All exhausted: select the one that resets earliest (licensed first)
         candidates.sort(key=lambda a: (0 if a in licensed else 1, a.remaining_cooldown(now)))
         best = candidates[0]
         wait_needed = best.remaining_cooldown(now)
+        self.persist_quota_state()
         return (best.index, wait_needed, f"earliest_reset_{wait_needed:.0f}s")
 
     def set_active_account(self, index: int) -> bool:
@@ -1751,7 +1905,7 @@ class MultiAccountManager:
 
         acc = self.accounts[index]
         if acc.is_oauth():
-            acc.ensure_fresh_token()
+            acc.ensure_fresh_token(sync_keyring=True)
             if acc.oauth_data:
                 set_keyring_oauth_data(acc.oauth_data)
                 self.save_accounts_config()
@@ -1779,10 +1933,11 @@ class MultiAccountManager:
                         self.set_active_account(best_idx)
                         acc = self.accounts[best_idx]
             if acc.is_oauth():
-                acc.ensure_fresh_token()
+                acc.ensure_fresh_token(sync_keyring=True)
                 if acc.oauth_data:
                     set_keyring_oauth_data(acc.oauth_data)
                     self.save_accounts_config()
+            self.persist_quota_state()
             return acc
         return None
 
@@ -1817,6 +1972,22 @@ class MultiAccountManager:
                 except Exception:
                     pass
             return 0
+
+        # 0. Preserve an explicitly active non-OAuth slot (e.g. OpenCode Go / Anthropic)
+        #    if it is still available, so leftover Google OAuth tokens in the keyring do
+        #    not silently revert the session back to Google Slot 1.
+        if os.path.exists(self.state_path):
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as f:
+                    saved_non_oauth = json.load(f)
+                if "_active" in saved_non_oauth and isinstance(saved_non_oauth["_active"], int):
+                    idx0 = saved_non_oauth["_active"]
+                    if 0 <= idx0 < len(self.accounts):
+                        cand0 = self.accounts[idx0]
+                        if not cand0.is_oauth() and cand0.is_available():
+                            return idx0
+            except Exception:
+                pass
 
         # 1. Primary source of truth for Google OAuth: Linux Secret-Service Keyring
         keyring_data = get_keyring_oauth_data()
@@ -1933,6 +2104,7 @@ class QuotaGuard:
         self.anchor_to_last_message = anchor_to_last_message
         self.session_id = session_id
         self.last_log_offset = 0
+        self._tracked_log_path: Optional[str] = None
         self.log_file = None
         self._stop_event = threading.Event()
         self.state = state or QuotaGuardState()
@@ -2001,13 +2173,51 @@ class QuotaGuard:
             return True
         return False
 
+    @staticmethod
+    def _is_verification_required_line(line: str) -> bool:
+        """Match Google account verification lockouts (HTTP 403 VALIDATION_REQUIRED)."""
+        low = line.lower()
+        if "validation_required" in low or "verify your account to continue" in low:
+            return True
+        if "permission_denied" in low and "403" in low and "verify" in low:
+            return True
+        return False
+
+    def _scan_lines_for_event(
+        self,
+        lines: List[str],
+        min_timestamp: Optional[float] = None,
+        allow_missing_ts: bool = False,
+    ) -> Optional[Tuple[float, Optional[float]]]:
+        """Scan lines in reverse order so the newest quota or verification error wins."""
+        verif_cooldown = float(os.environ.get("AGY_VALIDATION_COOLDOWN_SECONDS", "1800.0"))
+        for line in reversed(lines):
+            is_quota = self._is_quota_line(line)
+            is_verif = self._is_verification_required_line(line)
+            if not is_quota and not is_verif:
+                continue
+            line_ts = parse_log_line_timestamp(line)
+            if min_timestamp is not None:
+                if line_ts is None:
+                    if not allow_missing_ts:
+                        continue
+                elif line_ts < min_timestamp:
+                    continue
+            if is_quota:
+                dur = parse_reset_duration(line)
+                if dur is not None:
+                    return (dur, line_ts)
+            if is_verif:
+                return (verif_cooldown, line_ts)
+        return None
+
     def scan_for_quota_error(
         self,
         text_or_log_path: Optional[str] = None,
         respect_offset: bool = True,
         min_timestamp: Optional[float] = None,
     ) -> Optional[Tuple[float, Optional[float]]]:
-        """Scan text or log lines for quota exhaustion errors.
+        """Scan text or log lines for quota exhaustion or account verification errors.
 
         DEBOUNCE / LAST-ERROR WINS:
         Always inspects lines in reverse order so only the LAST (newest) quota message
@@ -2015,17 +2225,16 @@ class QuotaGuard:
         """
         # 1. Direct text scan
         if text_or_log_path and not os.path.exists(text_or_log_path):
-            if "RESOURCE_EXHAUSTED" in text_or_log_path or "quota" in text_or_log_path.lower():
+            low_text = text_or_log_path.lower()
+            if (
+                "RESOURCE_EXHAUSTED" in text_or_log_path
+                or "quota" in low_text
+                or self._is_verification_required_line(text_or_log_path)
+            ):
                 lines = text_or_log_path.splitlines()
-                # Reverse search: last error line wins!
-                for line in reversed(lines):
-                    if self._is_quota_line(line):
-                        line_ts = parse_log_line_timestamp(line)
-                        if min_timestamp is not None and line_ts is not None and line_ts < min_timestamp:
-                            continue
-                        dur = parse_reset_duration(line)
-                        if dur is not None:
-                            return (dur, line_ts)
+                hit = self._scan_lines_for_event(lines, min_timestamp=min_timestamp, allow_missing_ts=True)
+                if hit is not None:
+                    return hit
                 if min_timestamp is None:
                     # Fallback to full text if no line matched and no timestamp filter
                     dur = parse_reset_duration(text_or_log_path)
@@ -2039,6 +2248,12 @@ class QuotaGuard:
 
         try:
             file_size = os.path.getsize(log_path)
+            if (self._tracked_log_path is not None and self._tracked_log_path != log_path) or (
+                respect_offset and file_size < self.last_log_offset
+            ):
+                self.last_log_offset = 0
+            self._tracked_log_path = log_path
+
             with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
                 start = self.last_log_offset if respect_offset else 0
                 if file_size - start > 128 * 1024:
@@ -2050,17 +2265,9 @@ class QuotaGuard:
             if not new_data:
                 return None
 
-            lines = new_data.splitlines()
-            # Reverse search: newest line wins
-            for line in reversed(lines):
-                if self._is_quota_line(line):
-                    line_ts = parse_log_line_timestamp(line)
-                    if min_timestamp is not None:
-                        if line_ts is None or line_ts < min_timestamp:
-                            continue
-                    dur = parse_reset_duration(line)
-                    if dur is not None:
-                        return (dur, line_ts)
+            return self._scan_lines_for_event(
+                new_data.splitlines(), min_timestamp=min_timestamp, allow_missing_ts=False
+            )
         except Exception:
             pass
 
@@ -2304,8 +2511,7 @@ class TUIStatusBar:
 
         # Quota part
         if acc and not acc.is_available(now, allow_network=False):
-            rem = format_remaining_time(acc.remaining_cooldown(now))
-            quota_part = f"Quota: ⚠ 0% (in {rem})"
+            quota_part = _format_unavailable_quota_part(acc, now)
         elif acc:
             pct = acc.remaining_quota_pct(now, allow_network=False)
             quota_part = f"Quota: ● {pct:.0f}%"
@@ -2335,6 +2541,42 @@ class TUIStatusBar:
             pass
 
 
+def _format_unavailable_quota_part(acc: AccountProfile, now: float) -> str:
+    """Format compact statusline quota label when an account is unavailable."""
+    rt = getattr(acc, "_realtime_quota_cache", None)
+    if acc.is_oauth():
+        if isinstance(rt, dict) and rt.get("is_licensed") is False:
+            return "Quota: ⚠ No License (403)"
+        if not acc.has_required_scopes():
+            return "Quota: ⚠ Missing Scopes"
+    rem_s = acc.remaining_cooldown(now)
+    if rem_s > 0.0:
+        return f"Quota: ⚠ 0% (in {format_remaining_time(rem_s)})"
+    return "Quota: ⚠ 0% (Exhausted)"
+
+
+def _format_realtime_bucket_details(rt: Optional[Dict[str, Any]]) -> str:
+    """Format window details using the lowest fraction across model groups per window."""
+    if not isinstance(rt, dict) or not rt.get("buckets"):
+        return ""
+    min_by_window: Dict[str, float] = {}
+    for b in rt["buckets"]:
+        win = b.get("window")
+        if not win:
+            continue
+        try:
+            pct = float(b.get("pct", 0.0))
+        except (TypeError, ValueError):
+            pct = 0.0
+        if win not in min_by_window or pct < min_by_window[win]:
+            min_by_window[win] = pct
+    parts = []
+    for win, label in (("5h", "5h"), ("weekly", "W"), ("rolling", "R"), ("monthly", "M")):
+        if win in min_by_window:
+            parts.append(f"{label}:{min_by_window[win]:.0f}%")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def get_statusline_string(account_manager: Optional[MultiAccountManager] = None) -> str:
     """Format single-line status string for Antigravity's native statusLine runner."""
     if account_manager is None:
@@ -2347,26 +2589,13 @@ def get_statusline_string(account_manager: Optional[MultiAccountManager] = None)
 
     # Quota health (fast, zero blocking network calls)
     if acc and not acc.is_available(now, allow_network=False):
-        if acc.is_oauth() and isinstance(getattr(acc, "_realtime_quota_cache", None), dict) and acc._realtime_quota_cache.get("is_licensed") is False:
-            quota_part = "Quota: ⚠ No License (403)"
-        else:
-            rem = format_remaining_time(acc.remaining_cooldown(now))
-            quota_part = f"Quota: ⚠ 0% (in {rem})"
+        quota_part = _format_unavailable_quota_part(acc, now)
     elif acc:
         pct = acc.remaining_quota_pct(now, allow_network=False)
         rt = getattr(acc, "_realtime_quota_cache", None)
-        if not rt and acc.is_oauth():
+        if not rt and (acc.is_oauth() or acc.is_opencode_go()):
             rt = acc.fetch_realtime_quota(force=False, allow_network=False)
-        detail_str = ""
-        if rt and rt.get("buckets"):
-            b_map = {b.get("window"): b for b in rt["buckets"]}
-            parts = []
-            if "5h" in b_map:
-                parts.append(f"5h:{b_map['5h'].get('pct', 0):.0f}%")
-            if "weekly" in b_map:
-                parts.append(f"W:{b_map['weekly'].get('pct', 0):.0f}%")
-            if parts:
-                detail_str = f" ({', '.join(parts)})"
+        detail_str = _format_realtime_bucket_details(rt)
         quota_part = f"Quota: ● {pct:.0f}%{detail_str}"
     else:
         quota_part = "Quota: ● 100%"
@@ -2388,7 +2617,7 @@ def get_statusline_string(account_manager: Optional[MultiAccountManager] = None)
 
 
 def inject_native_statusline_settings(argv: List[str], repo_dir: Optional[str] = None) -> List[str]:
-    """Inject native statusLine configuration into agy arguments."""
+    """Inject native statusLine configuration into agy arguments, merging any existing --settings."""
     if repo_dir is None:
         repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     status_script = os.path.join(repo_dir, "agy_modules", "infrastruktur", "quota_guard.py")
@@ -2400,46 +2629,56 @@ def inject_native_statusline_settings(argv: List[str], repo_dir: Optional[str] =
         }
     }
 
+    def _load_settings_dict(raw_val: str) -> Dict[str, Any]:
+        if raw_val.strip().startswith("{"):
+            return json.loads(raw_val)
+        if os.path.exists(raw_val):
+            with open(raw_val, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    return loaded
+        return {}
+
+    merged_all: Dict[str, Any] = {}
     out: List[str] = []
-    has_settings = False
+    first_settings_pos: Optional[int] = None
+    first_eq_style = False
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--settings" and i + 1 < len(argv):
-            has_settings = True
-            orig_val = argv[i + 1]
+            if first_settings_pos is None:
+                first_settings_pos = len(out)
+                first_eq_style = False
             try:
-                merged = json.loads(orig_val) if orig_val.strip().startswith("{") else {}
-                if not merged and os.path.exists(orig_val):
-                    with open(orig_val, "r", encoding="utf-8") as f:
-                        merged = json.load(f)
-                merged.update(status_setting)
-                out.extend(["--settings", json.dumps(merged)])
+                merged_all.update(_load_settings_dict(argv[i + 1]))
             except Exception:
-                out.extend(["--settings", json.dumps(status_setting)])
+                pass
             i += 2
         elif arg.startswith("--settings="):
-            has_settings = True
-            orig_val = arg.split("=", 1)[1]
+            if first_settings_pos is None:
+                first_settings_pos = len(out)
+                first_eq_style = True
             try:
-                merged = json.loads(orig_val) if orig_val.strip().startswith("{") else {}
-                if not merged and os.path.exists(orig_val):
-                    with open(orig_val, "r", encoding="utf-8") as f:
-                        merged = json.load(f)
-                merged.update(status_setting)
-                out.append(f"--settings={json.dumps(merged)}")
+                merged_all.update(_load_settings_dict(arg.split("=", 1)[1]))
             except Exception:
-                out.append(f"--settings={json.dumps(status_setting)}")
+                pass
             i += 1
         else:
             out.append(arg)
             i += 1
 
-    if not has_settings:
-        if len(out) > 0:
-            out = [out[0], "--settings", json.dumps(status_setting)] + out[1:]
+    merged_all.update(status_setting)
+    serialized = json.dumps(merged_all)
+    if first_settings_pos is not None:
+        if first_eq_style:
+            out.insert(first_settings_pos, f"--settings={serialized}")
         else:
-            out = ["--settings", json.dumps(status_setting)]
+            out[first_settings_pos:first_settings_pos] = ["--settings", serialized]
+    elif len(out) > 0:
+        out = [out[0], "--settings", serialized] + out[1:]
+    else:
+        out = ["--settings", serialized]
 
     return out
 
@@ -3349,18 +3588,32 @@ def _launch_once(
     account_index: int,
     account_prefixes: List[str],
     account_manager: Optional[MultiAccountManager] = None,
+    tui_status: bool = False,
+    repo_dir: Optional[str] = None,
+    relaunch_idx: int = 0,
 ) -> Tuple[int, Optional[Tuple[float, Optional[float]]]]:
     """Execute command once and return (return_code, quota_event)."""
     import subprocess
     cmd = list(argv)
     env = dict(os.environ)
+    is_real_agy = len(cmd) > 0 and os.path.basename(cmd[0]) in ("agy", "agy-full", "antigravity")
 
     if account_manager and 0 <= account_index < len(account_manager.accounts):
         acc = account_manager.accounts[account_index]
         cmd, env = acc.apply_to_environment_and_cmd(cmd, env)
+        account_manager.set_active_account(account_index)
     elif account_prefixes and 0 <= account_index < len(account_prefixes):
         cmd.extend(resolve_cli_prefix(account_prefixes[account_index]))
 
+    if is_real_agy and tui_status:
+        cmd = inject_native_statusline_settings(cmd, repo_dir)
+
+    session_log_path: Optional[str] = None
+    if is_real_agy:
+        cmd, session_log_path = _inject_session_log_arg(cmd, _build_session_log_path(relaunch_idx))
+        env["AGY_SESSION_LOG_FILE"] = session_log_path
+
+    proc_start_time = time.time()
     proc = _popen_with_io_retry(lambda: subprocess.Popen(
         cmd,
         env=env,
@@ -3385,6 +3638,10 @@ def _launch_once(
     ret = proc.wait()
     if quota_event is None and captured:
         quota_event = guard.scan_for_quota_error("".join(captured))
+    if quota_event is None and session_log_path and os.path.exists(session_log_path):
+        quota_event = guard.scan_for_quota_error(
+            session_log_path, respect_offset=False, min_timestamp=proc_start_time - 2.0
+        )
 
     return ret, quota_event
 
@@ -3569,6 +3826,24 @@ def run_tui_login_submenu(
         sys.stdout.flush()
 
 
+def _auto_compact_threshold_bytes() -> int:
+    """Return conversation DB auto-compact threshold (lower on <3 GiB low-RAM hosts)."""
+    env_mb = os.environ.get("AGY_AUTO_COMPACT_MB", "").strip()
+    if env_mb.isdigit() and int(env_mb) > 0:
+        return int(env_mb) * 1024 * 1024
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    if kb < 3 * 1024 * 1024:
+                        return 64 * 1024 * 1024
+                    break
+    except Exception:
+        pass
+    return 150 * 1024 * 1024
+
+
 def run_supervised(
     argv: List[str],
     buffer_seconds: float = 3.0,
@@ -3610,7 +3885,8 @@ def run_supervised(
     if target_cid:
         conv_dir = os.path.expanduser("~/.gemini/antigravity-cli/conversations")
         cand_db = os.path.join(conv_dir, f"{target_cid}.db")
-        if os.path.exists(cand_db) and os.path.getsize(cand_db) > 150 * 1024 * 1024:
+        compact_threshold = _auto_compact_threshold_bytes()
+        if os.path.exists(cand_db) and os.path.getsize(cand_db) > compact_threshold:
             sys.stdout.write(f"\n[AGY Quota Guard] Große Konversation {target_cid} erkannt ({os.path.getsize(cand_db)//(1024*1024)} MB). Automatische Vor-Kompaktierung...\n")
             sys.stdout.flush()
             comp_res = compact_conversation(target_cid, backup=True)
@@ -3632,9 +3908,8 @@ def run_supervised(
     if effective_tui_status is None:
         effective_tui_status = os.environ.get("AGY_TUI_STATUS", os.environ.get("AGY_STATUSBAR", "0")) == "1"
 
+    repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if is_agy and effective_tui_status:
-        repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        argv = inject_native_statusline_settings(argv, repo_dir)
         # Antigravity CLI renders the statusline natively in Bubbletea.
         # Disable out-of-band PTY thread to avoid conflicting with Ctrl+O and Bubbletea viewport redraws.
         pty_status_thread_enabled = False
@@ -3664,7 +3939,15 @@ def run_supervised(
     while True:
         if not is_interactive:
             # Headless execution
-            return_code, quota_event = _launch_once(argv, account_index, [], account_manager=mgr)
+            return_code, quota_event = _launch_once(
+                argv,
+                account_index,
+                [],
+                account_manager=mgr,
+                tui_status=(is_agy and effective_tui_status),
+                repo_dir=repo_dir,
+                relaunch_idx=headless_relaunches,
+            )
             if quota_event is not None:
                 dur, source_ts = quota_event
                 action, next_index = _handle_quota_event_smart(guard, dur, source_ts, mgr, account_index, is_pty=False)
@@ -3675,6 +3958,11 @@ def run_supervised(
                 if action == "rotate-account":
                     account_index = next_index
                     argv = _apply_continue(argv)
+                    headless_relaunches += 1
+                    if headless_relaunches > max_relaunches:
+                        if ticker:
+                            ticker.stop()
+                        return 1
                     continue
                 if action == "wait-complete":
                     headless_relaunches += 1
@@ -3699,7 +3987,7 @@ def run_supervised(
         master_fd, slave_fd = pty.openpty()
         old_term_settings = None
 
-        def _pty_account_cmd() -> Tuple[List[str], Dict[str, str]]:
+        def _pty_account_cmd() -> Tuple[List[str], Dict[str, str], Optional[str]]:
             cmd = list(argv)
             env = dict(os.environ)
             # Remove SSH session markers so upstream agy uses Linux Keyring / SecretService
@@ -3708,10 +3996,16 @@ def run_supervised(
             if 0 <= account_index < len(mgr.accounts):
                 acc = mgr.accounts[account_index]
                 cmd, env = acc.apply_to_environment_and_cmd(cmd, env)
+            if is_agy and effective_tui_status:
+                cmd = inject_native_statusline_settings(cmd, repo_dir)
+            sess_log: Optional[str] = None
+            if is_real_agy:
+                cmd, sess_log = _inject_session_log_arg(cmd, _build_session_log_path(pty_relaunches))
+                env["AGY_SESSION_LOG_FILE"] = sess_log
             mgr.set_active_account(account_index)
-            return cmd, env
+            return cmd, env, sess_log
 
-        cmd, child_env = _pty_account_cmd()
+        cmd, child_env, session_log_path = _pty_account_cmd()
 
         # Start fallback live TUI status bar only for non-agy commands
         status_bar = TUIStatusBar(mgr, enabled=pty_status_thread_enabled)
@@ -3738,12 +4032,17 @@ def run_supervised(
             ))
             os.close(slave_fd)
             proc_start_time = time.time()
-            active_log = find_latest_active_log_file()
-            if active_log and os.path.exists(active_log):
-                try:
-                    guard.last_log_offset = os.path.getsize(active_log)
-                except Exception:
-                    pass
+            if session_log_path:
+                guard.last_log_offset = os.path.getsize(session_log_path) if os.path.exists(session_log_path) else 0
+                guard._tracked_log_path = session_log_path
+            else:
+                active_log = find_latest_active_log_file(pid=proc.pid)
+                if active_log and os.path.exists(active_log):
+                    try:
+                        guard.last_log_offset = os.path.getsize(active_log)
+                        guard._tracked_log_path = active_log
+                    except Exception:
+                        pass
 
             def sigwinch_handler(signum, frame):
                 try:
@@ -3763,7 +4062,7 @@ def run_supervised(
             except Exception:
                 pass
 
-            log_check_interval = 0.5
+            log_check_interval = 0.25
             last_log_check = time.time()
             rotate_requested = False
             restart_requested = False
@@ -3798,7 +4097,6 @@ def run_supervised(
                                         return 130
                                     if action == "rotate-account":
                                         account_index = next_index
-                                        mgr.set_active_account(account_index)
                                         status_bar.active_account_idx = account_index
                                         _safe_terminate_process(proc, timeout=1.5)
                                         rotate_requested = True
@@ -3861,7 +4159,19 @@ def run_supervised(
                 now = time.time()
                 if now - last_log_check >= log_check_interval:
                     last_log_check = now
-                    result = guard.scan_for_quota_error(min_timestamp=proc_start_time - 2.0)
+                    log_target = (
+                        session_log_path
+                        if (session_log_path and os.path.exists(session_log_path))
+                        else find_latest_active_log_file(pid=proc.pid)
+                    )
+                    result = (
+                        guard.scan_for_quota_error(
+                            text_or_log_path=log_target,
+                            min_timestamp=proc_start_time - 2.0,
+                        )
+                        if log_target
+                        else None
+                    )
                     if result is not None:
                         dur, source_ts = result
                         action, next_index = _handle_quota_event_smart(
@@ -3873,7 +4183,6 @@ def run_supervised(
                             return 130
                         if action == "rotate-account":
                             account_index = next_index
-                            mgr.set_active_account(account_index)
                             status_bar.active_account_idx = account_index
                             _safe_terminate_process(proc, timeout=1.5)
                             rotate_requested = True
@@ -3993,6 +4302,7 @@ def interactive_account_menu(manager: MultiAccountManager, input_func=input) -> 
             model = acc.model or "(default)"
             active_marker = " [ACTIVE]" if acc.index == active_idx else ""
             print(f"  [{acc.index + 1}] {acc.name:<22} | {provider:<16} | Model: {model:<18} | Quota: {quota_pct:<4} | {avail}{active_marker}")
+        manager.persist_quota_state()
         print("-" * 68)
         print("Actions:")
         print("  [1] List detailed account configurations")
@@ -4209,7 +4519,7 @@ if __name__ == "__main__":
                     avail = "Ready" if acc.is_available() else f"Cooldown ({format_remaining_time(acc.remaining_cooldown())})"
                     quota_pct = acc.remaining_quota_pct()
                     extra = ""
-                    if acc.is_oauth():
+                    if acc.is_oauth() or acc.is_opencode_go():
                         rt = acc.fetch_realtime_quota()
                         if rt:
                             if not rt.get("is_licensed", True):
@@ -4307,6 +4617,7 @@ if __name__ == "__main__":
                 prov = f"{acc.provider} (OAuth)" if acc.is_oauth() else acc.provider
                 active_str = " [ACTIVE]" if acc.index == active_idx else ""
                 print(f"[{acc.index + 1}] {acc.name:<22} | Provider: {prov:<16} | Model: {(acc.model or '(default)'):<18} | Quota: {quota_pct:<4} | Status: {avail}{active_str}")
+            mgr.persist_quota_state()
             sys.exit(0)
         elif arg == "--oauth-login":
             print("[AGY Quota Guard] Launching upstream Google OAuth login flow...")

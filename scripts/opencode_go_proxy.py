@@ -313,13 +313,222 @@ def _parts_text(parts) -> str:
     return "\n".join(t for t in out if t)
 
 
+# --- media (vision) support -------------------------------------------------
+# The CLI sends attached images and `read_file` results as Gemini `inlineData`
+# parts ({"inlineData": {"mimeType", "data"}}). OpenAI-compatible gateways such
+# as OpenCode Go expect `image_url` content parts carrying a data URL instead, so
+# image parts are translated here; every other mime type becomes a text
+# placeholder so the request never breaks on unhandled media.
+_MAX_INLINE_MEDIA_BYTES = int(os.environ.get("OPENCODE_GO_MAX_MEDIA_BYTES", str(20 * 1024 * 1024)))
+
+
+def _readable_local_path(uri: str):
+    """Resolve a file:// URI or plain path to an on-disk file, else None."""
+    if not uri:
+        return None
+    path = uri[len("file://"):] if uri.startswith("file://") else uri
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) <= _MAX_INLINE_MEDIA_BYTES:
+            return path
+    except OSError:
+        return None
+    return None
+
+
+def _media_to_data_url(mime: str, data: str) -> str:
+    return f"data:{mime};base64,{data.strip()}"
+
+
+def _part_media(part):
+    """Return (mime, data_url) for an image part, else None.
+
+    Accepts both camelCase (Gemini REST) and snake_case spellings, inline bytes
+    (`inlineData`) as well as `fileData` references (data URLs or local files).
+    """
+    if not isinstance(part, dict):
+        return None
+
+    blob = part.get("inlineData") or part.get("inline_data")
+    if isinstance(blob, dict):
+        mime = str(blob.get("mimeType") or blob.get("mime_type") or "image/png")
+        data = blob.get("data")
+        if isinstance(data, str) and data.strip():
+            return mime, _media_to_data_url(mime, data)
+        return mime, None
+
+    fd = part.get("fileData") or part.get("file_data")
+    if isinstance(fd, dict):
+        mime = str(fd.get("mimeType") or fd.get("mime_type") or "image/png")
+        uri = str(fd.get("fileUri") or fd.get("file_uri") or "")
+        if uri.startswith("data:"):
+            return mime, uri
+        path = _readable_local_path(uri)
+        if path:
+            try:
+                import base64 as _b64
+                with open(path, "rb") as fh:
+                    raw = fh.read(_MAX_INLINE_MEDIA_BYTES + 1)
+                if 0 < len(raw) <= _MAX_INLINE_MEDIA_BYTES:
+                    return mime, _media_to_data_url(mime, _b64.b64encode(raw).decode("ascii"))
+            except OSError:
+                pass
+        return mime, None
+
+    return None
+
+
+def _is_image_mime(mime: str) -> bool:
+    mime = (mime or "").lower()
+    # Some clients send ``image`` without a subtype, or omit it entirely.
+    return mime.startswith("image/") or mime in ("", "image")
+
+
+def _openai_media_parts(parts):
+    """Translate image parts into OpenAI `image_url` parts plus text placeholders."""
+    media_parts = []
+    skipped = []
+    for p in parts or []:
+        found = _part_media(p)
+        if not found:
+            continue
+        mime, data_url = found
+        if data_url and _is_image_mime(mime):
+            media_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        else:
+            label = mime or "application/octet-stream"
+            skipped.append(f"[attachment omitted: {label}]")
+    return media_parts, skipped
+
+
+def _has_media(parts) -> bool:
+    return any(_part_media(p) is not None for p in parts or [] if isinstance(p, dict))
+
+
+def describe_request(req: dict) -> str:
+    """Compact structural summary of a Gemini request for OPENCODE_GO_TRACE.
+
+    Media is reported as mime type plus byte size — never the payload itself —
+    so a trace can show whether the CLI actually attached an image.
+    """
+    lines = []
+    for i, content in enumerate(req.get("contents") or []):
+        markers = []
+        for p in ((content or {}).get("parts") or []):
+            if not isinstance(p, dict):
+                continue
+            if "text" in p:
+                markers.append(f"text({len(str(p['text']))}c)")
+            elif "functionCall" in p:
+                markers.append(f"call:{(p['functionCall'] or {}).get('name')}")
+            elif "functionResponse" in p:
+                fr = p["functionResponse"] or {}
+                nested = _nested_media_parts(fr)
+                extra = ""
+                if nested:
+                    extra = " nested=" + ",".join(
+                        f"{m}" for m in (
+                            (_part_media(n) or ("?", None))[0] for n in nested if _part_media(n)
+                        )
+                    )
+                markers.append(f"tool_result:{(fr.get('name'))}{extra}")
+            else:
+                found = _part_media(p)
+                if found:
+                    mime, url = found
+                    size = len(url) if url else 0
+                    markers.append(f"media:{mime}({size}b)")
+                else:
+                    markers.append("part:" + ",".join(sorted(p.keys())))
+        lines.append(f"  [{i}] {(content or {}).get('role')}: " + " ".join(markers))
+    return "\n".join(lines)
+
+
+
+def _nested_media_parts(fr: dict):
+    """Collect media parts nested inside a functionResponse payload."""
+    if not isinstance(fr, dict):
+        return []
+    found = []
+    for source in (fr, fr.get("response") or {}):
+        if not isinstance(source, dict):
+            continue
+        for key in ("parts", "content", "media", "attachments"):
+            val = source.get(key)
+            if isinstance(val, list):
+                found.extend(val)
+    return found
+
+
+def estimate_tokens(req: dict) -> int:
+    """Rough token estimate for `countTokens` from text only.
+
+    Base64 image payloads must not be counted as text (~1 token per 4 chars),
+    otherwise attaching one screenshot triggers needless context compaction.
+    Huge payloads are costly to parse as well, so every covered image is
+    charged a small fixed cost instead (roughly one image tile). Text-only
+    requests keep the historical JSON-length estimate unchanged.
+    """
+    contents = req.get("contents") or []
+    text_len = 0
+    images = 0
+    for content in contents:
+        for p in ((content or {}).get("parts") or []):
+            if not isinstance(p, dict):
+                continue
+            if "text" in p:
+                text_len += len(str(p["text"]))
+            elif _part_media(p) is not None:
+                images += 1
+    if not images:
+        return max(1, len(json.dumps(contents)) // 4)
+    return max(1, text_len // 4 + images * 258)
+
+
+def _user_content(text: str, media_parts, placeholders):
+    """Plain string when there is no media (keeps OpenAI text-only requests unchanged)."""
+    if not media_parts and not placeholders:
+        return text
+    content = []
+    if text:
+        content.append({"type": "text", "text": text})
+    for note in placeholders:
+        content.append({"type": "text", "text": note})
+    content.extend(media_parts)
+    return content or text
+
+
+def _strip_media_deep(obj, depth: int = 0):
+    """Remove base64/media payloads from a nested tool-response structure.
+
+    The bytes are forwarded separately as an image part; keeping them inside the
+    JSON tool message as well would double the payload and the billed tokens.
+    """
+    if depth > 8:
+        return obj
+    if isinstance(obj, dict):
+        found = _part_media(obj)
+        if found:
+            mime, data_url = found
+            if data_url and _is_image_mime(mime):
+                return {"media": mime}
+            return {"media": mime, "note": f"[attachment omitted: {mime or 'binary'}]"}
+        return {k: _strip_media_deep(v, depth + 1) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_strip_media_deep(v, depth + 1) for v in obj]
+    return obj
+
+
+
 def gemini_to_openai(req: dict) -> dict:
     """Translate Gemini contents into OpenAI messages, linking tool calls by name.
 
-    Gemini sends tool results as `contents[{role: "user", parts: [{functionResponse: ...}]}]`
-    (not role "function"), so they must be split out and given the tool_call_id of the
-    matching assistant call — otherwise the model never sees the result and re-issues
-    the same tool call in a loop.
+    Tool results arrive as `functionResponse` parts. The CLI normally wraps them
+    in a `role: "user"` content, but `read_file` on a binary/image file comes
+    back inside a `role: "model"` content next to the call, so both roles are
+    handled: the assistant turn keeps its `tool_calls`, the result becomes a
+    `tool` message with the matching id, and any media in the result (e.g. the
+    picture behind a Read of an image) is forwarded as an `image_url` part in a
+    following user turn — OpenAI tool messages are text-only.
     """
     messages = []
     sys_instr = req.get("systemInstruction") or req.get("system_instruction")
@@ -335,34 +544,7 @@ def gemini_to_openai(req: dict) -> dict:
         return [p["functionCall"] for p in parts
                 if isinstance(p, dict) and "functionCall" in p]
 
-    for content in req.get("contents", []) or []:
-        role = (content.get("role") or "user").lower()
-        parts = content.get("parts") or []
-
-        if role == "model":
-            calls = _calls_of(parts)
-            text = _parts_text([p for p in parts if not (isinstance(p, dict) and "functionCall" in p)])
-            msg = {"role": "assistant", "content": text or None}
-            if calls:
-                tool_calls = []
-                for c in calls:
-                    name = c.get("name", "tool")
-                    call_id = f"call_{name}_{call_seq}"
-                    call_seq += 1
-                    call_ids_by_name.setdefault(name, []).append(call_id)
-                    tool_calls.append({
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name,
-                                     "arguments": json.dumps(c.get("args", {}), ensure_ascii=False)},
-                    })
-                msg["tool_calls"] = tool_calls
-            messages.append(msg)
-            continue
-
-        # user turn: split function responses (Gemini) from plain text
-        fn_resps = [p for p in parts if isinstance(p, dict) and "functionResponse" in p]
-        text = _parts_text([p for p in parts if not (isinstance(p, dict) and "functionResponse" in p)])
+    def _emit_tool_results(fn_resps):
         for p in fn_resps:
             fr = p.get("functionResponse") or {}
             name = fr.get("name", "tool")
@@ -371,10 +553,57 @@ def gemini_to_openai(req: dict) -> dict:
             messages.append({
                 "role": "tool",
                 "tool_call_id": tool_call_id,
-                "content": json.dumps(fr.get("response", {}), ensure_ascii=False),
+                "content": json.dumps(_strip_media_deep(fr.get("response", {})), ensure_ascii=False),
             })
-        if text:
-            messages.append({"role": "user", "content": text})
+            nested = _nested_media_parts(fr)
+            if _has_media(nested):
+                n_media, n_ph = _openai_media_parts(nested)
+                if n_media or n_ph:
+                    messages.append({
+                        "role": "user",
+                        "content": _user_content(f"Output of tool {name}:", n_media, n_ph),
+                    })
+
+    for content in req.get("contents", []) or []:
+        role = (content.get("role") or "user").lower()
+        parts = content.get("parts") or []
+        fn_resps = [p for p in parts if isinstance(p, dict) and "functionResponse" in p]
+        others = [p for p in parts if not (isinstance(p, dict) and "functionResponse" in p)]
+
+        if role == "model":
+            calls = _calls_of(others)
+            plain = [p for p in others if not (isinstance(p, dict) and "functionCall" in p)]
+            text = _parts_text(plain)
+            if text or calls:
+                msg = {"role": "assistant", "content": text or None}
+                if calls:
+                    tool_calls = []
+                    for c in calls:
+                        name = c.get("name", "tool")
+                        call_id = f"call_{name}_{call_seq}"
+                        call_seq += 1
+                        call_ids_by_name.setdefault(name, []).append(call_id)
+                        tool_calls.append({
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name,
+                                         "arguments": json.dumps(c.get("args", {}), ensure_ascii=False)},
+                        })
+                    msg["tool_calls"] = tool_calls
+                messages.append(msg)
+            _emit_tool_results(fn_resps)
+            media_parts, placeholders = _openai_media_parts(plain)
+            if media_parts or placeholders:
+                messages.append({"role": "user", "content": _user_content("", media_parts, placeholders)})
+            continue
+
+        # user turn: tool results first (so they follow the assistant tool_calls),
+        # then any plain text and images
+        text = _parts_text(others)
+        media_parts, placeholders = _openai_media_parts(others)
+        _emit_tool_results(fn_resps)
+        if text or media_parts or placeholders:
+            messages.append({"role": "user", "content": _user_content(text, media_parts, placeholders)})
         elif not fn_resps:
             messages.append({"role": "user", "content": ""})
 
@@ -599,10 +828,9 @@ class Proxy(BaseHTTPRequestHandler):
             if method == "countTokens":
                 try:
                     req = json.loads(body or b"{}")
-                    text = json.dumps(req.get("contents", ""))
                 except Exception:
-                    text = ""
-                return self._json(200, {"totalTokens": max(1, len(text) // 4)})
+                    req = {}
+                return self._json(200, {"totalTokens": estimate_tokens(req)})
             return self._gemini_call(model, method, body)
 
         # Raw OpenAI passthrough
@@ -666,6 +894,15 @@ class Proxy(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"error": {"code": 400, "message": "invalid json"}})
         payload, schemas = gemini_to_openai(req)
+        if os.environ.get("OPENCODE_GO_TRACE"):
+            try:
+                with open(os.environ["OPENCODE_GO_TRACE"], "a", encoding="utf-8") as tf:
+                    tf.write(f"\n=== {method} {model} ===\n{describe_request(req)}\n")
+                    tf.write("  -> openai roles: " + json.dumps([
+                        (m.get("role"), type(m.get("content")).__name__) for m in payload["messages"]
+                    ]) + "\n")
+            except OSError:
+                pass
         if os.environ.get("OPENCODE_GO_DEBUG"):
             roles = [(m.get("role"), (m.get("content") or "")[:60],
                       m.get("tool_calls") and [tc["function"]["name"] for tc in m["tool_calls"]],

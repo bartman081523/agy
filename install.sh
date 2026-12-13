@@ -154,17 +154,60 @@ else
     if [ "$DRY_RUN" = "0" ]; then
         INSTALLED_FROM_RELEASE=0
         mkdir -p "${INSTALL_DIR}"
+        MOD_BRANCH="${MOD_BRANCH:-main}"
         echo "    Checking latest release on GitHub (https://api.github.com/repos/${GITHUB_REPO}/releases/latest)..."
         RELEASE_JSON="$(curl -fsSL -H "User-Agent: AGY-Installer" "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
+        RELEASE_TAG=""
         DOWNLOAD_URL=""
         if [ -n "${RELEASE_JSON}" ]; then
+            RELEASE_TAG="$(echo "${RELEASE_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
             DOWNLOAD_URL="$(echo "${RELEASE_JSON}" | grep -o 'https://[^"]*agy-release\.tar\.gz' | head -n 1 || true)"
             if [ -z "${DOWNLOAD_URL}" ]; then
                 DOWNLOAD_URL="$(echo "${RELEASE_JSON}" | grep -o 'https://[^"]*\.tar\.gz' | head -n 1 || true)"
             fi
         fi
 
-        if [ -n "${DOWNLOAD_URL}" ]; then
+        # Compare published release against remote v* tags and branch VERSION so stale releases never block updates
+        REMOTE_TAG="$(git ls-remote --tags --refs "${MOD_REPO_URL}" "v*" 2>/dev/null | awk -F/ '{print $NF}' | sort -V | tail -n 1 || true)"
+        BRANCH_VERSION="$(curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/${MOD_BRANCH}/VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+        NEWER_REF="$(python3 -c '
+import re, sys
+def sv(s):
+    nums = [int(x) for x in re.findall(r"\d+", s or "")]
+    return tuple(nums) if nums else (0,)
+rel, rtag, bver, mbranch = sys.argv[1:5]
+best_ref = ""
+best_ver = sv(rel)
+if sv(rtag) > best_ver:
+    best_ver = sv(rtag)
+    best_ref = rtag
+if sv(bver) > best_ver:
+    best_ver = sv(bver)
+    best_ref = mbranch
+print(best_ref)
+' "${RELEASE_TAG}" "${REMOTE_TAG}" "${BRANCH_VERSION}" "${MOD_BRANCH}" 2>/dev/null || true)"
+
+        if [ -n "${NEWER_REF}" ]; then
+            echo "    Newer repository ref detected (${NEWER_REF}; release is ${RELEASE_TAG:-none}); updating via git..."
+            if [ -d "${INSTALL_DIR}/.git" ]; then
+                git -C "${INSTALL_DIR}" fetch origin "${NEWER_REF}" --depth 1 2>/dev/null || true
+                if git -C "${INSTALL_DIR}" checkout -f FETCH_HEAD 2>/dev/null || git -C "${INSTALL_DIR}" pull --ff-only 2>/dev/null; then
+                    INSTALLED_FROM_RELEASE=1
+                fi
+            else
+                TMP_CLONE="$(mktemp -d)"
+                if git clone --depth 1 --branch "${NEWER_REF}" "${MOD_REPO_URL}" "${TMP_CLONE}" 2>/dev/null; then
+                    rm -rf "${INSTALL_DIR}"
+                    mv "${TMP_CLONE}" "${INSTALL_DIR}"
+                    INSTALLED_FROM_RELEASE=1
+                    echo "    ✓ Cloned newer ${NEWER_REF} into ${INSTALL_DIR}"
+                else
+                    rm -rf "${TMP_CLONE}"
+                fi
+            fi
+        fi
+
+        if [ "${INSTALLED_FROM_RELEASE}" = "0" ] && [ -n "${DOWNLOAD_URL}" ]; then
             echo "    Downloading latest release package from: ${DOWNLOAD_URL}..."
             TMP_TAR="$(mktemp --suffix=.tar.gz)"
             if curl -fsSL -o "${TMP_TAR}" "${DOWNLOAD_URL}"; then
@@ -182,6 +225,7 @@ else
                 git -C "${INSTALL_DIR}" pull --ff-only || true
             else
                 echo "    Cloning AGY Mod repository (${MOD_REPO_URL})..."
+                rm -rf "${INSTALL_DIR}"
                 git clone "${MOD_REPO_URL}" "${INSTALL_DIR}"
             fi
         fi
