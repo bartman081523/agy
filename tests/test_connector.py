@@ -301,6 +301,43 @@ class TestHttpContract(unittest.TestCase):
             self._get("/api/nope")
         self.assertEqual(ctx.exception.code, 404)
 
+    # -- endpoints the App calls on every connect -------------------------
+    def test_project_list_answers(self):
+        """A 404 here left the App's project switcher empty."""
+        payload = self._get("/api/project")
+        self.assertIsInstance(payload, list)
+        self.assertTrue(payload)
+        project = payload[0]
+        for field in ("id", "canonical", "time", "sandboxes"):
+            self.assertIn(field, project)
+
+    def test_active_sessions_is_empty_not_400(self):
+        """400 made the App treat the whole server as broken."""
+        payload = self._get("/api/session/active")
+        self.assertEqual(payload, {"data": {}})
+
+    def test_location_shape(self):
+        payload = self._get("/api/location")
+        self.assertIn("directory", payload)
+        for field in ("id", "directory", "canonical"):
+            self.assertIn(field, payload["project"])
+
+    def test_agent_is_wrapped_in_location(self):
+        payload = self._get("/api/agent")
+        self.assertIn("location", payload)
+        self.assertIsInstance(payload["data"], list)
+        agent = payload["data"][0]
+        for field in ("id", "name", "request", "mode", "hidden", "permissions"):
+            self.assertIn(field, agent)
+
+    def test_config_is_a_list(self):
+        self.assertIsInstance(self._get("/api/config"), list)
+
+    def test_parent_id_null_means_top_level_only(self):
+        payload = self._get(
+            "/api/session?parentID=null&archived=false&order=desc&limit=50")
+        self.assertTrue(all("parentID" not in item for item in payload["data"]))
+
 
 class TestLoopbackGuard(unittest.TestCase):
     def test_non_loopback_without_password_refused(self):
