@@ -274,6 +274,177 @@ class TestDSMLSanitizer(unittest.TestCase):
         self.assertEqual(payload["messages"][2]["tool_call_id"], tc_ids[1])
 
 
+class TestImageParts(unittest.TestCase):
+    """Images must reach the upstream as OpenAI `image_url` parts.
+
+    agy sends attached images and `read_file` results as Gemini `inlineData`
+    parts. OpenCode Go only accepts OpenAI-style content parts, so without this
+    translation a Read of a picture silently loses the picture.
+    """
+
+    def test_capture_shape_from_cli_puts_result_in_model_role(self):
+        """Real capture: the CLI returns `read_file` on a binary in a model turn.
+
+        Shape observed from agy (OPENCODE_GO_TRACE):
+          [{role: user, parts:[{text}]},
+           {role: model, parts:[{functionCall: read_file}]},
+           {role: model, parts:[{functionResponse: {name: read_file,
+                        response: {parts: [{inlineData: image/png}]}}}]}]
+        The third content is a *model* turn, so it must still yield a tool message
+        and forward the image.
+        """
+        req = {
+            "contents": [
+                {"role": "user", "parts": [{"text": "describe the picture"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {"Path": "/tmp/x.png"}}},
+                ]},
+                {"role": "model", "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {
+                        "parts": [{"inlineData": {"mimeType": "image/png",
+                                                  "data": self.PNG_B64}}],
+                    }}},
+                ]},
+            ]
+        }
+        payload, _ = proxy.gemini_to_openai(req)
+        roles = [m["role"] for m in payload["messages"]]
+        self.assertEqual(roles[0], "user")
+        self.assertEqual(roles[1], "assistant")
+        self.assertIn("tool_calls", payload["messages"][1])
+        self.assertEqual(roles[2], "tool")
+        self.assertIn("image_url", json.dumps(payload["messages"][3]["content"]))
+        # base64 must not be duplicated inside the JSON tool message
+        self.assertNotIn(self.PNG_B64, payload["messages"][2]["content"])
+
+
+    PNG_B64 = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAE"
+               "hQGAhKmMIQAAAABJRU5ErkJggg==")
+
+    def test_inline_data_image_becomes_image_url_part(self):
+        req = {
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": "What is in this picture?"},
+                    {"inlineData": {"mimeType": "image/png", "data": self.PNG_B64}},
+                ]},
+            ]
+        }
+        payload, _ = proxy.gemini_to_openai(req)
+        msg = payload["messages"][0]
+        self.assertEqual(msg["role"], "user")
+        self.assertIsInstance(msg["content"], list)
+        self.assertEqual(msg["content"][0], {"type": "text", "text": "What is in this picture?"})
+        self.assertEqual(msg["content"][1]["type"], "image_url")
+        self.assertEqual(
+            msg["content"][1]["image_url"]["url"],
+            "data:image/png;base64," + self.PNG_B64,
+        )
+
+    def test_snake_case_and_file_data_variants(self):
+        import base64
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "shot.jpg")
+            with open(path, "wb") as f:
+                f.write(b"\xff\xd8\xff\xd9")
+            req = {
+                "contents": [
+                    {"role": "user", "parts": [
+                        {"inline_data": {"mime_type": "image/jpeg", "data": self.PNG_B64}},
+                        {"fileData": {"mimeType": "image/jpeg", "fileUri": "file://" + path}},
+                        {"file_data": {"mime_type": "image/png",
+                                       "file_uri": "data:image/png;base64," + self.PNG_B64}},
+                    ]},
+                ]
+            }
+            payload, _ = proxy.gemini_to_openai(req)
+        urls = [p["image_url"]["url"] for p in payload["messages"][0]["content"]
+                if p.get("type") == "image_url"]
+        self.assertEqual(len(urls), 3)
+        self.assertTrue(urls[0].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(urls[1], "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xd9").decode())
+        self.assertTrue(urls[2].startswith("data:image/png;base64,"))
+
+    def test_non_image_media_becomes_placeholder_and_text_only_stays_string(self):
+        req = {
+            "contents": [
+                {"role": "user", "parts": [
+                    {"text": "read this"},
+                    {"inlineData": {"mimeType": "application/pdf", "data": self.PNG_B64}},
+                ]},
+                {"role": "model", "parts": [{"text": "ok"}]},
+                {"role": "user", "parts": [{"text": "plain"}]},
+            ]
+        }
+        payload, _ = proxy.gemini_to_openai(req)
+        first = payload["messages"][0]["content"]
+        self.assertIsInstance(first, list)
+        self.assertTrue(any(p.get("type") == "text" and "application/pdf" in p["text"] for p in first))
+        # text-only turns keep the historical plain-string shape
+        self.assertEqual(payload["messages"][2]["content"], "plain")
+
+    def test_tool_result_carrying_an_image_keeps_the_image(self):
+        req = {
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {"Path": "/tmp/x.png"}}},
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file",
+                                          "response": {"content": "binary file"}}},
+                    {"inlineData": {"mimeType": "image/png", "data": self.PNG_B64}},
+                ]},
+            ]
+        }
+        payload, _ = proxy.gemini_to_openai(req)
+        roles = [m["role"] for m in payload["messages"]]
+        self.assertIn("tool", roles)
+        user_msgs = [m for m in payload["messages"] if m["role"] == "user"]
+        self.assertTrue(user_msgs)
+        self.assertTrue(any(
+            isinstance(m["content"], list) and any(p.get("type") == "image_url" for p in m["content"])
+            for m in user_msgs
+        ))
+
+    def test_nested_media_inside_function_response_is_forwarded(self):
+        req = {
+            "contents": [
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {"Path": "/tmp/y.png"}}},
+                ]},
+                {"role": "user", "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {
+                        "content": "image",
+                        "parts": [{"inlineData": {"mimeType": "image/png", "data": self.PNG_B64}}],
+                    }}},
+                ]},
+            ]
+        }
+        payload, _ = proxy.gemini_to_openai(req)
+        self.assertTrue(any(
+            m["role"] == "user"
+            and isinstance(m["content"], list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+            for m in payload["messages"]
+        ))
+
+    def test_count_tokens_ignores_base64_bulk(self):
+        req = {
+            "contents": [{"role": "user", "parts": [
+                {"text": "x" * 400},
+                {"inlineData": {"mimeType": "image/png", "data": self.PNG_B64 * 50}},
+            ]}],
+        }
+        total = proxy.estimate_tokens(req)
+        self.assertLess(total, 500)
+        self.assertGreaterEqual(total, 258)
+        # text without media keeps the historical JSON-length estimate
+        text_only = proxy.estimate_tokens({"contents": [{"parts": [{"text": "12345678"}]}]})
+        self.assertEqual(text_only, 8)
+
+
 class TestStreamGeminiFinalParts(unittest.TestCase):
     """Regression for commit 2f51f8a: SSE chunks never emit empty parts or lose final text/tool calls."""
 
