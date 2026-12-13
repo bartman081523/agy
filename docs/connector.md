@@ -36,8 +36,68 @@ agy-connector --host 0.0.0.0 --password 'mein-geheimnis'
 agy-connector --peer http://192.0.2.x:47800#tablet --token http://192.0.2.x:47800=passwort
 ```
 
+## Als Dienst betreiben (empfohlen)
+
+Ein Connector, der nur so lange lebt wie ein Terminalfenster, ist für ein Handy
+nutzlos: die App verbindet bei jedem Aufwachen neu, und jeder Versuch gegen
+einen toten Port heißt „Server nicht erreichbar". Der Dienst hält einen Prozess
+am Laufen, startet ihn nach einem Absturz neu und beim Login wieder.
+
+```bash
+agy-connector service install --host 0.0.0.0 --port 47800
+agy-connector service status
+agy-connector service restart
+agy-connector service uninstall
+```
+
+Zwei Mechanismen, je nach Maschine:
+
+| Umgebung | Mechanismus | Datei |
+| :--- | :--- | :--- |
+| Desktop-Linux mit User-Bus | systemd-User-Unit, `Restart=always` | `~/.config/systemd/user/agy-connector.service` |
+| Container, WSL, kein Bus | `setsid`-Prozess + PID-Datei | `~/.gemini/antigravity-cli/connector/connector.pid` |
+
+Das Passwort steht **nicht** in der Unit — die ist weltlesbar. Es liegt in
+`~/.gemini/antigravity-cli/connector/server.json` (0600), und die Unit startet
+das Modul ohne `--password`. Ein Passwortwechsel ist damit ein Schreibvorgang,
+kein Editieren einer Datei, die systemd besitzt.
+
+### Über `install.sh`
+
+```bash
+./install.sh --with-connector
+./install.sh --with-connector --connector-host=0.0.0.0 --connector-port=47800
+```
+
+Ohne die Option wird nichts am Dienst geändert; `--dry-run` zeigt nur, was
+passieren würde.
+
+## Koppeln (Pairing)
+
+Der Weg, ein Gerät zu verbinden, ohne ein Passwort auf dem Handy zu tippen:
+
+```bash
+agy-connector pair
+```
+
+Das gibt einen Einmal-Link aus, 5 Minuten gültig:
+
+```
+  Open a link to connect. Links work once and expire in 5 minutes.
+
+  http://192.0.2.x:47800/auth/connect/8Kj2-xQ...
+```
+
+Link auf dem Handy öffnen oder in der App einfügen — der Connector tauscht den
+Code gegen ein **Session-Token**. Das Token ersetzt danach das Passwort überall:
+Basic, Bearer, Cookie. Der Code wird beim Einlösen gelöscht, ein weitergegebener
+Link ist also nicht wiederverwendbar.
+
+Das Token ist `<Ablauf>.<HMAC>`, signiert mit einem Schlüssel aus dem Passwort.
+Ein Passwortwechsel entwertet damit **alle** Tokens auf einmal.
+
 In der App als Server `http://<host>:47800` eintragen, Benutzername beliebig,
-Passwort wie gesetzt.
+Passwort wie gesetzt — oder den Pairing-Link nutzen.
 
 ## Endpunkte
 
@@ -52,9 +112,41 @@ Passwort wie gesetzt.
 | GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`) |
 | POST | `/api/session` | Leere Session anlegen |
 | GET | `/api/session/<id>` | Eine Session |
+| PATCH | `/api/session/<id>` | Titel/Archiv (204; Antigravity bleibt append-only) |
+| DELETE | `/api/session/<id>` | Nur lokal erzeugte Sessions |
 | GET | `/api/session/<id>/message` | Turns einer Session |
+| GET | `/api/session/<id>/message/<msg>` | Eine Nachricht |
 | POST | `/api/session/<id>/prompt` | Prompt starten (neue agy-Konversation) |
+| GET | `/api/session/<id>/inbox` | `{data:[]}` — nichts wartet auf Zustellung |
+| POST | `/api/session/<id>/interrupt` | `{interrupted:false}` — kein Agent im Prozess |
+| GET | `/api/session/<id>/diff` | `{data:[]}` — keine Snapshots pro Turn |
+| GET | `/api/session/<id>/permission` | `{data:[]}` |
+| POST | `/api/session/<id>/revert/stage` | Echo der `messageID`, keine Dateien |
+| POST | `/api/session/<id>/revert/commit` | 204 |
+| DELETE | `/api/session/<id>/revert` | 204 |
+| POST | `/api/session/<id>/view` | 204 |
+| POST | `/api/session/<id>/background` | 204 |
+| POST | `/api/session/<id>/model` | 204 |
+| POST | `/api/session/<id>/move` | 204 |
+| GET | `/api/mcp` | `{location, data:[]}` — der Connector hat keine MCP-Server für die App |
+| GET | `/api/config/shell` | `[]` — Prompts laufen über `agy`, nicht über ein Terminal |
+| GET | `/api/vcs`, `/api/vcs/status`, `/api/vcs/branch`, `/api/vcs/diff` | read-only `git` im Verzeichnis der Location |
+| GET | `/api/permission/request` | `{location, data:[]}` |
+| POST | `/api/location/reload` | 204 |
+| PATCH | `/api/project/<id>` | Projekt-Echo (Namen liegen in Antigravitys Store) |
+| GET | `/api/credential` | Gespeicherte Integration-Credentials |
+| POST | `/api/credential` | Credential anlegen (409 bei doppelter ID) |
+| POST | `/api/credential/<id>/activate` | 204 |
+| PATCH | `/api/credential/<id>` | Label ändern (204) |
+| DELETE | `/api/credential/<id>` | 204 |
+| POST | `/api/pair` | Einmal-Code, 5 Minuten gültig |
+| GET | `/auth/connect/<code>` | Code einlösen → `{token}` bzw. Cookie + Redirect |
 | GET | `/api/event` | SSE-Stream, beginnt mit `server.connected` |
+
+Leere Antworten sind hier **keine Platzhalter**, sondern die Wahrheit: der
+Connector hostet keinen Agent-Loop, also gibt es nichts zu unterbrechen, keine
+Inbox und keine Revert-Snapshots. Eine falsche Form wäre schlimmer als eine
+leere, weil die App jede Antwort gegen ihr Schema prüft.
 
 Auth: HTTP Basic (beliebiger Benutzername + Passwort), Bearer-Token oder
 Session-Cookie — dieselben drei, die die App ohnehin sendet.

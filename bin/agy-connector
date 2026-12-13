@@ -9,6 +9,9 @@
 #   agy-connector --host 0.0.0.0         reachable on the LAN (password required)
 #   agy-connector --peer http://box:47800#box
 #   agy-connector --mcp                  MCP tools: ask a peer what it knows
+#   agy-connector pair                   one-time /auth/connect/<code> link for the App
+#   agy-connector service install        keep it running (systemd user unit)
+#   agy-connector service status
 # ==============================================================================
 set -euo pipefail
 
