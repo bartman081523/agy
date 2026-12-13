@@ -115,6 +115,7 @@ curl -fsSL https://raw.githubusercontent.com/bartman081523/agy/main/install.sh |
 | `agy-socratic` | Runs with dialectical three-move inquiry active. |
 | `agy-symcomp` | Runs with autonomous construct token saver and compaction active. |
 | `agy-infrastruktur` | Infrastructure tools, MCP sync, and context autocompactor. |
+| `agy-connector` | **OpenCode App bridge.** Serves Antigravity sessions over the OpenCode App's HTTP/SSE contract — no OpenCode, no Node. `--mcp` exposes peer tools so one session can question another across the LAN. |
 
 ---
 
