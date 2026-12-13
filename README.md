@@ -69,6 +69,8 @@ flowchart TD
    - **Socratic Dialogue (`socratic.md`)**: Tripartite dialectic screening (*Socratic Aporia*, *Platonic Ideal-Check*, and *Aristotelian Self-Critique*) to eliminate hidden assumptions and collateral mutations.
    - **Symbolic Constructs (`symbolic.md`)**: `℧` cognito-construct state tracking (`<construct id="℧-..." status="...">`) with explicit contradiction escalation protocols.
    - **SymComp Compaction (`symcomp.md`)**: Token-saving construct consolidation into converged blocks during context window compaction.
+   - **SymComp Rehydrate (`agy-full --rehydrate <id>`)**: Rebuilds the full decision path of a conversation from its SQLite steps — phases, refuted hypotheses, instrument errors, plan items that never finished, the open frontier and a Mermaid graph. Compaction keeps the *state*; this restores the *path*, so a re-plan cannot silently re-walk a dead end.
+   - **SymComp Plan History (`agy-full --plan-history [<id>]`)**: `update_steps` overwrites the plan and keeps no history, so a task that goes `done -> pending` is invisible at the moment it happens. While `agy` runs, a background watcher records every plan snapshot to `~/.gemini/antigravity-cli/plan_history/<id>.jsonl` and prints a `[SymComp] Plan-Rückfall` line the moment a finished item reopens. A wholesale new round (a new plan with almost no titles in common) is not reported — only a plan that keeps its shape can regress. Opt out with `AGY_NO_PLAN_HISTORY=1`, tune with `AGY_PLAN_HISTORY_INTERVAL` (seconds, default 3).
    - **Task Automation Parity (`task_automation.md`)**: Mandatory step tracking (`update_steps`), automated task breakdown (`task.md`), and structured planning mode (`implementation_plan.md`, `walkthrough.md`).
 
 4. **Curated Skills & Prompts Ecosystem**
