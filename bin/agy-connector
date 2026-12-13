@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Antigravity Connector — serve Antigravity sessions to the OpenCode App.
+#
+# No OpenCode, no Node, no Bun: the wire contract is served from the
+# conversation databases directly, in Python standard library only.
+#
+#   agy-connector                        loopback, generated password
+#   agy-connector --host 0.0.0.0         reachable on the LAN (password required)
+#   agy-connector --peer http://box:47800#box
+#   agy-connector --mcp                  MCP tools: ask a peer what it knows
+# ==============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+export PYTHONPATH="${REPO_DIR}:${PYTHONPATH:-}"
+
+# fastmcp lives in the bundled MCP venv; fall back to the system interpreter.
+MCP_PY="${REPO_DIR}/antigravity-history-mcp/venv/bin/python3"
+
+if [ "${1:-}" = "--mcp" ]; then
+    shift
+    if [ -x "${MCP_PY}" ] && "${MCP_PY}" -c "import fastmcp" >/dev/null 2>&1; then
+        exec "${MCP_PY}" -m agy_modules.connector.mcp_server "$@"
+    fi
+    exec python3 -m agy_modules.connector.mcp_server "$@"
+fi
+
+exec python3 -m agy_modules.connector.server "$@"
