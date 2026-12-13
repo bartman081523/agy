@@ -243,6 +243,7 @@ LAUNCHERS=(
     "agy-symbolic-epistemic"
     "agy-symcomp"
     "agy-infrastruktur"
+    "agy-connector"
     "login"
 )
 

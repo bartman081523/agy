@@ -1,0 +1,502 @@
+"""Read-only access to Antigravity conversations, shaped for the App.
+
+Two databases are read, never written:
+
+* ``~/.gemini/antigravity-cli/conversation_summaries.db``
+  ``conversation_summaries`` holds one row per conversation: title/preview,
+  ``last_modified_time``, ``step_count``, workspace URIs. This is the index —
+  reading it is what makes listing 284 conversations cheap.
+* ``~/.gemini/antigravity-cli/conversations/<id>.db``
+  ``steps`` holds the turns. ``step_type`` 14 is a user message, 15 is agent
+  text, 23 a checkpoint, 132 a tool call, 101 a notification.
+
+Payload blobs are protobuf with embedded UTF-8. We do not decode the protobuf
+schema (that would bind us to an unstable internal format); we project the
+blob onto readable text and pull the message out of it, which is the same
+technique the rehydrator uses and which has proven stable across versions.
+
+All connections use ``mode=ro`` so a running ``agy`` is never disturbed, and a
+locked database returns what it can rather than raising.
+"""
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+DEFAULT_CONV_DIR = os.path.expanduser("~/.gemini/antigravity-cli/conversations")
+DEFAULT_SUMMARIES_DB = os.path.expanduser(
+    "~/.gemini/antigravity-cli/conversation_summaries.db"
+)
+
+STEP_USER_MESSAGE = 14
+STEP_AGENT_TEXT = 15
+STEP_CHECKPOINT = 23
+STEP_TOOL_CALL = 132
+STEP_NOTIFICATION = 101
+
+STATUS_ERROR = 4
+
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_WS_RE = re.compile(r"[ \t]{2,}")
+
+
+def _readable(blob: Optional[bytes]) -> str:
+    """Project a protobuf blob onto readable text, keeping newlines."""
+    if not blob:
+        return ""
+    if isinstance(blob, str):
+        return blob
+    try:
+        text = blob.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    text = _CONTROL_RE.sub(" ", text)
+    return text.replace("\ufffd", "")
+
+
+def _clean(text: str) -> str:
+    """Collapse the framing noise a protobuf blob carries around real text."""
+    if not text:
+        return ""
+    # Framing bytes survive as short non-alphanumeric runs between words.
+    text = _WS_RE.sub(" ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _longest_readable_run(text: str, minimum: int = 12) -> str:
+    """The longest stretch that looks like prose, not protobuf framing.
+
+    A blob interleaves field tags with the payload. The payload is the long
+    run of printable words; this picks it out without knowing the schema.
+    """
+    if not text:
+        return ""
+    best = ""
+    for chunk in re.split(r"[\x00-\x1f]+", text):
+        chunk = chunk.strip()
+        if len(chunk) > len(best) and len(chunk) >= minimum:
+            best = chunk
+    return best or text.strip()
+
+
+_UUID_TOKEN_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I
+)
+_HEX_TOKEN_RE = re.compile(r"\b[0-9a-f]{16,}\b", re.I)
+_BOT_TOKEN_RE = re.compile(r"bot-[0-9a-f-]{8,}", re.I)
+
+
+def _read_varint(data: bytes, pos: int) -> Tuple[int, int]:
+    """Read a protobuf varint; return (value, next_pos)."""
+    value = 0
+    shift = 0
+    while pos < len(data):
+        byte = data[pos]
+        value |= (byte & 0x7F) << shift
+        pos += 1
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+        if shift > 63:
+            break
+    return -1, pos
+
+
+def _looks_like_text(payload: bytes) -> bool:
+    """True when the bytes decode as UTF-8 and are almost entirely printable."""
+    if len(payload) < 12:
+        return False
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
+    if printable < len(text) * 0.95:
+        return False
+    return bool(re.search(r"[A-Za-z\u00c0-\u024f]{3}", text))
+
+
+def _protobuf_strings(data: bytes, depth: int = 0) -> List[Tuple[int, str]]:
+    """Every string leaf of a protobuf message, with its nesting depth.
+
+    A protobuf field is `<varint tag><payload>`. Wire type 2 is
+    length-delimited: it is either a string or a nested message, decided by
+    whether the payload decodes as text. Walking the structure this way is
+    what makes the extraction exact instead of a search for long byte runs.
+
+    Depth matters: the same message is often stored twice — once in an outer
+    field whose length prefix bleeds into the text, and once nested where it
+    is exact. The innermost occurrence is the one to trust.
+    """
+    if depth > 8 or not data:
+        return []
+    out: List[Tuple[int, str]] = []
+    pos = 0
+    while pos < len(data):
+        tag, after_tag = _read_varint(data, pos)
+        if tag < 0 or after_tag <= pos:
+            break
+        wire = tag & 0x07
+        pos = after_tag
+        if wire == 0:  # varint
+            _, pos = _read_varint(data, pos)
+        elif wire == 1:  # fixed64
+            pos += 8
+        elif wire == 2:  # length-delimited
+            length, after_len = _read_varint(data, pos)
+            if length < 0 or after_len + length > len(data):
+                break
+            payload = data[after_len: after_len + length]
+            pos = after_len + length
+            nested = _protobuf_strings(payload, depth + 1) if not _looks_like_text(payload) else []
+            if nested:
+                out.extend(nested)
+            elif _looks_like_text(payload):
+                out.append((depth, payload.decode("utf-8")))
+        elif wire == 5:  # fixed32
+            pos += 4
+        else:
+            break
+    return out
+
+
+def _innermost_text(leaf: str) -> str:
+    """Peel the framing a nested length-delimited field leaves on a leaf.
+
+    When the message is nested, the outer leaf begins with the inner field's
+    tag and length as characters (`b\n``), because the outer length covers a
+    message that itself contains the text. Those two leading characters are
+    the varint, not content.
+    """
+    text = leaf
+    for _ in range(4):
+        peeled = re.sub(r"^[\x00-\x1f]+", "", text)
+        # `<tag><len>` where tag is one ASCII letter and len a control char.
+        peeled = re.sub(r"^[A-Za-z][\x00-\x1f]", "", peeled)
+        if peeled == text:
+            break
+        text = peeled
+    return text
+
+
+def _message_from_protobuf(payload: bytes) -> str:
+    """The message a step blob carries: its longest string leaf.
+
+    Framing identifiers (conversation UUID, message UUID, hex request id) are
+    also string leaves, but the message is always the longest one; when the
+    text appears twice (once plain, once nested) both leaves are identical.
+    """
+    leaves = _protobuf_strings(payload)
+    if not leaves:
+        return ""
+
+    def is_identifier(text: str) -> bool:
+        stripped = text.strip()
+        return bool(_UUID_TOKEN_RE.fullmatch(stripped)
+                    or _HEX_TOKEN_RE.fullmatch(stripped)
+                    or _BOT_TOKEN_RE.fullmatch(stripped))
+
+    def is_prose(text: str) -> bool:
+        """Prose has several words; identifiers and mime types have one."""
+        stripped = text.strip()
+        if is_identifier(stripped):
+            return False
+        words = stripped.split()
+        if len(words) >= 4:
+            return True
+        # A short message can be one long word; a token is never that long.
+        return len(stripped) >= 200
+
+    candidates = [text for _, text in leaves if is_prose(text)]
+    if not candidates:
+        candidates = [text for _, text in leaves if not is_identifier(text)]
+    if not candidates:
+        return ""
+
+    # The same message is often stored twice: in an outer field, where the
+    # length prefix bleeds into the text, and nested where it is exact. The
+    # exact copy is the one that is a proper substring of the other, so prefer
+    # it instead of guessing which characters to strip.
+    innermost = [c for c in candidates
+                 if any(c is not other and c in other and len(c) < len(other)
+                        for other in candidates)]
+    pool = innermost or candidates
+
+    # The message is the longest remaining run; shorter ones are labels.
+    best = max(pool, key=len)
+    best = _innermost_text(best)
+    best = re.sub(r"^[^\w\"'(\[{]{1,3}(?=[A-Za-z\u00c0-\u024f])", "", best)
+    return best
+
+
+def _strip_framing_tokens(text: str) -> str:
+    """Remove the identifiers a protobuf blob carries next to the payload.
+
+    A user message blob embeds the conversation and message UUIDs plus a hex
+    request id; they are the longest printable runs and would win every
+    "longest run" comparison against the actual prompt.
+    """
+    text = _UUID_TOKEN_RE.sub(" ", text)
+    text = _HEX_TOKEN_RE.sub(" ", text)
+    # Field tags survive as stray 1-3 character tokens between spaces.
+    text = re.sub(r"(?<= )[A-Za-z0-9]{1,2}(?= )", " ", text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+# A tool call leaves its name glued to a JSON argument in the same blob as the
+# agent's prose. Those are framing, not dialogue: showing them would fill the
+# App's transcript with `update_steps {"steps":...}` and `manage_task {...}`.
+_TOOL_CALL_RE = re.compile(
+    r"^\s*(update_steps|run_command|read_file|view_file|write_to_file|"
+    r"replace_file_content|multi_replace_file_content|manage_task|manage_subagents|"
+    r"invoke_subagent|grep_search|list_dir|find_by_name|sed_file|run_workflow|"
+    r"call_mcp_tool|read_resource|list_resources|search_web|send_message|"
+    r"schedule|manage_inbox|define_subagent|finish)\b"
+)
+
+# A tool call whose arguments are the whole message: `{"CommandLine": ...}`.
+_TOOL_JSON_RE = re.compile(
+    r'^\s*\{\s*"(CommandLine|Command|Path|Target|Prompt|Action|TaskId|'
+    r'SearchPath|Query|ResourceURI|URL|Steps|steps)"\s*:'
+)
+
+
+def _is_dialogue(text: str) -> bool:
+    """False for a blob that is tool arguments or protobuf framing, not speech.
+
+    Agent turns store the model's prose next to every tool call it made. The
+    prose is what belongs in a transcript; `{"CommandLine": ...}` is not. A
+    JSON body is never dialogue, and neither is a run that still carries field
+    tags from the blob.
+    """
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        return False
+    if _TOOL_CALL_RE.match(stripped) or _TOOL_JSON_RE.match(stripped):
+        return False
+    # Control characters mean the length prefix was not fully peeled off.
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in stripped[:200]):
+        return False
+    # A `$<uuid>` prefix is a framing reference, not a sentence.
+    if re.match(r"^\$[0-9a-f-]{8,}", stripped):
+        return False
+    return bool(re.search(r"[A-Za-z\u00c0-\u024f]{2}", stripped))
+
+
+@dataclass
+class ConversationMeta:
+    """One row of `conversation_summaries`, normalised."""
+
+    conversation_id: str
+    title: str
+    preview: str
+    step_count: int
+    last_modified_ms: int
+    workspace: str
+    project_id: str
+    parent_id: str
+
+    @property
+    def display_title(self) -> str:
+        """A title worth showing: never empty, never a bare UUID."""
+        for candidate in (self.title, self.preview):
+            candidate = (candidate or "").strip()
+            if candidate:
+                return candidate[:120]
+        return f"Konversation {self.conversation_id[:8]}"
+
+
+def _parse_iso_ms(value: str) -> int:
+    """`2026-09-18 10:50:45.654316119+00:00` -> epoch milliseconds."""
+    if not value:
+        return 0
+    text = value.strip()
+    # Python's fromisoformat handles microseconds, not nanoseconds.
+    match = re.match(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(.*)", text)
+    if not match:
+        return 0
+    date, clock, frac, rest = match.groups()
+    frac = (frac or "")[:6].ljust(6, "0")
+    tz = rest.strip() or "+00:00"
+    if tz == "Z":
+        tz = "+00:00"
+    try:
+        from datetime import datetime, timezone
+
+        stamp = datetime.fromisoformat(f"{date}T{clock}.{frac}{tz}")
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return int(stamp.timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+class AntigravitySource:
+    """List conversations and read their turns. Never writes."""
+
+    def __init__(self, conv_dir: Optional[str] = None,
+                 summaries_db: Optional[str] = None):
+        self.conv_dir = conv_dir or DEFAULT_CONV_DIR
+        self.summaries_db = summaries_db or DEFAULT_SUMMARIES_DB
+
+    # -- listing ----------------------------------------------------------
+    def _summaries(self) -> List[ConversationMeta]:
+        if not os.path.exists(self.summaries_db):
+            return self._from_files()
+        out: List[ConversationMeta] = []
+        try:
+            con = sqlite3.connect(f"file:{self.summaries_db}?mode=ro", uri=True,
+                                  timeout=1.0)
+            try:
+                con.execute("PRAGMA query_only=ON")
+                rows = con.execute(
+                    "SELECT conversation_id, title, preview, step_count, "
+                    "last_modified_time, workspace_uris, project_id, "
+                    "parent_conversation_id FROM conversation_summaries"
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return self._from_files()
+
+        for (cid, title, preview, steps, modified, workspace, project,
+             parent) in rows:
+            if not cid:
+                continue
+            out.append(ConversationMeta(
+                conversation_id=cid,
+                title=(title or "").strip(),
+                preview=(preview or "").strip(),
+                step_count=int(steps or 0),
+                last_modified_ms=_parse_iso_ms(modified or ""),
+                workspace=(workspace or "").strip(),
+                project_id=(project or "").strip(),
+                parent_id=(parent or "").strip(),
+            ))
+        return out or self._from_files()
+
+    def _from_files(self) -> List[ConversationMeta]:
+        """Fallback when the summaries DB is missing: use file mtimes."""
+        out: List[ConversationMeta] = []
+        if not os.path.isdir(self.conv_dir):
+            return out
+        for name in os.listdir(self.conv_dir):
+            if not name.endswith(".db"):
+                continue
+            cid = name[:-3]
+            path = os.path.join(self.conv_dir, name)
+            try:
+                mtime = int(os.path.getmtime(path) * 1000)
+            except OSError:
+                continue
+            out.append(ConversationMeta(cid, "", "", 0, mtime, "", "", ""))
+        return out
+
+    def list_conversations(self, limit: int = 50, offset: int = 0,
+                           search: Optional[str] = None,
+                           workspace: Optional[str] = None) -> List[ConversationMeta]:
+        items = self._summaries()
+        if search:
+            needle = search.lower()
+            items = [c for c in items
+                     if needle in c.display_title.lower()
+                     or needle in c.preview.lower()]
+        if workspace:
+            items = [c for c in items if c.workspace == workspace]
+        items.sort(key=lambda c: c.last_modified_ms, reverse=True)
+        return items[offset: offset + max(0, limit)]
+
+    def count(self) -> int:
+        return len(self._summaries())
+
+    def meta(self, conversation_id: str) -> Optional[ConversationMeta]:
+        for item in self._summaries():
+            if item.conversation_id == conversation_id:
+                return item
+        if os.path.exists(self._db_path(conversation_id)):
+            return ConversationMeta(conversation_id, "", "", 0, 0, "", "", "")
+        return None
+
+    # -- turns ------------------------------------------------------------
+    def _db_path(self, conversation_id: str) -> str:
+        return os.path.join(self.conv_dir, f"{conversation_id}.db")
+
+    def exists(self, conversation_id: str) -> bool:
+        return os.path.exists(self._db_path(conversation_id))
+
+    def steps(self, conversation_id: str) -> List[Tuple[int, int, int, bytes]]:
+        """(idx, step_type, status, payload) for one conversation."""
+        path = self._db_path(conversation_id)
+        if not os.path.exists(path):
+            return []
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                con.execute("PRAGMA query_only=ON")
+                rows = con.execute(
+                    "SELECT idx, step_type, status, step_payload FROM steps "
+                    "ORDER BY idx"
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return []
+        return [(r[0], r[1], r[2], r[3] or b"") for r in rows]
+
+    def turns(self, conversation_id: str) -> List[Dict[str, Any]]:
+        """User and agent turns, in order, as plain dicts.
+
+        Only the two step types that carry prose become messages: user input
+        and agent text. Tool calls and checkpoints are framing, not dialogue —
+        surfacing them would make the App's transcript unreadable.
+        """
+        out: List[Dict[str, Any]] = []
+        for idx, step_type, status, payload in self.steps(conversation_id):
+            if step_type not in (STEP_USER_MESSAGE, STEP_AGENT_TEXT):
+                continue
+            text = self._message_text(payload)
+            if not text:
+                continue
+            # A tool call is framing; only real prose becomes a message.
+            if step_type == STEP_AGENT_TEXT and not _is_dialogue(text):
+                continue
+            out.append({
+                "idx": idx,
+                "role": "user" if step_type == STEP_USER_MESSAGE else "assistant",
+                "text": text,
+                "error": status == STATUS_ERROR,
+            })
+        return out
+
+    @staticmethod
+    def _message_text(payload: bytes) -> str:
+        # Walking the protobuf structure is exact; heuristics are the fallback
+        # for a blob that is not a well-formed message.
+        exact = _message_from_protobuf(payload)
+        if exact:
+            return _clean(exact)
+
+        raw = _readable(payload)
+        if not raw:
+            return ""
+        cleaned = _strip_framing_tokens(raw)
+        chunks = [c.strip() for c in re.split(r"[\x00-\x1f]+", cleaned)]
+        chunks = [c for c in chunks
+                  if len(c) >= 12 and re.search(r"[A-Za-z\u00c0-\u024f]{3}", c)]
+        if not chunks:
+            return _clean(_longest_readable_run(raw))
+        candidate = _clean(max(chunks, key=len))
+        candidate = re.sub(r"^[^\w\"'(\[{]{1,3}", "", candidate)
+        return candidate.strip()
+
+    def first_user_message(self, conversation_id: str) -> str:
+        for turn in self.turns(conversation_id):
+            if turn["role"] == "user":
+                return turn["text"]
+        return ""
