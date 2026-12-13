@@ -251,6 +251,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     state: ConnectorState  # set on the class by `serve`
 
+    # True once this request's body has been read (or drained), so no handler
+    # reads it twice and blocks on an empty socket.
+    _body_consumed: bool = False
+
     # -- plumbing ---------------------------------------------------------
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: D102
         if os.environ.get("AGY_CONNECTOR_QUIET", "0") == "1":
@@ -260,18 +264,61 @@ class ConnectorHandler(BaseHTTPRequestHandler):
     def _json(self, payload: Any, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        # 204 and 304 must not carry a body: a client that sees one treats the
+        # connection as desynchronised and drops it.
+        if status in (204, 304):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "authorization,content-type")
+            self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "authorization,content-type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
         self.end_headers()
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _drain_body(self) -> None:
+        """Consume an unread request body before answering.
+
+        HTTP/1.1 keeps the connection open. A response sent while the body is
+        still in the socket leaves those bytes to be parsed as the *next*
+        request line, which is exactly the `{"input":{...}}GET /api/...` and
+        the 501/404 storm that followed. Every error path calls this.
+
+        A handler that already read the body must not read it twice: the second
+        read would block until the client times out. `_body_consumed` guards it.
+        """
+        if self._body_consumed:
+            return
+        try:
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            self._body_consumed = True
+            return
+        if length <= 0:
+            self._body_consumed = True
+            return
+        if length > 4 * 1024 * 1024:
+            # A body this large is not worth reading to save a connection;
+            # close it instead so the next request starts clean.
+            self._body_consumed = True
+            self.close_connection = True
+            return
+        try:
+            self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+        self._body_consumed = True
+
     def _error(self, tag: str, message: str, status: int) -> None:
+        self._drain_body()
         self._json(schema.error(tag, message), status)
 
     def _authorized(self) -> bool:
@@ -329,6 +376,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     # -- routing ----------------------------------------------------------
     def _dispatch(self, method: str) -> None:
+        self._body_consumed = False
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = parse_qs(parsed.query)
@@ -354,6 +402,26 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._handle_config()
         if path == "/api/config/shell" and method == "GET":
             return self._handle_shells()
+        if path == "/api/form" and method == "GET":
+            return self._handle_forms(query)
+        if path == "/api/model" and method == "GET":
+            return self._handle_models(query)
+        if path == "/api/model/default" and method == "GET":
+            return self._handle_default_model(query)
+        if path == "/api/command" and method == "GET":
+            return self._handle_commands(query)
+        if path == "/api/shell" and method == "GET":
+            return self._handle_shell_list(query)
+        if path == "/api/experimental/job" and method == "GET":
+            return self._handle_jobs(query)
+        if path.startswith("/api/rpc/") and method == "POST":
+            return self._handle_rpc(path[len("/api/rpc/"):])
+        if path.startswith("/api/fs/read/") and method == "GET":
+            return self._handle_fs_read(path[len("/api/fs/read/"):], query)
+        if path == "/api/fs/list" and method == "GET":
+            return self._handle_fs_list(query)
+        if path == "/api/fs/find" and method == "GET":
+            return self._handle_fs_find(query)
         if path == "/api/mcp" and method == "GET":
             return self._handle_mcp(query)
         if path == "/api/vcs" and method == "GET":
@@ -704,7 +772,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         body = self._read_json(allow_empty=True) or {}
         message_id = body.get("messageID") or schema.message_id(
             schema.conversation_id(session_id_value) or "0" * 32, 0, "u")
-        self._json({"data": {"messageID": message_id}})
+        self._json({"data": schema.revert_info(message_id)})
 
     def _handle_permission_requests(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/permission/request` — wrapped as `{location, data}`."""
@@ -733,6 +801,202 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("UnauthorizedError", "Authentication required", 401)
         directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
         self._json({"location": {"directory": directory}, "data": []})
+
+    # -- location-scoped lists the App polls -------------------------------
+    def _handle_forms(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/form` — `{location, data}` of pending forms.
+
+        The App polls this every two seconds. A 404 there was one of the two
+        loudest errors in the journal, and no form can be pending here: forms
+        are raised by an agent loop this process does not run.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({"location": {"directory": directory}, "data": []})
+
+    def _handle_models(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/model` — the model the App may pick for a prompt.
+
+        One entry, named after the provider: `agy` decides the real model from
+        its own settings, so offering a list here would be a lie.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({
+            "location": {"directory": directory},
+            "data": [schema.model_info()],
+        })
+
+    def _handle_default_model(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/model/default` — the same single model."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({
+            "location": {"directory": directory},
+            "data": schema.model_info(),
+        })
+
+    def _handle_commands(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/command` — slash commands the App offers.
+
+        Empty: the connector has no command registry, and inventing names would
+        make the App send prompts that never resolve.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({"location": {"directory": directory}, "data": []})
+
+    def _handle_shell_list(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/shell` — running shell commands. There are none."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({"location": {"directory": directory}, "data": []})
+
+    def _handle_jobs(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/experimental/job` — background jobs. There are none.
+
+        The App asks for running jobs per session when a session looks busy.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({"location": {"directory": directory}, "data": []})
+
+    def _handle_rpc(self, remainder: str) -> None:
+        """`POST /api/rpc/<rpcID>/<method>` — a plugin RPC this server lacks.
+
+        This must answer *after reading the body*. A 404 sent without consuming
+        it left the bytes in the keep-alive socket, where the next request was
+        parsed as `{"input":{...}}GET /api/session/...` and answered 501/404 —
+        the cascade that made every refresh look broken.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        rpc_id, _, method = remainder.partition("/")
+        self._json(schema.rpc_error(unquote(rpc_id), unquote(method or "")), 400)
+
+    # -- filesystem --------------------------------------------------------
+    def _fs_root(self, query: Dict[str, List[str]]) -> str:
+        directory = (query.get("directory") or [None])[0]
+        if directory:
+            return os.path.abspath(directory)
+        newest = self.state.source.list_conversations(limit=1)
+        return os.path.abspath(
+            (_first_directory(newest[0].workspace) if newest else "")
+            or os.path.expanduser("~"))
+
+    def _fs_resolve(self, root: str, relative: str) -> Optional[str]:
+        """Resolve a path and refuse anything outside the location.
+
+        The App sends paths relative to the location, sometimes absolute ones
+        inside it. Escaping the root would turn a read into an exfiltration
+        primitive, so `..` past the root is a 404, not a read.
+        """
+        candidate = relative if os.path.isabs(relative) else os.path.join(root, relative)
+        resolved = os.path.realpath(candidate)
+        root_real = os.path.realpath(root)
+        if resolved != root_real and not resolved.startswith(root_real + os.sep):
+            return None
+        return resolved
+
+    def _handle_fs_read(self, relative: str, query: Dict[str, List[str]]) -> None:
+        """`GET /api/fs/read/<path>` — one file, as bytes."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        root = self._fs_root(query)
+        target = self._fs_resolve(root, unquote(relative))
+        if target is None or not os.path.isfile(target):
+            return self._error("FileNotFoundError", "File not found", 404)
+        try:
+            with open(target, "rb") as handle:
+                body = handle.read(8 * 1024 * 1024)
+        except OSError as exc:
+            return self._error("FileNotFoundError", f"{type(exc).__name__}: {exc}", 404)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _handle_fs_list(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/fs/list` — direct children, relative to the location."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        root = self._fs_root(query)
+        relative = (query.get("path") or [""])[0]
+        target = self._fs_resolve(root, relative) if relative else root
+        if target is None or not os.path.isdir(target):
+            return self._error("FileNotFoundError", "Directory not found", 404)
+        entries: List[Dict[str, Any]] = []
+        try:
+            for name in sorted(os.listdir(target)):
+                full = os.path.join(target, name)
+                shown = os.path.relpath(full, root)
+                entries.append(schema.file_entry(
+                    shown, "directory" if os.path.isdir(full) else "file"))
+        except OSError as exc:
+            return self._error("FileNotFoundError", f"{type(exc).__name__}: {exc}", 404)
+        self._json({"location": {"directory": root}, "data": entries})
+
+    def _handle_fs_find(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/fs/find` — ranked name matches under the location.
+
+        A bounded walk: the App asks for 50 hits, and an unbounded `os.walk`
+        over a home directory would hold the request for minutes.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        root = self._fs_root(query)
+        needle = ((query.get("query") or [""])[0] or "").lower()
+        if not needle:
+            return self._json({"location": {"directory": root}, "data": []})
+        try:
+            limit = int((query.get("limit") or ["50"])[0])
+        except ValueError:
+            limit = 50
+        wanted_type = (query.get("type") or [None])[0]
+
+        exact: List[Dict[str, Any]] = []
+        partial: List[Dict[str, Any]] = []
+        seen = 0
+        skip = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+        for base, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in skip]
+            for name in dirs + files:
+                seen += 1
+                if seen > 200_000:
+                    break
+                lowered = name.lower()
+                if needle not in lowered:
+                    continue
+                full = os.path.join(base, name)
+                is_dir = os.path.isdir(full)
+                if wanted_type == "file" and is_dir:
+                    continue
+                if wanted_type == "directory" and not is_dir:
+                    continue
+                entry = schema.file_entry(
+                    os.path.relpath(full, root), "directory" if is_dir else "file")
+                if lowered == needle:
+                    exact.append(entry)
+                else:
+                    partial.append(entry)
+                if len(exact) + len(partial) >= limit * 4:
+                    break
+            if len(exact) + len(partial) >= limit * 4:
+                break
+        self._json({"location": {"directory": root},
+                    "data": (exact + partial)[:limit]})
 
     def _handle_location_reload(self, query: Dict[str, List[str]]) -> None:
         """`POST /api/location/reload` — nothing is cached to invalidate."""
@@ -1056,10 +1320,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._json({"data": info})
 
     def _handle_prompt(self, session_id_value: str) -> None:
-        """Queue a prompt and run it as a fresh agy conversation.
+        """`POST /api/session/<id>/prompt` — send a message into a session.
 
-        The reply arrives over the event stream, exactly as the App expects:
-        the POST returns once the message is queued, not when the agent is done.
+        The message goes into the *existing* Antigravity conversation
+        (`agy --conversation <id> --print`), not into a new one: a prompt typed
+        in the App belongs to the conversation the user is looking at.
+
+        Returns as soon as the message is queued, exactly as the App expects;
+        the reply streams over `/api/event`.
         """
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
@@ -1074,14 +1342,19 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if conversation is None:
             return self._error("InvalidRequestError", "Malformed session id", 400)
 
+        local = self.state.lookup_session(session_id_value)
+        if local is None and not self.state.source.exists(conversation):
+            return self._error("SessionNotFoundError", "Session not found", 404)
+
         msg_id = schema.message_id(conversation, int(time.time() * 1000) % 1_000_000, "p")
-        queued = {
-            "id": msg_id,
-            "time": {"created": schema.now_ms()},
-            "type": "user",
-            "text": text,
-        }
+        queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text)
+
+        # `resume: false` means "queue it, do not run" — honoured by not
+        # starting the worker, so the item really does wait.
+        resume = body.get("resume", True) is not False
         self._json({"data": queued})
+        if not resume:
+            return
 
         worker = threading.Thread(
             target=self._run_prompt,
@@ -1093,13 +1366,26 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     def _run_prompt(self, session_id_value: str, conversation: str,
                     text: str, msg_id: str) -> None:
-        """Execute the prompt in a subprocess and stream the result back."""
+        """Continue the conversation with `agy --conversation <id> --print`.
+
+        Two things this must get right:
+
+        * the turn is appended to the existing conversation, so it shows up in
+          Antigravity itself and not only in the App;
+        * `agy` exits 0 even when the turn failed (a quota error prints
+          `status: ERROR` and still returns 0), so the *output* decides success,
+          never the exit code.
+        """
         self.state.events.publish("session.message", {
             "sessionID": session_id_value,
-            "message": {"id": msg_id, "type": "user", "text": text},
+            "message": schema.user_message(msg_id, schema.now_ms(), text),
         })
-        command = list(self.state.agy_command) + [f"--print={text}",
-                                                 "--output-format", "stream-json"]
+
+        command = list(self.state.agy_command) + [
+            "--conversation", conversation,
+            "--print", text,
+            "--output-format", "stream-json",
+        ]
         collected: List[str] = []
         error: Optional[str] = None
         try:
@@ -1120,6 +1406,21 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 except json.JSONDecodeError:
                     collected.append(line)
                     continue
+
+                # A finished turn arrives as `{"event":"result","result":{...}}`.
+                # `status` is ERROR even when the exit code is 0, and the error
+                # text is the only signal a quota wall produces.
+                result = event.get("result") if isinstance(event.get("result"), dict) else None
+                if result is not None:
+                    status = result.get("status")
+                    if status == "ERROR":
+                        error = (result.get("error") or "agy reported an error")[:2000]
+                    else:
+                        response = (result.get("response") or "").strip()
+                        if response and not collected:
+                            collected.append(response)
+                    continue
+
                 kind = event.get("event")
                 if kind == "init":
                     continue
@@ -1133,25 +1434,66 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                             "messageID": msg_id,
                             "part": schema.text_part(chunk),
                         })
+
             stderr = proc.stderr.read() if proc.stderr else ""
             proc.wait(timeout=1)
-            if proc.returncode not in (0, None):
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            if proc.returncode not in (0, None) and not error:
                 error = (stderr or "").strip()[:2000] or f"exit {proc.returncode}"
+            elif not error and "AGY_ERROR" in (stderr or ""):
+                # The quota path writes the reason to stderr and still exits 0.
+                error = stderr.strip()[:2000]
         except FileNotFoundError:
             error = "agy not found in PATH"
         except Exception as exc:  # pragma: no cover - defensive
             error = f"{type(exc).__name__}: {exc}"
 
         reply = "".join(collected).strip()
+        # The App only sees `session.error`; the journal is the only place where
+        # an operator can see *why* a prompt produced nothing. Quota walls are
+        # otherwise invisible: the service looks healthy and the App is silent.
+        if os.environ.get("AGY_CONNECTOR_QUIET", "0") != "1":
+            outcome = "error" if error else ("reply" if reply else "empty")
+            detail = (error or "")[:160].replace("\n", " ")
+            sys.stderr.write(
+                f"[connector] prompt {session_id_value} {outcome}"
+                + (f": {detail}" if detail else "") + "\n"
+            )
         if error:
             self.state.events.publish("session.error", {
                 "sessionID": session_id_value,
                 "message": error,
             })
+        elif reply:
+            self.state.events.publish("session.message", {
+                "sessionID": session_id_value,
+                "message": schema.assistant_message(
+                    schema.message_id(conversation, int(time.time() * 1000) % 1_000_000, "r"),
+                    schema.now_ms(), [schema.text_part(reply)]),
+            })
+
+        # The conversation grew, so the App must refetch the session and its
+        # messages instead of showing a stale list.
+        self.state.events.publish("session.updated", {
+            "session": self._session_snapshot(session_id_value, conversation),
+        })
         self.state.events.publish("session.idle", {
             "sessionID": session_id_value,
             "outcome": "failed" if error else "succeeded",
         })
+
+    def _session_snapshot(self, session_id_value: str, conversation: str) -> Dict[str, Any]:
+        """The session as it is now, after the conversation grew."""
+        meta = self.state.source.meta(conversation)
+        if meta is not None:
+            return self.state.session_from_meta(meta)
+        local = self.state.lookup_session(session_id_value)
+        return local or schema.session_info(
+            session_id_value=session_id_value,
+            directory=os.path.expanduser("~"),
+            created=schema.now_ms(), updated=schema.now_ms())
 
     def _handle_events(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
@@ -1193,14 +1535,18 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length <= 0:
+            self._body_consumed = True
             if allow_empty:
                 return {}
             self._error("InvalidRequestError", "Body required", 400)
             return None
         if length > 4 * 1024 * 1024:
+            self._body_consumed = True
+            self.close_connection = True
             self._error("InvalidRequestError", "Body too large", 413)
             return None
         raw = self.rfile.read(length)
+        self._body_consumed = True
         try:
             payload = json.loads(raw.decode("utf-8"))
         except Exception:
