@@ -30,3 +30,6 @@ trigger: always_on
 - **No Polling Loops:** NEVER run shell `sleep` loops or polling scripts. Use `manage_task` (status/logs/kill) to track running background commands.
 - **Schedule & Timers:** Use `schedule` for one-shot timers or recurring cron triggers.
 - **Subagents & Swarms:** Delegate isolated research or heavy exploration to `invoke_subagent`, and orchestrate multi-worker pipelines with `run_workflow` or `swarm`.
+
+## 5. Post-Push CI Verification & ManageTask Watcher
+- **Always Check CI After Push:** After every `git push`, ALWAYS set up a delayed CI check (`schedule` / `manage_task` watcher, e.g. 2–3 minutes after push) to verify GitHub Actions (`gh run list` / `gh run view --log-failed`). Never treat a push as complete while CI is still pending or failing.

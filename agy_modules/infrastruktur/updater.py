@@ -251,6 +251,13 @@ def self_update(repo: str = DEFAULT_MOD_REPO, force: bool = False) -> bool:
                     os.remove(dst_launcher)
                 os.symlink(src_launcher, dst_launcher)
 
+    # Ensure bundled antigravity-history MCP and mcp_config.json stay up to date
+    try:
+        from agy_modules.infrastruktur.mcp_sync import sync_mcp_servers
+        sync_mcp_servers(install_history_deps=True)
+    except Exception:
+        pass
+
     print("\n" + "=" * 60)
     print("✓ Update complete! All AGY launchers, skills, and prompts are up to date.")
     print("=" * 60)

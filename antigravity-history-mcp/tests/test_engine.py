@@ -6,6 +6,13 @@ import shutil
 import tempfile
 import unittest
 
+import os
+import sys
+
+_MCP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _MCP_DIR not in sys.path:
+    sys.path.insert(0, _MCP_DIR)
+
 from engine import AntigravityHistoryEngine, _extract_task_items, _clean_workspace_path, _extract_project_name
 
 
@@ -52,11 +59,17 @@ class TestAntigravityHistoryEngine(unittest.TestCase):
 
     def test_full_refresh_on_real_data(self):
         # Test real refresh
+        from engine import BRAIN_DIR, SUMMARIES_DB_PATH
         real_engine = AntigravityHistoryEngine()
         res = real_engine.refresh()
         self.assertIn("Refreshed", res)
-        # Verify sessions table is populated
+        # Verify sessions table is populated when local live history exists
         sessions = real_engine.query("SELECT count(*) as c FROM sessions")
+        has_live_data = os.path.exists(SUMMARIES_DB_PATH) or (
+            os.path.isdir(BRAIN_DIR) and any(os.scandir(BRAIN_DIR))
+        )
+        if not has_live_data and sessions[0]["c"] == 0:
+            self.skipTest("No local Antigravity conversation history present")
         self.assertGreater(sessions[0]["c"], 0)
 
 
