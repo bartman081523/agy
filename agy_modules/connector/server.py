@@ -1286,19 +1286,22 @@ def _print_pairing(host: str, port: int, password: str,
     if is_loopback(host):
         addresses.append(f"http://127.0.0.1:{port}")
     else:
-        addresses.append(f"http://{host}:{port}")
         # The LAN address is what the phone can actually reach; the bind
-        # address may be 0.0.0.0, which is not routable.
-        if host in ("0.0.0.0", "::"):
-            try:
-                probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                probe.connect(("192.168.255.255", 1))
-                local = probe.getsockname()[0]
-                probe.close()
-                if local and local != "0.0.0.0":
-                    addresses.append(f"http://{local}:{port}")
-            except OSError:
-                pass
+        # address may be 0.0.0.0, which is not routable and would be the first
+        # link a user taps.
+        if host not in ("0.0.0.0", "::"):
+            addresses.append(f"http://{host}:{port}")
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.connect(("192.168.255.255", 1))
+            local = probe.getsockname()[0]
+            probe.close()
+            if local and local != "0.0.0.0":
+                addresses.append(f"http://{local}:{port}")
+        except OSError:
+            pass
+        if not addresses:
+            addresses.append(f"http://{host}:{port}")
 
     print("")
     print(f"  Open a link to connect. Links work once and expire in {minutes} minutes.")
