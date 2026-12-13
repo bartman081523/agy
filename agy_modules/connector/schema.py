@@ -163,6 +163,71 @@ def error(tag: str, message: str) -> Dict[str, Any]:
     return {"_tag": tag, "message": message}
 
 
+def project_info(project_id: str, canonical: str, created: int = 0,
+                 updated: int = 0, name: Optional[str] = None,
+                 vcs: Optional[str] = None) -> Dict[str, Any]:
+    """Project.Info — required: id, canonical, time, sandboxes.
+
+    The App calls `GET /api/project` on every connect. A 404 there leaves the
+    project switcher empty even though sessions load fine.
+    """
+    info: Dict[str, Any] = {
+        "id": project_id,
+        "canonical": canonical,
+        "time": {"created": created, "updated": updated, "active": updated},
+        "sandboxes": [],
+    }
+    if name:
+        info["name"] = name
+    if vcs:
+        info["vcs"] = vcs
+    return info
+
+
+def location_info(directory: str, project_id: str,
+                  canonical: Optional[str] = None) -> Dict[str, Any]:
+    """Location.PublicInfo — required: directory, project{id,directory,canonical}."""
+    canonical = canonical or directory
+    return {
+        "directory": directory,
+        "project": {
+            "id": project_id,
+            "directory": directory,
+            "canonical": canonical,
+        },
+    }
+
+
+def agent_info(agent_id: str = "antigravity", name: Optional[str] = None,
+               model_id: str = "antigravity") -> Dict[str, Any]:
+    """Agent.Info — required: id, name, request, mode, hidden, permissions.
+
+    `request` is a Provider.Request; the App only needs it to be an object with
+    the shape it renders, so an empty one is honest: this agent takes no
+    provider-specific options.
+    """
+    return {
+        "id": agent_id,
+        "name": name or "Antigravity",
+        "model": {"id": model_id, "providerID": "antigravity"},
+        "request": {},
+        "description": "Antigravity session agent",
+        "mode": "primary",
+        "hidden": False,
+        "permissions": {},
+    }
+
+
+def active_sessions(session_ids: List[str]) -> Dict[str, Any]:
+    """`GET /api/session/active` — `{data: {<sessionID>: {type: 'running'}}}`.
+
+    An empty object is the correct answer here: it says no agent is running,
+    which is true — the connector does not host a live agent loop. Returning
+    400 made the App treat the server as broken.
+    """
+    return {"data": {sid: {"type": "running"} for sid in session_ids}}
+
+
 def sse_frame(event_type: str, data: Dict[str, Any],
               event_id: Optional[str] = None) -> str:
     """One server-sent event. `data` is JSON, `event` names the type."""

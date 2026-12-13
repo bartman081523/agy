@@ -44,7 +44,12 @@ Passwort wie gesetzt.
 | Methode | Pfad | Zweck |
 | :--- | :--- | :--- |
 | GET | `/api/info` | Version, Hostname, URLs, `paths.tmp` |
-| GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`) |
+| GET | `/api/project` | Projekte (ein Projekt pro Workspace) — **die App ruft das bei jedem Verbinden** |
+| GET | `/api/location` | Verzeichnis + Projekt, in dem die App arbeitet |
+| GET | `/api/agent` | Agenten, verpackt als `{location, data}` |
+| GET | `/api/config` | Leere Dokumentliste (die App nutzt dann ihre Defaults) |
+| GET | `/api/session/active` | `{data:{}}` — kein Agent läuft; **400 ließ die App den Server für kaputt halten** |
+| GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`) |
 | POST | `/api/session` | Leere Session anlegen |
 | GET | `/api/session/<id>` | Eine Session |
 | GET | `/api/session/<id>/message` | Turns einer Session |

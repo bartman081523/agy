@@ -133,6 +133,19 @@ def _first_directory(workspace: str) -> str:
     return ""
 
 
+def _project_id_for(directory: str) -> str:
+    """Stable project id from a directory path.
+
+    OpenCode derives a project id from the repository root; the connector has no
+    git metadata to read and no reason to invent one, so the path is hashed.
+    Stable across restarts, which is what the App keys its project state on.
+    """
+    import hashlib
+
+    digest = hashlib.sha1(directory.encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
 class ConnectorState:
     """Everything a request handler needs, built once."""
 
@@ -256,6 +269,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         if path in ("/api/info", "/api/server/info") and method == "GET":
             return self._handle_info()
+        if path == "/api/project" and method == "GET":
+            return self._handle_projects(query)
+        if path == "/api/location" and method == "GET":
+            return self._handle_location(query)
+        if path == "/api/agent" and method == "GET":
+            return self._handle_agents(query)
+        if path == "/api/config" and method == "GET":
+            return self._handle_config()
+        if path == "/api/session/active" and method == "GET":
+            return self._handle_active()
         if path == "/api/session":
             if method == "GET":
                 return self._handle_session_list(query)
@@ -302,6 +325,73 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         # password the token is the password itself, so pairing is idempotent.
         self._json({"code": self.state.password or "", "expires_in": 300})
 
+    def _handle_projects(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/project` — the App's project switcher.
+
+        Called on every connect. One project per workspace that has sessions,
+        because that is what a project *is* here: a directory Antigravity
+        worked in. A 404 left the switcher empty while sessions loaded.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        projects: Dict[str, Dict[str, Any]] = {}
+        for meta in self.state.source.list_conversations(limit=500):
+            directory = _first_directory(meta.workspace)
+            if not directory:
+                continue
+            project_id = meta.project_id or _project_id_for(directory)
+            if project_id in projects:
+                continue
+            projects[project_id] = schema.project_info(
+                project_id=project_id,
+                canonical=directory,
+                created=meta.last_modified_ms,
+                updated=meta.last_modified_ms,
+                name=os.path.basename(directory.rstrip("/")) or None,
+            )
+        self._json(list(projects.values()))
+
+    def _handle_location(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/location` — which directory the App is talking to."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0]
+        if not directory:
+            newest = self.state.source.list_conversations(limit=1)
+            directory = (_first_directory(newest[0].workspace) if newest else "") \
+                or os.path.expanduser("~")
+        self._json(schema.location_info(directory, _project_id_for(directory)))
+
+    def _handle_agents(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/agent` — wrapped as `{location, data}` per Location.response."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
+        self._json({
+            "location": {"directory": directory},
+            "data": [schema.agent_info()],
+        })
+
+    def _handle_config(self) -> None:
+        """`GET /api/config` — an empty document list is a valid answer.
+
+        The App merges these to learn settings; with none, its defaults apply,
+        which is correct: the connector has no OpenCode config to report.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json([])
+
+    def _handle_active(self) -> None:
+        """`GET /api/session/active` — sessions whose agent is running.
+
+        Empty is the honest answer: the connector hosts no live agent loop.
+        Returning 400 made the App treat the whole server as broken.
+        """
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json(schema.active_sessions([]))
+
     def _handle_session_list(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
@@ -312,10 +402,21 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         search = (query.get("search") or [None])[0]
         workspace = (query.get("directory") or [None])[0]
 
+        # The App sends `parentID=null&archived=false&order=desc`. `parentID=null`
+        # means top-level sessions only; subagent conversations carry a parent
+        # and must not appear in the main list.
+        parent_raw = (query.get("parentID") or [None])[0]
+        top_level_only = parent_raw in ("null", "", None)
+
         items: List[Dict[str, Any]] = []
         for meta in self.state.source.list_conversations(
-                limit=limit, search=search, workspace=workspace):
+                limit=limit * 3 if top_level_only else limit,
+                search=search, workspace=workspace):
+            if top_level_only and meta.parent_id:
+                continue
             items.append(self.state.session_from_meta(meta))
+            if len(items) >= limit:
+                break
 
         # Locally created sessions (from prompts) are newest-first on top.
         with self.state._lock:
