@@ -39,6 +39,9 @@ DRY_RUN=0
 INSTALL_SKILLS=1
 INSTALL_PROMPTS=1
 INSTALL_MCP=1
+INSTALL_CONNECTOR=0
+CONNECTOR_HOST=""
+CONNECTOR_PORT=""
 
 show_help() {
     cat << EOF
@@ -48,11 +51,14 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  --dry-run       Preview actions without making changes
-  --no-skills     Skip installing skills
-  --no-prompts    Skip cloning prompts repository
-  --no-mcp        Skip installing and registering antigravity-history MCP
-  --help, -h      Show this help message
+  --dry-run           Preview actions without making changes
+  --no-skills         Skip installing skills
+  --no-prompts        Skip cloning prompts repository
+  --no-mcp            Skip installing and registering antigravity-history MCP
+  --with-connector    Install the agy-connector service (App access, always on)
+  --connector-host H  Bind address for the service (default 0.0.0.0)
+  --connector-port P  Port for the service (default 47800)
+  --help, -h          Show this help message
 EOF
 }
 
@@ -69,6 +75,17 @@ for arg in "$@"; do
             ;;
         --no-mcp)
             INSTALL_MCP=0
+            ;;
+        --with-connector)
+            INSTALL_CONNECTOR=1
+            ;;
+        --connector-host=*)
+            CONNECTOR_HOST="${arg#*=}"
+            INSTALL_CONNECTOR=1
+            ;;
+        --connector-port=*)
+            CONNECTOR_PORT="${arg#*=}"
+            INSTALL_CONNECTOR=1
             ;;
         --help|-h)
             show_help
@@ -361,7 +378,36 @@ install_task_automation_rule(global_rules)
     sync 2>/dev/null || true
 fi
 
-# 9. Check PATH configuration
+# 9. Optional: run the connector as a background service
+if [ "$INSTALL_CONNECTOR" = "1" ]; then
+    echo "${CYAN}--> Setting up the agy-connector service...${RESET}"
+    CONNECTOR_HOST="${CONNECTOR_HOST:-0.0.0.0}"
+    CONNECTOR_PORT="${CONNECTOR_PORT:-47800}"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "    [dry-run] would run: agy-connector service install"
+        echo "    [dry-run] bind ${CONNECTOR_HOST}:${CONNECTOR_PORT}, systemd user unit if available"
+    else
+        # The service generates and stores a password on first install, so it
+        # is printed exactly once here and never echoed again.
+        if "${BIN_DIR}/agy-connector" service install \
+                --host "${CONNECTOR_HOST}" --port "${CONNECTOR_PORT}" 2>&1 | tee /tmp/agy-connector-install.$$; then
+            CONNECTOR_OK=1
+        else
+            CONNECTOR_OK=0
+        fi
+        if [ "$CONNECTOR_OK" = "1" ]; then
+            echo "    ✓ Connector service installed."
+            echo "    Pair a device with: ${CYAN}agy-connector pair${RESET}"
+        else
+            echo "${YELLOW}    Notice: the connector service could not be installed.${RESET}"
+            echo "    Run 'agy-connector service install' manually to see why."
+        fi
+        python3 -c "import os,sys; p='/tmp/agy-connector-install.'+str(os.getppid()); os.path.exists(p) and os.unlink(p)" 2>/dev/null || true
+        rm -f /tmp/agy-connector-install.$$ 2>/dev/null || true
+    fi
+fi
+
+# 10. Check PATH configuration
 echo ""
 case ":${PATH}:" in
     *":${BIN_DIR}:"*)
