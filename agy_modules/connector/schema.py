@@ -228,6 +228,81 @@ def active_sessions(session_ids: List[str]) -> Dict[str, Any]:
     return {"data": {sid: {"type": "running"} for sid in session_ids}}
 
 
+def model_info(model_id: str = "antigravity", provider: str = "antigravity",
+               name: Optional[str] = None) -> Dict[str, Any]:
+    """Model.Info — the App's model picker reads `id`, `name`, `capabilities`.
+
+    The full shape carries cost tables, variants and limits. Those are required
+    fields in the schema, so they are present with honest zeroes: the
+    connector has no pricing information for the underlying model.
+    """
+    return {
+        "id": model_id,
+        "modelID": model_id,
+        "providerID": provider,
+        "name": name or model_id,
+        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+        "variants": [],
+        "time": {"released": 0},
+        "cost": [],
+        "status": "active",
+        "enabled": True,
+        "limit": {"context": 1_000_000, "output": 65_536},
+    }
+
+
+def command_info(name: str, description: Optional[str] = None) -> Dict[str, Any]:
+    """Command.Info — `{name, description?}`."""
+    entry: Dict[str, Any] = {"name": name}
+    if description:
+        entry["description"] = description
+    return entry
+
+
+def inbox_user(message_id: str, session_id_value: str, created: int,
+               text: str, delivery: str = "queue") -> Dict[str, Any]:
+    """Session.Inbox.User — what `session.prompt` returns and the inbox lists.
+
+    Required: id, sessionID, time.created, type, payload, delivery. The App
+    renders the queued message from `payload.text` before the agent answers,
+    so getting this shape right is what makes a sent message appear at once.
+    """
+    return {
+        "id": message_id,
+        "sessionID": session_id_value,
+        "time": {"created": created},
+        "type": "user",
+        "payload": {"text": text},
+        "delivery": delivery,
+    }
+
+
+def file_entry(path: str, kind: str = "file") -> Dict[str, Any]:
+    """FileSystem.Entry — `{path, type}` with type file|directory."""
+    return {"path": path, "type": kind}
+
+
+def rpc_error(rpc_id: str, method: str) -> Dict[str, Any]:
+    """RpcError — a plugin RPC this server does not host.
+
+    Answering 404 here left the POST body unread, which desynchronised the
+    keep-alive connection and turned the *next* request into garbage.
+    """
+    return {
+        "_tag": "RpcError",
+        "type": f"{rpc_id}.{method}",
+        "message": f"No RPC named {rpc_id}.{method} is registered on this server",
+    }
+
+
+def revert_info(message_id: str) -> Dict[str, Any]:
+    """Session.Revert — `messageID` plus the files the boundary would restore.
+
+    Nothing was snapshotted, so the file list is empty rather than absent.
+    """
+    return {"messageID": message_id, "files": []}
+
+
 def sse_frame(event_type: str, data: Dict[str, Any],
               event_id: Optional[str] = None) -> str:
     """One server-sent event. `data` is JSON, `event` names the type."""
