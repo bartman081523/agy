@@ -62,6 +62,13 @@ Das Passwort steht **nicht** in der Unit — die ist weltlesbar. Es liegt in
 das Modul ohne `--password`. Ein Passwortwechsel ist damit ein Schreibvorgang,
 kein Editieren einer Datei, die systemd besitzt.
 
+Die Unit setzt auch `PATH` (`~/.local/bin:/usr/local/bin:/usr/bin:/bin`).
+systemd startet mit `/usr/local/bin:/usr/bin:/var/lib/snapd/snap/bin`, dort
+liegt `agy` nicht — ohne diese Zeile antwortet der Dienst auf `/api/info`
+fehlerfrei, jeder Prompt scheitert aber mit `agy not found in PATH`. Der
+Fehler ist unsichtbar, weil er nur im Worker-Thread auftritt; deshalb steht er
+hier und in `tests/test_pairing.py::test_unit_makes_agy_findable`.
+
 ### Über `install.sh`
 
 ```bash
@@ -116,7 +123,7 @@ Passwort wie gesetzt — oder den Pairing-Link nutzen.
 | DELETE | `/api/session/<id>` | Nur lokal erzeugte Sessions |
 | GET | `/api/session/<id>/message` | Turns einer Session |
 | GET | `/api/session/<id>/message/<msg>` | Eine Nachricht |
-| POST | `/api/session/<id>/prompt` | Prompt starten (neue agy-Konversation) |
+| POST | `/api/session/<id>/prompt` | Prompt **an die bestehende** Konversation anhängen (`agy --conversation`) |
 | GET | `/api/session/<id>/inbox` | `{data:[]}` — nichts wartet auf Zustellung |
 | POST | `/api/session/<id>/interrupt` | `{interrupted:false}` — kein Agent im Prozess |
 | GET | `/api/session/<id>/diff` | `{data:[]}` — keine Snapshots pro Turn |
@@ -129,6 +136,16 @@ Passwort wie gesetzt — oder den Pairing-Link nutzen.
 | POST | `/api/session/<id>/model` | 204 |
 | POST | `/api/session/<id>/move` | 204 |
 | GET | `/api/mcp` | `{location, data:[]}` — der Connector hat keine MCP-Server für die App |
+| GET | `/api/form` | `{location, data:[]}` — **alle 2 s gepollt**, war der lauteste 404 |
+| GET | `/api/model` | Ein Modell als Liste (`data:[…]`) |
+| GET | `/api/model/default` | Dasselbe Modell als Einzelobjekt (`data:{…}`) |
+| GET | `/api/command` | `{location, data:[]}` — keine Slash-Command-Registry |
+| GET | `/api/shell` | `{location, data:[]}` — Prompts laufen über `agy` |
+| GET | `/api/experimental/job` | `{location, data:[]}` — kein Job-Runner |
+| POST | `/api/rpc/<plugin>/<method>` | 400 `RpcError` — Plugin-RPC gibt es hier nicht |
+| GET | `/api/fs/list` | Verzeichnisliste unterhalb der Location |
+| GET | `/api/fs/read/<pfad>` | Bytes einer Datei (`application/octet-stream`) |
+| GET | `/api/fs/find` | Dateisuche per Name, bounded |
 | GET | `/api/config/shell` | `[]` — Prompts laufen über `agy`, nicht über ein Terminal |
 | GET | `/api/vcs`, `/api/vcs/status`, `/api/vcs/branch`, `/api/vcs/diff` | read-only `git` im Verzeichnis der Location |
 | GET | `/api/permission/request` | `{location, data:[]}` |
@@ -150,6 +167,42 @@ leere, weil die App jede Antwort gegen ihr Schema prüft.
 
 Auth: HTTP Basic (beliebiger Benutzername + Passwort), Bearer-Token oder
 Session-Cookie — dieselben drei, die die App ohnehin sendet.
+
+## Prompts laufen in der bestehenden Konversation
+
+`POST /api/session/<id>/prompt` startet **keine** neue Konversation. Der Worker
+ruft
+
+    agy --conversation <conversation-id> --print <text> --output-format stream-json
+
+damit der Turn dort landet, wo der Nutzer ihn erwartet: in Antigravitys eigener
+History. Der alte Handler benutzte `--print=<text>` ohne `--conversation`; die
+App zeigte die Antwort, die Konversation wuchs aber nie — genau der Fehler, den
+man als „die Nachricht kommt nicht an" wahrnimmt.
+
+Der Erfolg wird **aus der Ausgabe** entschieden, nie aus dem Exit-Code: `agy`
+beendet sich bei einer Quota-Wand mal mit 0, mal mit 3, und meldet den Fehler
+verschachtelt als
+
+    {"event":"result","result":{"status":"ERROR","error":"…"}}
+
+Ein Blick auf `status` auf der obersten Ebene übersieht damit jeden Fehler. Die
+App bekommt in diesem Fall `session.error` plus `session.idle` mit
+`outcome: "failed"`, kein erfundenes Erfolgserlebnis.
+
+## Fehlerpfade müssen den Body lesen
+
+Der Grund für den 404/501-Sturm im Dezember war nicht ein fehlender Endpunkt
+allein:
+
+    {"input":{"sessionID":"ses_…"}}GET /api/session/ses_…/inbox HTTP/1.1" 501
+
+Ein `POST` wurde mit 404 beantwortet, **ohne** den Body zu lesen. Die Bytes
+blieben im Keep-Alive-Socket und wurden als nächste Request-Zeile geparst —
+jede folgende Anfrage auf derselben Verbindung scheiterte. Deshalb ruft jeder
+Fehlerpfad `_drain_body()`, `_read_json()` setzt `_body_consumed`, und 204/304
+gehen mit `Content-Length: 0` und ohne Body raus. Wer eine Route ergänzt, die
+vor dem Parsen ablehnt, muss diesen Pfad einhalten.
 
 ## Sicherheit
 

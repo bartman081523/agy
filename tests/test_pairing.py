@@ -235,6 +235,21 @@ class TestServiceUnit(unittest.TestCase):
         self.assertIn("StartLimitIntervalSec=60", unit_section)
         self.assertNotIn("StartLimitIntervalSec", service_section)
 
+    def test_unit_makes_agy_findable(self):
+        """systemd's PATH has no ~/.local/bin, so every prompt died there.
+
+        The service was healthy and `/api/info` answered, yet `_run_prompt`
+        failed with "agy not found in PATH" — a silent breakage the unit has
+        to prevent.
+        """
+        text = service.render_unit("0.0.0.0", 47800, "/repo/bin/agy-connector",
+                                   python="/usr/bin/python3")
+        path_line = next(line for line in text.splitlines()
+                         if line.startswith("Environment=PATH="))
+        entries = path_line.split("=", 2)[2].split(":")
+        self.assertIn(os.path.expanduser("~/.local/bin"), entries)
+        self.assertIn("/usr/bin", entries)
+
     def test_launcher_path_resolves_inside_the_repo(self):
         path = service.launcher_path()
         self.assertTrue(path.endswith(os.path.join("bin", "agy-connector")), path)
