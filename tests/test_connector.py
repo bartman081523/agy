@@ -695,6 +695,151 @@ class TestAppSurface(unittest.TestCase):
         self.assertEqual(self._request(
             "/api/project/nope", method="PATCH", body={"name": "x"})[0], 404)
 
+    # -- the endpoints the App polls every two seconds --------------------
+    def test_form_list_is_wrapped_and_empty(self):
+        """A 404 here was one of the two loudest errors in the journal."""
+        status, payload = self._request("/api/form?directory=/tmp")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"], [])
+        self.assertIn("directory", payload["location"])
+
+    def test_model_list_has_the_required_fields(self):
+        status, payload = self._request("/api/model")
+        self.assertEqual(status, 200)
+        model = payload["data"][0]
+        for field in ("id", "modelID", "providerID", "name", "capabilities",
+                      "variants", "time", "cost", "status", "enabled", "limit"):
+            self.assertIn(field, model)
+
+    def test_default_model_is_wrapped(self):
+        status, payload = self._request("/api/model/default")
+        self.assertEqual(status, 200)
+        self.assertIn("id", payload["data"])
+
+    def test_command_list_is_empty(self):
+        self.assertEqual(self._request("/api/command")[1]["data"], [])
+
+    def test_shell_list_is_empty(self):
+        self.assertEqual(self._request("/api/shell")[1]["data"], [])
+
+    def test_job_list_is_empty(self):
+        status, payload = self._request(
+            f"/api/experimental/job?sessionID=ses_{CID}&status=running")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["data"], [])
+
+    def test_rpc_answers_400_without_desyncing_the_connection(self):
+        """The bug behind the 404 storm: an unread POST body stayed in the socket.
+
+        `{"input":{...}}GET /api/session/...` appeared in the journal, and the
+        following request on that connection was answered 501/404. Two requests
+        on one keep-alive connection prove the body was consumed.
+        """
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            body = json.dumps({"input": {"sessionID": f"ses_{CID}"}})
+            connection.request("POST", "/api/rpc/opencode.goal/get?directory=/tmp",
+                               body=body,
+                               headers={"Content-Type": "application/json",
+                                        "Authorization": "Basic " +
+                                        b64encode(b"opencode:pw").decode()})
+            first = connection.getresponse()
+            self.assertEqual(first.status, 400)
+            payload = json.loads(first.read().decode())
+            self.assertEqual(payload["_tag"], "RpcError")
+
+            # Same connection, immediately after: this is what broke before.
+            connection.request("GET", "/api/session/active",
+                               headers={"Authorization": "Basic " +
+                                        b64encode(b"opencode:pw").decode()})
+            second = connection.getresponse()
+            self.assertEqual(second.status, 200)
+            self.assertEqual(json.loads(second.read().decode()), {"data": {}})
+        finally:
+            connection.close()
+
+    def test_unknown_post_with_body_keeps_the_connection_usable(self):
+        """Any unhandled POST must drain its body, not just the rpc route."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request("POST", "/api/does-not-exist",
+                               body=json.dumps({"x": 1}),
+                               headers={"Content-Type": "application/json",
+                                        "Authorization": "Basic " +
+                                        b64encode(b"opencode:pw").decode()})
+            first = connection.getresponse()
+            self.assertEqual(first.status, 404)
+            first.read()
+
+            connection.request("GET", "/api/info",
+                               headers={"Authorization": "Basic " +
+                                        b64encode(b"opencode:pw").decode()})
+            second = connection.getresponse()
+            self.assertEqual(second.status, 200)
+            second.read()
+        finally:
+            connection.close()
+
+    def test_204_has_no_body(self):
+        """A body on 204 makes a client treat the connection as desynchronised."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request("PATCH", f"/api/session/ses_{CID}",
+                               body=json.dumps({"title": "x"}),
+                               headers={"Content-Type": "application/json",
+                                        "Authorization": "Basic " +
+                                        b64encode(b"opencode:pw").decode()})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 204)
+            self.assertEqual(response.read(), b"")
+        finally:
+            connection.close()
+
+    # -- filesystem --------------------------------------------------------
+    def test_fs_list_returns_entries(self):
+        with open(os.path.join(self.tmp.name, "note.txt"), "w") as handle:
+            handle.write("hallo")
+        status, payload = self._request(f"/api/fs/list?directory={self.tmp.name}")
+        self.assertEqual(status, 200)
+        names = [entry["path"] for entry in payload["data"]]
+        self.assertIn("note.txt", names)
+
+    def test_fs_read_returns_the_bytes(self):
+        target = os.path.join(self.tmp.name, "note.txt")
+        with open(target, "w") as handle:
+            handle.write("hallo")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(
+                "GET", f"/api/fs/read/note.txt?directory={self.tmp.name}",
+                headers={"Authorization": "Basic " + b64encode(b"opencode:pw").decode()})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b"hallo")
+        finally:
+            connection.close()
+
+    def test_fs_read_refuses_to_escape_the_location(self):
+        """`..` past the root would turn a read into an exfiltration primitive."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(
+                "GET", f"/api/fs/read/../../etc/passwd?directory={self.tmp.name}",
+                headers={"Authorization": "Basic " + b64encode(b"opencode:pw").decode()})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 404)
+            response.read()
+        finally:
+            connection.close()
+
+    def test_fs_find_matches_by_name(self):
+        with open(os.path.join(self.tmp.name, "findme.md"), "w") as handle:
+            handle.write("x")
+        status, payload = self._request(
+            f"/api/fs/find?directory={self.tmp.name}&query=findme&type=file")
+        self.assertEqual(status, 200)
+        self.assertEqual([e["path"] for e in payload["data"]], ["findme.md"])
+
     def test_version_comes_from_the_version_file(self):
         """A hard-coded default made an updated build keep reporting the old one."""
         status, payload = self._request("/api/info")
@@ -702,6 +847,193 @@ class TestAppSurface(unittest.TestCase):
         with open(os.path.join(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__))), "VERSION"), encoding="utf-8") as handle:
             self.assertEqual(payload["version"], handle.read().strip())
+
+
+class TestPromptContinuesTheConversation(unittest.TestCase):
+    """A message typed in the App must land in the conversation being viewed.
+
+    The old handler ran `agy --print` without `--conversation`, so every prompt
+    started a *new* conversation: the App showed the reply, Antigravity showed
+    nothing, and the user's own history never grew.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.calls = []
+        self.fake = os.path.join(self.tmp.name, "fake-agy")
+        with open(self.fake, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "open(os.environ['CALL_LOG'], 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
+                "print(json.dumps({'event': 'step_update',"
+                " 'step_update': {'step_type': 'agent_text', 'text': 'Antwort da'}}))\n"
+                "print(json.dumps({'conversation_id': os.environ.get('CONV',''),"
+                " 'status': 'SUCCESS', 'response': 'Antwort da'}))\n"
+            )
+        os.chmod(self.fake, 0o755)
+        self.log = os.path.join(self.tmp.name, "calls.log")
+        os.environ["CALL_LOG"] = self.log
+        os.environ["CONV"] = CID
+
+        _steps_db(os.path.join(self.tmp.name, f"{CID}.db"), [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Erste Frage")),
+        ])
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            state_dir=self.state.name, agy_command=[self.fake])
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        os.environ.pop("CALL_LOG", None)
+        os.environ.pop("CONV", None)
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _post(self, path, body):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", method="POST",
+            data=json.dumps(body).encode())
+        request.add_header("Content-Type", "application/json")
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read().decode())
+
+    def _await_call(self, timeout=8.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if os.path.exists(self.log):
+                with open(self.log, "r", encoding="utf-8") as handle:
+                    lines = [line for line in handle if line.strip()]
+                if lines:
+                    return json.loads(lines[-1])
+            time.sleep(0.1)
+        return None
+
+    def test_prompt_returns_the_inbox_shape_the_app_renders(self):
+        status, payload = self._post(f"/api/session/ses_{CID}/prompt",
+                                     {"text": "Hallo"})
+        self.assertEqual(status, 200)
+        item = payload["data"]
+        for field in ("id", "sessionID", "time", "type", "payload", "delivery"):
+            self.assertIn(field, item)
+        self.assertEqual(item["type"], "user")
+        self.assertEqual(item["payload"]["text"], "Hallo")
+        self.assertEqual(item["sessionID"], f"ses_{CID}")
+
+    def test_prompt_continues_the_existing_conversation(self):
+        self._post(f"/api/session/ses_{CID}/prompt", {"text": "Weiter bitte"})
+        argv = self._await_call()
+        self.assertIsNotNone(argv, "agy was never called")
+        self.assertIn("--conversation", argv)
+        self.assertEqual(argv[argv.index("--conversation") + 1], CID)
+        self.assertIn("Weiter bitte", argv)
+
+    def test_prompt_without_resume_does_not_start_agy(self):
+        """`resume: false` means queue only — so nothing may run."""
+        status, payload = self._post(f"/api/session/ses_{CID}/prompt",
+                                     {"text": "spaeter", "resume": False})
+        self.assertEqual(status, 200)
+        time.sleep(0.5)
+        self.assertFalse(os.path.exists(self.log) and
+                         open(self.log, encoding="utf-8").read().strip())
+
+    def test_unknown_session_is_404(self):
+        request = urllib.request.Request(
+            "http://127.0.0.1:%d/api/session/ses_00000000-0000-0000-0000-000000000000/prompt"
+            % self.port, method="POST", data=b'{"text":"x"}')
+        request.add_header("Content-Type", "application/json")
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(ctx.exception.code, 404)
+
+
+class TestPromptResultParsing(unittest.TestCase):
+    """`agy` reports a failed turn with a nested result and often exit code 0.
+
+    A quota wall prints `{"event":"result","result":{"status":"ERROR"...}}`.
+    Reading the top level for `status` missed every failure and reported
+    success to the App.
+    """
+
+    def _run_with(self, stdout_lines, exit_code=0):
+        tmp = tempfile.TemporaryDirectory()
+        fake = os.path.join(tmp.name, "fake-agy")
+        with open(fake, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env python3\nimport sys\n")
+            for line in stdout_lines:
+                handle.write(f"print({line!r})\n")
+            handle.write(f"sys.exit({exit_code})\n")
+        os.chmod(fake, 0o755)
+
+        state_tmp = tempfile.TemporaryDirectory()
+        server = serve(port=0, password="pw", conv_dir=tmp.name,
+                       state_dir=state_tmp.name, agy_command=[fake])
+        state = server.connector_state
+
+        events = []
+        state.events.publish = lambda kind, data: events.append((kind, data))
+
+        from agy_modules.connector.server import ConnectorHandler
+
+        # A real handler, but without BaseHTTPRequestHandler.__init__, which
+        # would need a socket. `_run_prompt` uses instance methods such as
+        # `_session_snapshot`, so a bare object is not enough.
+        handler = ConnectorHandler.__new__(ConnectorHandler)
+        handler.state = state
+        handler._run_prompt(f"ses_{CID}", CID, "hallo", "msg_x")
+
+        server.server_close()
+        state_tmp.cleanup()
+        tmp.cleanup()
+        return events
+
+    def test_nested_error_result_is_reported_as_failure(self):
+        events = self._run_with([
+            '{"event":"init","init":{}}',
+            '{"event":"result","result":{"status":"ERROR",'
+            '"error":"Individual quota reached.","response":""}}',
+        ], exit_code=3)
+        kinds = [kind for kind, _ in events]
+        self.assertIn("session.error", kinds)
+        error = next(data for kind, data in events if kind == "session.error")
+        self.assertIn("quota", error["message"])
+        idle = next(data for kind, data in events if kind == "session.idle")
+        self.assertEqual(idle["outcome"], "failed")
+
+    def test_error_result_with_exit_zero_still_fails(self):
+        """The exit code is not a signal: a quota wall exits 0 sometimes."""
+        events = self._run_with([
+            '{"event":"result","result":{"status":"ERROR",'
+            '"error":"RESOURCE_EXHAUSTED","response":""}}',
+        ], exit_code=0)
+        idle = next(data for kind, data in events if kind == "session.idle")
+        self.assertEqual(idle["outcome"], "failed")
+
+    def test_success_result_becomes_an_assistant_message(self):
+        events = self._run_with([
+            '{"event":"result","result":{"status":"SUCCESS",'
+            '"response":"Fertig."}}',
+        ], exit_code=0)
+        idle = next(data for kind, data in events if kind == "session.idle")
+        self.assertEqual(idle["outcome"], "succeeded")
+        reply = next(data for kind, data in events if kind == "session.message"
+                     and data.get("message", {}).get("type") == "assistant")
+        self.assertEqual(reply["message"]["content"][0]["text"], "Fertig.")
+
+    def test_the_conversation_is_updated_so_the_app_refetches(self):
+        events = self._run_with([
+            '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}',
+        ])
+        self.assertIn("session.updated", [kind for kind, _ in events])
 
 
 class TestLoopbackGuard(unittest.TestCase):

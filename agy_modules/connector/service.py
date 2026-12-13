@@ -84,6 +84,22 @@ def launcher_path(repo_dir: Optional[str] = None) -> str:
     return os.path.normpath(os.path.join(here, "..", "..", "bin", "agy-connector"))
 
 
+def _service_path() -> str:
+    """PATH for the unit: the user's own bin dirs first, then the system ones.
+
+    The service must be able to run `agy`, and `agy` is installed per user.
+    Taking the current PATH would bake in whatever shell started the install,
+    so the list is explicit and stable.
+    """
+    home = os.path.expanduser("~")
+    return ":".join([
+        os.path.join(home, ".local", "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ])
+
+
 def render_unit(host: str, port: int, launcher: str,
                 python: Optional[str] = None) -> str:
     """The unit file text. No password, no token, no secret of any kind.
@@ -107,6 +123,10 @@ def render_unit(host: str, port: int, launcher: str,
         "Type=simple",
         f"WorkingDirectory={repo_dir}",
         f"Environment=PYTHONPATH={repo_dir}",
+        # systemd starts with PATH=/usr/local/bin:/usr/bin:… — `agy` lives in
+        # ~/.local/bin, so without this line every prompt died with
+        # "agy not found in PATH" while the service itself looked healthy.
+        f"Environment=PATH={_service_path()}",
         # `-m`, not the file path: the module uses relative imports, which a
         # plain script start turns into "attempted relative import with no
         # known parent package".
