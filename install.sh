@@ -4,6 +4,7 @@
 #
 # Universal installer for the Antigravity Full-Stack Suite, including:
 #   - Full-Stack Mod Launcher (agy-full, agy-modular, agy-epistemic, etc.)
+#   - Bundled Antigravity History MCP Server (antigravity-history-mcp)
 #   - Universal Prompts from bartman081523/prompts
 #   - Sanitized Antigravity & Claude Skills Hub
 #   - Multi-Account Quota Guard & Native Bubbletea Statusline
@@ -11,7 +12,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/google-antigravity/antigravity-cli/main/install.sh | bash
 #   or locally:
-#   ./install.sh [--help] [--dry-run] [--no-skills] [--no-prompts]
+#   ./install.sh [--help] [--dry-run] [--no-skills] [--no-prompts] [--no-mcp]
 # ==============================================================================
 
 set -euo pipefail
@@ -37,6 +38,7 @@ GITHUB_REPO="bartman081523/agy"
 DRY_RUN=0
 INSTALL_SKILLS=1
 INSTALL_PROMPTS=1
+INSTALL_MCP=1
 
 show_help() {
     cat << EOF
@@ -49,6 +51,7 @@ Options:
   --dry-run       Preview actions without making changes
   --no-skills     Skip installing skills
   --no-prompts    Skip cloning prompts repository
+  --no-mcp        Skip installing and registering antigravity-history MCP
   --help, -h      Show this help message
 EOF
 }
@@ -63,6 +66,9 @@ for arg in "$@"; do
             ;;
         --no-prompts)
             INSTALL_PROMPTS=0
+            ;;
+        --no-mcp)
+            INSTALL_MCP=0
             ;;
         --help|-h)
             show_help
@@ -148,17 +154,60 @@ else
     if [ "$DRY_RUN" = "0" ]; then
         INSTALLED_FROM_RELEASE=0
         mkdir -p "${INSTALL_DIR}"
+        MOD_BRANCH="${MOD_BRANCH:-main}"
         echo "    Checking latest release on GitHub (https://api.github.com/repos/${GITHUB_REPO}/releases/latest)..."
         RELEASE_JSON="$(curl -fsSL -H "User-Agent: AGY-Installer" "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
+        RELEASE_TAG=""
         DOWNLOAD_URL=""
         if [ -n "${RELEASE_JSON}" ]; then
+            RELEASE_TAG="$(echo "${RELEASE_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("tag_name",""))' 2>/dev/null || true)"
             DOWNLOAD_URL="$(echo "${RELEASE_JSON}" | grep -o 'https://[^"]*agy-release\.tar\.gz' | head -n 1 || true)"
             if [ -z "${DOWNLOAD_URL}" ]; then
                 DOWNLOAD_URL="$(echo "${RELEASE_JSON}" | grep -o 'https://[^"]*\.tar\.gz' | head -n 1 || true)"
             fi
         fi
 
-        if [ -n "${DOWNLOAD_URL}" ]; then
+        # Compare published release against remote v* tags and branch VERSION so stale releases never block updates
+        REMOTE_TAG="$(git ls-remote --tags --refs "${MOD_REPO_URL}" "v*" 2>/dev/null | awk -F/ '{print $NF}' | sort -V | tail -n 1 || true)"
+        BRANCH_VERSION="$(curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPO}/${MOD_BRANCH}/VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+        NEWER_REF="$(python3 -c '
+import re, sys
+def sv(s):
+    nums = [int(x) for x in re.findall(r"\d+", s or "")]
+    return tuple(nums) if nums else (0,)
+rel, rtag, bver, mbranch = sys.argv[1:5]
+best_ref = ""
+best_ver = sv(rel)
+if sv(rtag) > best_ver:
+    best_ver = sv(rtag)
+    best_ref = rtag
+if sv(bver) > best_ver:
+    best_ver = sv(bver)
+    best_ref = mbranch
+print(best_ref)
+' "${RELEASE_TAG}" "${REMOTE_TAG}" "${BRANCH_VERSION}" "${MOD_BRANCH}" 2>/dev/null || true)"
+
+        if [ -n "${NEWER_REF}" ]; then
+            echo "    Newer repository ref detected (${NEWER_REF}; release is ${RELEASE_TAG:-none}); updating via git..."
+            if [ -d "${INSTALL_DIR}/.git" ]; then
+                git -C "${INSTALL_DIR}" fetch origin "${NEWER_REF}" --depth 1 2>/dev/null || true
+                if git -C "${INSTALL_DIR}" checkout -f FETCH_HEAD 2>/dev/null || git -C "${INSTALL_DIR}" pull --ff-only 2>/dev/null; then
+                    INSTALLED_FROM_RELEASE=1
+                fi
+            else
+                TMP_CLONE="$(mktemp -d)"
+                if git clone --depth 1 --branch "${NEWER_REF}" "${MOD_REPO_URL}" "${TMP_CLONE}" 2>/dev/null; then
+                    rm -rf "${INSTALL_DIR}"
+                    mv "${TMP_CLONE}" "${INSTALL_DIR}"
+                    INSTALLED_FROM_RELEASE=1
+                    echo "    ✓ Cloned newer ${NEWER_REF} into ${INSTALL_DIR}"
+                else
+                    rm -rf "${TMP_CLONE}"
+                fi
+            fi
+        fi
+
+        if [ "${INSTALLED_FROM_RELEASE}" = "0" ] && [ -n "${DOWNLOAD_URL}" ]; then
             echo "    Downloading latest release package from: ${DOWNLOAD_URL}..."
             TMP_TAR="$(mktemp --suffix=.tar.gz)"
             if curl -fsSL -o "${TMP_TAR}" "${DOWNLOAD_URL}"; then
@@ -176,6 +225,7 @@ else
                 git -C "${INSTALL_DIR}" pull --ff-only || true
             else
                 echo "    Cloning AGY Mod repository (${MOD_REPO_URL})..."
+                rm -rf "${INSTALL_DIR}"
                 git clone "${MOD_REPO_URL}" "${INSTALL_DIR}"
             fi
         fi
@@ -270,7 +320,31 @@ if [ "$INSTALL_SKILLS" = "1" ]; then
     fi
 fi
 
-# 7. Configure Native StatusLine and Task Rules
+# 7. Install & Register Antigravity History MCP Server
+if [ "$INSTALL_MCP" = "1" ]; then
+    echo "${CYAN}--> Installing and registering antigravity-history MCP server...${RESET}"
+    MCP_DIR="${TARGET_REPO_DIR}/antigravity-history-mcp"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "    [dry-run] Would ensure fastmcp runtime in ${MCP_DIR}/venv and register antigravity-history in ${HOME}/.gemini/config/mcp_config.json"
+    else
+        if [ -f "${MCP_DIR}/run_server.sh" ]; then
+            chmod +x "${MCP_DIR}/run_server.sh"
+        fi
+        MCP_SYNC_OUT="$(python3 "${TARGET_REPO_DIR}/agy_modules/infrastruktur/mcp_sync.py" --install-deps 2>/dev/null || true)"
+        if echo "${MCP_SYNC_OUT}" | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('status')=='synced' else 1)" 2>/dev/null; then
+            HIST_STATUS="$(echo "${MCP_SYNC_OUT}" | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('antigravity_history') or {}).get('status','unknown'))" 2>/dev/null || echo "unknown")"
+            if [ "${HIST_STATUS}" = "error" ]; then
+                echo "${YELLOW}    ⚠ antigravity-history MCP registered in ${HOME}/.gemini/config/mcp_config.json, but fastmcp install failed (retry online via ${MCP_DIR}/run_server.sh).${RESET}"
+            else
+                echo "    ✓ antigravity-history MCP ready (${HIST_STATUS}) and registered in ${HOME}/.gemini/config/mcp_config.json"
+            fi
+        else
+            echo "${YELLOW}    Notice: antigravity-history MCP registration finished with warnings.${RESET}"
+        fi
+    fi
+fi
+
+# 8. Configure Native StatusLine and Task Rules
 echo "${CYAN}--> Configuring native StatusLine and global task rules...${RESET}"
 if [ "$DRY_RUN" = "0" ]; then
     python3 "${TARGET_REPO_DIR}/agy_modules/infrastruktur/quota_guard.py" --setup-statusline 2>/dev/null || true
@@ -286,7 +360,7 @@ install_task_automation_rule(global_rules)
     sync 2>/dev/null || true
 fi
 
-# 8. Check PATH configuration
+# 9. Check PATH configuration
 echo ""
 case ":${PATH}:" in
     *":${BIN_DIR}:"*)
@@ -302,13 +376,14 @@ echo "${GREEN}${BOLD}✓ Antigravity Full-Stack Mod successfully installed!${RES
 echo "${GREEN}${BOLD}================================================================${RESET}"
 echo ""
 echo "Installed Launchers in ${BOLD}${BIN_DIR}${RESET}:"
-echo "  • ${CYAN}agy-full${RESET}        - Full-stack agent (Epistemic + Symbolic + Socratic + SymComp + Quota)"
-echo "  • ${CYAN}agy-modular${RESET}     - Configurable stack with modular flags"
-echo "  • ${CYAN}agy-epistemic${RESET}   - Rigorous empirical falsification mode"
-echo "  • ${CYAN}agy-symbolic${RESET}    - Cognitive construct tracking mode"
-echo "  • ${CYAN}agy-socratic${RESET}    - Dialectical three-move inquiry mode"
-echo "  • ${CYAN}agy-symcomp${RESET}     - Autonomous construct token compactor"
-echo "  • ${CYAN}agy-login${RESET}       - Interactive Multi-Account & Google OAuth Manager"
+echo "  • ${CYAN}agy-full${RESET}            - Full-stack agent (Epistemic + Symbolic + Socratic + SymComp + Quota)"
+echo "  • ${CYAN}agy-modular${RESET}         - Configurable stack with modular flags"
+echo "  • ${CYAN}agy-epistemic${RESET}       - Rigorous empirical falsification mode"
+echo "  • ${CYAN}agy-symbolic${RESET}        - Cognitive construct tracking mode"
+echo "  • ${CYAN}agy-socratic${RESET}        - Dialectical three-move inquiry mode"
+echo "  • ${CYAN}agy-symcomp${RESET}         - Autonomous construct token compactor"
+echo "  • ${CYAN}agy-login${RESET}           - Interactive Multi-Account & Google OAuth Manager"
+echo "  • ${CYAN}antigravity-history${RESET} - Bundled MCP server (~/.gemini/config/mcp_config.json)"
 echo ""
 
 if [ "$PATH_CONFIGURED" = "0" ]; then
