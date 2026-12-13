@@ -3920,6 +3920,27 @@ def run_supervised(
     if ticker:
         ticker.start()
 
+    # SymComp plan history: record every plan snapshot and shout as soon as an
+    # item falls back from `done` to open. Best effort — never breaks the session.
+    plan_watcher = None
+    if os.environ.get("AGY_NO_PLAN_HISTORY", "0") != "1":
+        try:
+            from agy_modules.symcomp.plan_history import PlanHistoryWatcher
+            plan_watcher = PlanHistoryWatcher(
+                target_cid,
+                interval_seconds=float(os.environ.get("AGY_PLAN_HISTORY_INTERVAL", "3")),
+            )
+            plan_watcher.start()
+        except Exception:
+            plan_watcher = None
+
+    def _stop_plan_watcher() -> None:
+        if plan_watcher is not None:
+            try:
+                plan_watcher.stop()
+            except Exception:
+                pass
+
     # Initial check for persisted anchor
     persisted = guard.state.read()
     if persisted and persisted.get("target_time"):
@@ -3932,6 +3953,7 @@ def run_supervised(
                 if not guard.wait_until_replenished(remaining, anchor_ts=time.time(), abortable=True):
                     if ticker:
                         ticker.stop()
+                    _stop_plan_watcher()
                     return 130
         else:
             guard.clear_anchor()
@@ -3954,6 +3976,7 @@ def run_supervised(
                 if action == "wait-aborted":
                     if ticker:
                         ticker.stop()
+                    _stop_plan_watcher()
                     return 130
                 if action == "rotate-account":
                     account_index = next_index
@@ -3962,6 +3985,7 @@ def run_supervised(
                     if headless_relaunches > max_relaunches:
                         if ticker:
                             ticker.stop()
+                        _stop_plan_watcher()
                         return 1
                     continue
                 if action == "wait-complete":
@@ -3969,6 +3993,7 @@ def run_supervised(
                     if headless_relaunches > max_relaunches:
                         if ticker:
                             ticker.stop()
+                        _stop_plan_watcher()
                         return 1
                     argv = _apply_continue(argv)
                     continue
@@ -3976,6 +4001,7 @@ def run_supervised(
             # Normal or non-quota exit in headless mode — terminate immediately
             if ticker:
                 ticker.stop()
+            _stop_plan_watcher()
             return return_code
 
         # Interactive PTY supervisor with TUI Status Bar
@@ -4225,6 +4251,7 @@ def run_supervised(
         finally:
             if ticker:
                 ticker.stop()
+            _stop_plan_watcher()
             status_bar.stop()
             sys.stdout.write("\033[?25h")
             sys.stdout.flush()

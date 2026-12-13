@@ -73,6 +73,10 @@ Quota Guard & Multi-Account:
   --quota-ledger [limit]              Show continuous audit ledger of quotas & cooldowns
   --audit-quota                       Record immediate quota snapshot to ledger
   --compact-conversation <id>         Compact a large session database to prevent timeouts
+  --rehydrate <id>                    Rebuild the decision path (phases, refuted hypotheses,
+                                      loops) as a briefing plus Mermaid graph before re-planning
+  --plan-history [<id>]               Show recorded plan snapshots and every `done -> pending`
+                                      regression (live: agy-full records them while agy runs)
 
 Account & Provider Management (/login):
   --login, /login, login              Interactive menu to manage unlimited accounts and providers
@@ -195,6 +199,24 @@ while [ $# -gt 0 ]; do
             ;;
         --compact-conversation=*)
             python3 "${REPO_DIR}/agy_modules/infrastruktur/quota_guard.py" --compact-conversation "${1#*=}"
+            exit 0
+            ;;
+        --rehydrate)
+            shift
+            python3 -m agy_modules.symcomp.context_rehydrate --conversation "${1:-${AGY_CONVERSATION_ID:-}}" "${@:2}"
+            exit 0
+            ;;
+        --rehydrate=*)
+            python3 -m agy_modules.symcomp.context_rehydrate --conversation "${1#*=}" "${@:2}"
+            exit 0
+            ;;
+        --plan-history)
+            shift
+            python3 -m agy_modules.symcomp.plan_history --conversation "${1:-${AGY_CONVERSATION_ID:-}}" "${@:2}"
+            exit 0
+            ;;
+        --plan-history=*)
+            python3 -m agy_modules.symcomp.plan_history --conversation "${1#*=}" "${@:2}"
             exit 0
             ;;
         --login|/login|login|--accounts-menu)
