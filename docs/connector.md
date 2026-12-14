@@ -256,6 +256,50 @@ gültiger Kurztext und wird **nicht** als Label oder Token verworfen.
 - **Kein mDNS.** Ein Broadcast würde die Existenz der Historie im Netz
   verbreiten, ohne dass du es je entschieden hast. Peers sind explizit.
 
+## Das Fenster, das die App anfordert
+
+`GET /api/session/<id>/message` kennt `order` (`asc` | `desc`, Default `asc`) und
+`limit` (1–200). Die App öffnet eine Unterhaltung mit `order=desc&limit=30` und
+rendert, was sie bekommt.
+
+`desc` heißt **neueste zuerst**: die neuesten `limit` Nachrichten, absteigend.
+Vorher wurde immer von vorne geschnitten — bei einer 4100-Step-Konversation
+antwortete der Connector mit dem ersten Prompt vom Vortag, und die Nachricht,
+die der Nutzer gerade geschrieben hatte, war nicht im Fenster. Genau das sieht
+wie „die letzte Nachricht fehlt" aus.
+
+> [!IMPORTANT]
+> Der Idle-Marker gehört an den Anfang eines `desc`-Fensters und an das Ende
+> eines `asc`-Fensters. Er trägt den Zeitstempel des letzten echten Turns, damit
+> er nicht vor das Transkript springt.
+
+## Eine App-Nachricht ist ein echter User-Turn
+
+`POST /api/session/<id>/prompt` läuft als
+
+    agy --conversation <id> --print <text> --output-format stream-json
+
+und `agy` schreibt den Text als `user_input`-Step in dieselbe Konversations-DB,
+die `agy-full` liest. Belegt an der openchrome-Konversation:
+
+```
+idx=4179 type=14  'APP-NACHRICHT-TEST-4242'
+```
+
+Was in der App getippt wird, steht anschließend in `agy-full` an der Stelle, an
+der man es selbst getippt hätte — und die App liest jeden Turn, den `agy-full`
+schreibt. Beide Richtungen teilen eine Quelle, es gibt keine zweite Wahrheit.
+
+## Der System-Prompt verdeckt die Nachricht nicht
+
+Ein User-Turn trägt neben dem Text den ganzen System-Prompt: Skill-Namen,
+Tool-Namen, Pfade — als tief verschachtelte Leaves. Die Auswahl „längster
+String-Leaf" lieferte deshalb `skills` statt `nächste Runde`.
+
+Die Regel ist jetzt die **Tiefe**: der echte Text liegt auf der minimalen
+Verschachtelungstiefe, direkt neben den Framing-IDs. Erst innerhalb dieser
+Ebene entscheidet die Länge.
+
 ## Sessions zwischen Rechnern
 
 Jede Maschine läuft ihren eigenen Connector. Ein Peer ist nur URL + Passwort.
