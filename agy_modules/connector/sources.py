@@ -259,6 +259,17 @@ def _message_from_protobuf(payload: bytes) -> str:
     if not candidates:
         return ""
 
+    # The message sits at the *shallowest* depth, next to the framing
+    # identifiers. A user turn also carries the whole system prompt (skill
+    # names, tool names, paths) as deeply nested leaves; taking the longest
+    # candidate then returned `skills` instead of the sentence the user typed.
+    # Depth beats length: the real text is always one level below the envelope.
+    shallowest = min(depth for depth, text in leaves if text in candidates)
+    candidates = [text for depth, text in leaves
+                  if depth == shallowest and text in candidates]
+    if not candidates:
+        return ""
+
     # The same message is often stored twice: in an outer field, where the
     # length prefix bleeds into the text, and nested where it is exact. The
     # exact copy is the one that is a proper substring of the other, so prefer

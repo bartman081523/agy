@@ -47,7 +47,16 @@ def _pb_string(field, text):
     return _varint((field << 3) | 2) + _varint(len(payload)) + payload
 
 
+def _pb_timestamp(seconds, nanos=0):
+    """A `Timestamp` as `steps.metadata` field 1 carries it."""
+    inner = b"\x08" + _varint(seconds)
+    if nanos:
+        inner += b"\x10" + _varint(nanos)
+    return _varint((1 << 3) | 2) + _varint(len(inner)) + inner
+
+
 def _steps_db(path, rows):
+    """Rows are `(idx, step_type, payload)` or `(idx, step_type, payload, metadata)`."""
     con = sqlite3.connect(path)
     con.execute(
         "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, "
@@ -55,10 +64,13 @@ def _steps_db(path, rows):
         "metadata blob, error_details blob, permissions blob, task_details blob, "
         "render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)"
     )
-    for idx, step_type, payload in rows:
+    for row in rows:
+        idx, step_type, payload = row[0], row[1], row[2]
+        metadata = row[3] if len(row) > 3 else None
         con.execute(
-            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, 3, ?)",
-            (idx, step_type, payload),
+            "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+            "VALUES (?, ?, 3, ?, ?)",
+            (idx, step_type, payload, metadata),
         )
     con.commit()
     con.close()
@@ -932,6 +944,118 @@ class TestMessageOrder(unittest.TestCase):
         from agy_modules.connector.sources import step_timestamp_ms
         self.assertEqual(step_timestamp_ms(b"", 99), 99)
         self.assertEqual(step_timestamp_ms(None, 123), 123)
+
+
+class TestMessageWindow(unittest.TestCase):
+    """`order=desc` must return the *newest* messages, newest first.
+
+    The App opens a conversation with `?order=desc&limit=30` and renders what it
+    gets. Slicing from the front answered with the oldest 30 turns — in a
+    4100-step conversation that is the first prompt from the previous day, so
+    the message the user had just written was never in the response. It looked
+    as though the App had lost the latest turn.
+    """
+
+    T0 = 1_797_000_000_000  # ms, comfortably inside the 13-digit ID field
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        rows = []
+        for index in range(6):
+            stamp = self.T0 + index * 60_000
+            step_type = 14 if index % 2 == 0 else 15
+            text = f"Nachricht {index}"
+            rows.append((index, step_type, _pb_string(1, text),
+                         _pb_timestamp(stamp // 1000)))
+        _steps_db(os.path.join(self.tmp.name, f"{CID}.db"), rows)
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            state_dir=self.state.name)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _get(self, query):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/message?{query}")
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode())["data"]
+
+    def _texts(self, messages):
+        out = []
+        for message in messages:
+            text = message.get("text") or ""
+            if not text:
+                text = "".join(part.get("text", "")
+                               for part in (message.get("content") or []))
+            out.append(text)
+        return out
+
+    def test_desc_returns_the_newest_window(self):
+        texts = self._texts(self._get("order=desc&limit=4"))
+        joined = " | ".join(texts)
+        self.assertIn("Nachricht 5", joined,
+                      f"newest message missing from desc window: {joined}")
+        self.assertNotIn("Nachricht 0", joined,
+                         f"oldest message must not fill a desc window: {joined}")
+
+    def test_desc_lists_newest_first(self):
+        """The idle marker leads, then the newest turn."""
+        data = self._get("order=desc&limit=4")
+        self.assertEqual(data[0]["type"], "idle")
+        self.assertIn("Nachricht 5", self._texts(data))
+
+    def test_asc_still_returns_the_oldest_window(self):
+        texts = self._texts(self._get("order=asc&limit=3"))
+        self.assertIn("Nachricht 0", " | ".join(texts))
+
+    def test_limit_without_order_returns_the_oldest_page(self):
+        """`asc` is the documented default, so an absent order keeps it."""
+        texts = self._texts(self._get("limit=3"))
+        self.assertIn("Nachricht 0", " | ".join(texts))
+
+    def test_every_message_carries_its_own_time(self):
+        """Identical timestamps leave the App with nothing to sort by."""
+        data = self._get("order=asc&limit=10")
+        stamps = [m["time"]["created"] for m in data if m["type"] != "idle"]
+        self.assertEqual(len(stamps), len(set(stamps)),
+                         f"timestamps repeat: {stamps}")
+        self.assertEqual(stamps, sorted(stamps))
+
+
+class TestSystemPromptDoesNotHideTheMessage(unittest.TestCase):
+    """A user turn carries the whole system prompt next to the real text.
+
+    The blob embeds every skill and tool name as deeply nested leaves. Taking
+    the longest candidate returned `skills` — the App showed that instead of the
+    sentence the user typed. The real text sits at the shallowest depth.
+    """
+
+    def test_shallow_message_wins_over_deep_system_prompt(self):
+        deep = b"".join(_pb_string(5, name) for name in (
+            "agy-customizations", "antigravity_guide", "conversations",
+            "run-workflow", "native_swarm", "swarm_pane", "swarm_monitor",
+            "DeepInvestigator", "conversation_transcript",
+        ))
+        payload = (_pb_string(1, "d9836842-bb52-429f-b63a-94ea6cabba6c")
+                   + _pb_string(1, "nächste Runde")
+                   + _pb_string(5, deep.decode("utf-8", "replace")))
+        self.assertEqual(_message_from_protobuf(payload), "nächste Runde")
+
+    def test_long_system_prompt_list_does_not_win(self):
+        """A long flat leaf is still framing if it is deeper than the message."""
+        inner = b"".join(_pb_string(6, f"skill-{n:02d}") for n in range(40))
+        payload = (_pb_string(2, "Kurz") + _pb_string(5, inner.decode("utf-8", "replace")))
+        self.assertEqual(_message_from_protobuf(payload), "Kurz")
 
 
 class TestPromptContinuesTheConversation(unittest.TestCase):
