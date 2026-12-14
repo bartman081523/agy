@@ -4070,6 +4070,23 @@ def run_supervised(
                     except Exception:
                         pass
 
+            tui_bridge_server = None
+            tui_log_scan_fn = None
+            tui_log_scan_offset = 0 if session_log_path else guard.last_log_offset
+            if is_agy:
+                try:
+                    if repo_dir not in sys.path:
+                        sys.path.insert(0, repo_dir)
+                    from agy_modules.connector.tui_bridge import TuiControlServer, scan_log_for_cid
+                    tui_bridge_server = TuiControlServer(
+                        master_fd=master_fd,
+                        cid=target_cid,
+                        process_alive=lambda p=proc: p.poll() is None,
+                    )
+                    tui_log_scan_fn = scan_log_for_cid
+                except Exception:
+                    tui_bridge_server = None
+
             def sigwinch_handler(signum, frame):
                 try:
                     import fcntl
@@ -4198,6 +4215,14 @@ def run_supervised(
                         if log_target
                         else None
                     )
+                    if tui_bridge_server is not None and tui_log_scan_fn is not None and log_target:
+                        try:
+                            detected_cid, tui_log_scan_offset = tui_log_scan_fn(log_target, tui_log_scan_offset)
+                            if detected_cid and detected_cid != target_cid:
+                                target_cid = detected_cid
+                                tui_bridge_server.set_cid(target_cid)
+                        except Exception:
+                            pass
                     if result is not None:
                         dur, source_ts = result
                         action, next_index = _handle_quota_event_smart(
@@ -4249,6 +4274,11 @@ def run_supervised(
             return return_code
 
         finally:
+            if tui_bridge_server is not None:
+                try:
+                    tui_bridge_server.close()
+                except Exception:
+                    pass
             if ticker:
                 ticker.stop()
             _stop_plan_watcher()

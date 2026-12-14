@@ -21,9 +21,12 @@ locked database returns what it can rather than raising.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
+import tempfile
+import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -39,6 +42,203 @@ STEP_TOOL_CALL = 132
 STEP_NOTIFICATION = 101
 
 STATUS_ERROR = 4
+STATUS_CANCELLED = 5
+STATUS_FAILED = 7
+_TOOL_ERROR_STATUSES = (STATUS_ERROR, STATUS_CANCELLED, STATUS_FAILED)
+_STEP_ACTIVE_STATUSES = (1, 2)
+
+
+def _pb_fields(data: bytes) -> List[Tuple[int, int, Any]]:
+    """Decode top-level protobuf `(field_number, wire_type, value)` tuples.
+
+    Uses only length framing so unknown schema fields skip cleanly. Returns
+    `[]` on truncated or non-protobuf bytes so callers can fall back cleanly.
+    """
+    if not data:
+        return []
+    out: List[Tuple[int, int, Any]] = []
+    pos = 0
+    size = len(data)
+    while pos < size:
+        tag, pos = _read_varint(data, pos)
+        if tag <= 0:
+            return []
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if field_num == 0:
+            return []
+        if wire_type == 0:
+            val, pos = _read_varint(data, pos)
+            if val < 0:
+                return []
+            out.append((field_num, wire_type, val))
+        elif wire_type == 1:
+            if pos + 8 > size:
+                return []
+            out.append((field_num, wire_type, data[pos:pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            length, pos = _read_varint(data, pos)
+            if length < 0 or pos + length > size:
+                return []
+            out.append((field_num, wire_type, data[pos:pos + length]))
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > size:
+                return []
+            out.append((field_num, wire_type, data[pos:pos + 4]))
+            pos += 4
+        else:
+            return []
+    return out
+
+
+def _pb_utf8(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+
+
+def _agent_text_from_payload(payload: bytes) -> Optional[str]:
+    """Extract only TUI-visible prose from `step_type=15` (`f20.f1` / `f20.f8`).
+
+    In Antigravity `step_type=15` blobs, field 20 holds:
+    - `f1` / `f8`: user-facing assistant text rendered in the TUI
+    - `f3`: internal model reasoning/thinking (hidden in TUI!)
+    - `f7`: planned tool-call framing
+
+    Returns `""` when `f20` exists with only thinking/tools (no visible prose),
+    or `None` when `f20` is absent (e.g. minimal synthetic test blobs).
+    """
+    top = _pb_fields(payload)
+    f20_blobs = [val for fn, wt, val in top if fn == 20 and wt == 2]
+    if not f20_blobs:
+        return None
+    visible: List[str] = []
+    fallback_visible: List[str] = []
+    for blob in f20_blobs:
+        for fn, wt, val in _pb_fields(blob):
+            if wt != 2:
+                continue
+            if fn == 1:
+                text = _clean(_pb_utf8(val))
+                if text:
+                    visible.append(text)
+            elif fn == 8:
+                text = _clean(_pb_utf8(val))
+                if text:
+                    fallback_visible.append(text)
+    chosen = visible or fallback_visible
+    return "\n\n".join(chosen) if chosen else ""
+
+
+def _user_text_from_payload(payload: bytes) -> Optional[str]:
+    """Extract exact user prompt from `step_type=14` (`f19.f2`), ignoring context blobs."""
+    top = _pb_fields(payload)
+    f19_blobs = [val for fn, wt, val in top if fn == 19 and wt == 2]
+    if not f19_blobs:
+        return None
+    parts: List[str] = []
+    for blob in f19_blobs:
+        for fn, wt, val in _pb_fields(blob):
+            if fn == 2 and wt == 2:
+                text = _clean(_pb_utf8(val))
+                if text:
+                    parts.append(text)
+    return "\n\n".join(parts) if parts else None
+
+
+def _tool_from_payload(payload: bytes, error_details: bytes,
+                       status: int, idx: int) -> Optional[Dict[str, Any]]:
+    """Extract structured tool call details from `step_type=132` (`f5.f4` & `f140`)."""
+    top = _pb_fields(payload)
+    if not top:
+        return None
+
+    call_id = ""
+    name = ""
+    args_raw = ""
+    for fn, wt, val in top:
+        if fn == 5 and wt == 2:
+            for sfn, swt, sval in _pb_fields(val):
+                if sfn == 4 and swt == 2:
+                    for tfn, twt, tval in _pb_fields(sval):
+                        if twt != 2:
+                            continue
+                        if tfn == 1:
+                            call_id = _pb_utf8(tval).strip()
+                        elif tfn == 2:
+                            name = _pb_utf8(tval).strip()
+                        elif tfn == 3:
+                            args_raw = _pb_utf8(tval)
+
+    input_dict: Dict[str, Any] = {}
+    if args_raw:
+        try:
+            parsed = json.loads(args_raw)
+            if isinstance(parsed, dict):
+                input_dict = parsed
+            else:
+                input_dict = {"value": parsed}
+        except json.JSONDecodeError:
+            input_dict = {"raw": args_raw}
+
+    output_chunks: List[str] = []
+    param_fallback: Dict[str, Any] = {}
+    for fn, wt, val in top:
+        if fn == 140 and wt == 2:
+            for sfn, swt, sval in _pb_fields(val):
+                if swt != 2:
+                    continue
+                if sfn == 1:
+                    kv = {kfn: _pb_utf8(kval) for kfn, kwt, kval in _pb_fields(sval) if kwt == 2}
+                    if kv.get(1):
+                        param_fallback[kv[1]] = kv.get(2, "")
+                elif sfn == 2:
+                    out_fields = _pb_fields(sval)
+                    f1_out = [_pb_utf8(ov) for ofn, owt, ov in out_fields if ofn == 1 and owt == 2]
+                    if f1_out:
+                        output_chunks.extend(chunk for chunk in f1_out if chunk)
+                    else:
+                        txt = _clean(_message_from_protobuf(sval))
+                        if txt:
+                            output_chunks.append(txt)
+
+    if not input_dict and param_fallback:
+        input_dict = param_fallback
+    if not name:
+        return None
+    if not call_id:
+        call_id = f"call_step_{idx}"
+
+    err_msg = ""
+    if error_details:
+        err_fields = [_pb_utf8(ev).strip() for efn, ewt, ev in _pb_fields(error_details)
+                      if ewt == 2 and efn in (2, 3)]
+        err_msg = next((m for m in err_fields if m), "") or _clean(_message_from_protobuf(error_details))
+    if not err_msg and status in _TOOL_ERROR_STATUSES:
+        err_msg = f"Tool failed (status {status})"
+
+    if status in _STEP_ACTIVE_STATUSES:
+        state_status = "running"
+    elif status in _TOOL_ERROR_STATUSES or bool(err_msg):
+        state_status = "error"
+    else:
+        state_status = "completed"
+
+    output_text = "\n".join(output_chunks).strip()
+    if len(output_text) > 16000:
+        output_text = output_text[:16000] + "\n… [truncated]"
+
+    return {
+        "id": call_id,
+        "name": name,
+        "input": input_dict,
+        "state_status": state_status,
+        "output": output_text,
+        "error_message": err_msg,
+    }
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _WS_RE = re.compile(r"[ \t]{2,}")
@@ -583,8 +783,8 @@ class AntigravitySource:
         digest = hashlib.sha1(repr(tail).encode("utf-8", "replace")).hexdigest()[:16]
         return (int(row[0]), int(row[1]), digest)
 
-    def _step_rows(self, conversation_id: str) -> List[Tuple[int, int, int, bytes, bytes]]:
-        """(idx, step_type, status, payload, metadata) in insertion order.
+    def _step_rows(self, conversation_id: str) -> List[Tuple[int, int, int, bytes, bytes, bytes]]:
+        """(idx, step_type, status, payload, metadata, error_details) in insertion order.
 
         `metadata` carries the step's own timestamp. Without it every message
         got `now_ms()` and the App had no way to order the transcript — the
@@ -598,31 +798,50 @@ class AntigravitySource:
             try:
                 con.execute("PRAGMA query_only=ON")
                 rows = con.execute(
-                    "SELECT idx, step_type, status, step_payload, metadata FROM steps "
-                    "ORDER BY idx"
+                    "SELECT idx, step_type, status, step_payload, metadata, error_details "
+                    "FROM steps ORDER BY idx"
                 ).fetchall()
             finally:
                 con.close()
         except sqlite3.Error:
             return []
-        return [(r[0], r[1], r[2], r[3] or b"", r[4] or b"") for r in rows]
+        return [(r[0], r[1], r[2], r[3] or b"", r[4] or b"", r[5] or b"") for r in rows]
 
-    def turns(self, conversation_id: str) -> List[Dict[str, Any]]:
-        """User and agent turns, in order, as plain dicts.
-
-        Only the two step types that carry prose become messages: user input
-        and agent text. Tool calls and checkpoints are framing, not dialogue —
-        surfacing them would make the App's transcript unreadable.
-
-        Each turn carries `time_ms` from the step's own metadata, so the App
-        can order the transcript. Falling back to the request time made every
-        message share one timestamp.
-        """
+    def _turns_from_rows(
+        self,
+        rows: List[Tuple[Any, ...]],
+        include_tools: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Project raw DB rows onto dialogue turns and (when requested) tool calls."""
         out: List[Dict[str, Any]] = []
-        for idx, step_type, status, payload, metadata in self._step_rows(conversation_id):
+        for row in rows:
+            idx, step_type, status, payload, metadata = row[0], row[1], row[2], row[3], row[4]
+            error_details = row[5] if len(row) > 5 else b""
+            if step_type == STEP_TOOL_CALL and include_tools:
+                tool = _tool_from_payload(payload, error_details, status, idx)
+                if tool is None:
+                    continue
+                out.append({
+                    "idx": idx,
+                    "role": "tool",
+                    "text": "",
+                    "tool": tool,
+                    "status": status,
+                    "error": tool["state_status"] == "error",
+                    "time_ms": step_timestamp_ms(metadata, idx),
+                })
+                continue
             if step_type not in (STEP_USER_MESSAGE, STEP_AGENT_TEXT):
                 continue
-            text = self._message_text(payload)
+            if step_type == STEP_AGENT_TEXT:
+                exact_agent = _agent_text_from_payload(payload)
+                if exact_agent is not None:
+                    text = exact_agent
+                else:
+                    text = self._message_text(payload)
+            else:
+                exact_user = _user_text_from_payload(payload)
+                text = exact_user if exact_user is not None else self._message_text(payload)
             if not text:
                 continue
             # A tool call is framing; only real prose becomes a message.
@@ -632,10 +851,34 @@ class AntigravitySource:
                 "idx": idx,
                 "role": "user" if step_type == STEP_USER_MESSAGE else "assistant",
                 "text": text,
+                "status": status,
                 "error": status == STATUS_ERROR,
                 "time_ms": step_timestamp_ms(metadata, idx),
             })
         return out
+
+    def step_snapshot(self, conversation_id: str) -> Optional[Dict[str, Any]]:
+        """Return step metrics and extracted turns from one read-only snapshot."""
+        if not self.exists(conversation_id):
+            return None
+        rows = self._step_rows(conversation_id)
+        sig = self.signature(conversation_id)
+        max_idx = rows[-1][0] if rows else -1
+        last_step_type = rows[-1][1] if rows else None
+        active_steps = sum(1 for row in rows if row[2] in _STEP_ACTIVE_STATUSES)
+        return {
+            "signature": sig,
+            "max_idx": max_idx,
+            "row_count": len(rows),
+            "last_step_type": last_step_type,
+            "active_steps": active_steps,
+            "turns": self._turns_from_rows(rows, include_tools=False),
+            "items": self._turns_from_rows(rows, include_tools=True),
+        }
+
+    def turns(self, conversation_id: str, include_tools: bool = False) -> List[Dict[str, Any]]:
+        """User and agent turns (and optionally tool calls), in order, as plain dicts."""
+        return self._turns_from_rows(self._step_rows(conversation_id), include_tools=include_tools)
 
     @staticmethod
     def _message_text(payload: bytes) -> str:
@@ -663,3 +906,72 @@ class AntigravitySource:
             if turn["role"] == "user":
                 return turn["text"]
         return ""
+
+    def fork_conversation_db(
+        self,
+        src_conversation_id: str,
+        dst_conversation_id: str,
+        max_step_idx: Optional[int] = None,
+    ) -> bool:
+        """Clone an Antigravity SQLite conversation DB read-only via backup API.
+
+        When ``max_step_idx`` is provided, all step-indexed rows with
+        ``idx >= max_step_idx`` are pruned from the clone, leaving the original
+        database completely untouched.
+        """
+        src_db = self._db_path(src_conversation_id)
+        if not os.path.exists(src_db):
+            return False
+        os.makedirs(self.conv_dir, exist_ok=True)
+        dst_db = self._db_path(dst_conversation_id)
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".fork-", suffix=".db", dir=str(self.conv_dir))
+        os.close(fd)
+        src_con: Optional[sqlite3.Connection] = None
+        dst_con: Optional[sqlite3.Connection] = None
+        try:
+            src_con = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=2.0)
+            dst_con = sqlite3.connect(tmp_name, timeout=2.0)
+            src_con.backup(dst_con)
+            if max_step_idx is not None:
+                cutoff = int(max_step_idx)
+                for table in (
+                    "steps",
+                    "gen_metadata",
+                    "executor_metadata",
+                    "parent_references",
+                    "battle_mode_infos",
+                ):
+                    cols = [r[1] for r in dst_con.execute(f"PRAGMA table_info({table})").fetchall()]
+                    if "idx" in cols:
+                        dst_con.execute(f"DELETE FROM {table} WHERE idx >= ?", (cutoff,))
+            meta_cols = [r[1] for r in dst_con.execute("PRAGMA table_info(trajectory_meta)").fetchall()]
+            if "cascade_id" in meta_cols:
+                if "trajectory_id" in meta_cols:
+                    dst_con.execute(
+                        "UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?",
+                        (dst_conversation_id, str(uuid.uuid4())),
+                    )
+                else:
+                    dst_con.execute(
+                        "UPDATE trajectory_meta SET cascade_id = ?",
+                        (dst_conversation_id,),
+                    )
+            dst_con.commit()
+            dst_con.close()
+            dst_con = None
+            src_con.close()
+            src_con = None
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, dst_db)
+            return True
+        except Exception:
+            if dst_con is not None:
+                dst_con.close()
+            if src_con is not None:
+                src_con.close()
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise

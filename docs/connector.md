@@ -115,7 +115,8 @@ Passwort wie gesetzt — oder den Pairing-Link nutzen.
 | GET | `/api/location` | Verzeichnis + Projekt, in dem die App arbeitet |
 | GET | `/api/agent` | Agenten, verpackt als `{location, data}` |
 | GET | `/api/config` | Leere Dokumentliste (die App nutzt dann ihre Defaults) |
-| GET | `/api/session/active` | `{data:{}}` — kein Agent läuft; **400 ließ die App den Server für kaputt halten** |
+| GET | `/api/session/active` | `{data:{ses_...: {type:"running"}}}` — live aktive Prompt-/TUI-Ausführungen |
+| POST | `/api/experimental/session/<id>/wait` | Blockiert bis Session idle, antwortet `204 No Content` |
 | GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`) |
 | POST | `/api/session` | Leere Session anlegen |
 | GET | `/api/session/<id>` | Eine Session |
@@ -419,10 +420,7 @@ Dialog, und werden verworfen. Ein Transkript aus Kommandozeilen wäre unlesbar.
   Liste, Transkript und Live-Events tragen. Datei-Browser, Terminal, Diffs,
   Formulare, Plugin-Marketplace und Voice fehlen. Die App zeigt diese Flächen
   leer oder gar nicht an.
-- **Prompt-Antworten sind asynchron und grob.** `POST .../prompt` startet `agy`
-  und publiziert `session.message` / `session.idle`. Die Token-für-Token-
-  Wiedergabe hängt am `stream-json`-Format von `agy`; aktuell werden
-  `agent_text`-Schritte durchgereicht, soweit sie im Stream auftauchen.
+- **Prompt-Ausführung & TUI-Bridge.** `POST .../prompt` leitet Nachrichten an eine bereits offene `agy-full`-TUI (per lokalem UNIX-Socket `tui_bridge`) weiter, falls die Konversation gerade im Terminal geöffnet ist, oder startet andernfalls headless `agy --conversation <id> --print --output-format stream-json`. SSE-Frames folgen dem OpenCode-Envelope `{"id","created","type","data"}` mit `session.inbox.*`, `session.execution.*`, `session.step.*`, `session.text.*`, `session.status` und `session.revert.committed`.
 - **Kein Schreiben in Peer-Sessions.** Über das Netz wird nur gelesen.
 - **Titel.** `conversation_summaries.title` ist oft leer; dann greift
   `preview`, sonst `Konversation <id-prefix>`. Die App zeigt das so an.
@@ -433,7 +431,7 @@ Dialog, und werden verworfen. Ein Transkript aus Kommandozeilen wäre unlesbar.
 PYTHONPATH=. python3 -m unittest tests.test_connector -v
 ```
 
-37 Tests: Schema-Formen (jedes Pflichtfeld), Protobuf-Extraktion (inkl.
-verschachtelter Doppelung und Müll), Dialog-Filter, Zeitstempel mit Nanosekunden,
-Quell-Lesen, HTTP-Vertrag gegen einen echten Server (Auth, 404, Formen),
-Loopback-Schutz, Peer-Namensraum, Scoring, `query_peer`.
+Deckt Schema-Formen, OpenCode-SSE-Envelope, `/wait`/`/active`/`/interrupt`,
+`stream-json`-Antworten (`agent_response`), Protobuf-Extraktion, DB-Watcher
+(`session.revert.committed` und externe TUI-Turns), TUI-PTY-Bridge sowie
+HTTP- und LAN-Peer-Verträge ab.

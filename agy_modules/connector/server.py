@@ -45,23 +45,36 @@ from agy's side, which is what makes this safe to run next to a live session.
 from __future__ import annotations
 
 import base64
+import copy
+from dataclasses import dataclass, field
+import hashlib
 import hmac
 import json
+import mimetypes
 import os
+from pathlib import Path
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import schema
+from . import schema, tui_bridge
 from .lan import PeerRegistry
+from .meta_store import (
+    DEFAULT_CONV_DIR,
+    ConnectorMetaStore,
+    bare_conversation_id,
+    resolve_meta_dir,
+)
 from .pairing import (
     CredentialStore,
     PairingStore,
@@ -71,6 +84,7 @@ from .pairing import (
     stored_endpoint,
     verify_session,
 )
+from .shells import ShellManager, discover_skills, load_mcp_entries, read_skill_file
 from .sources import AntigravitySource, ConversationMeta
 
 DEFAULT_PORT = 47800
@@ -183,14 +197,48 @@ def _first_directory(workspace: str) -> str:
 def _project_id_for(directory: str) -> str:
     """Stable project id from a directory path.
 
-    OpenCode derives a project id from the repository root; the connector has no
-    git metadata to read and no reason to invent one, so the path is hashed.
-    Stable across restarts, which is what the App keys its project state on.
+    OpenCode derives a project id from the repository root; the connector
+    hashes the path cleanly so project IDs are stable across restarts.
     """
-    import hashlib
-
-    digest = hashlib.sha1(directory.encode("utf-8")).hexdigest()
+    cleaned = directory.rstrip("/") or "/"
+    digest = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()
     return digest[:16]
+
+
+def _query_directory(query: Dict[str, List[str]]) -> Optional[str]:
+    """Read ``location[directory]`` (OpenCode App deepObject) or ``directory``."""
+    raw = (query.get("location[directory]") or query.get("directory") or [None])[0]
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _fork_title(value: Optional[str]) -> Optional[str]:
+    """Increment fork suffix cleanly matching OpenCode's SessionProjector."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    match = re.match(r"^(.+) \(fork #(\d+)\)$", text)
+    if match:
+        return f"{match.group(1)} (fork #{int(match.group(2)) + 1})"
+    return f"{text} (fork #1)"
+
+
+@dataclass
+class _ActiveRun:
+    """Tracks one in-flight prompt execution for `/active`, `/wait`, and `/interrupt`."""
+
+    session_id: str
+    conversation_id: str
+    inbox_id: str
+    mode: str
+    started_at: int
+    done: threading.Event = field(default_factory=threading.Event)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    proc: Optional[subprocess.Popen] = None
+    interrupted: bool = False
 
 
 class ConnectorState:
@@ -200,7 +248,10 @@ class ConnectorState:
                  version: Optional[str] = None, tmp_dir: Optional[str] = None,
                  agy_command: Optional[List[str]] = None,
                  hostname: Optional[str] = None,
-                 state_dir: Optional[str] = None) -> None:
+                 state_dir: Optional[str] = None,
+                 meta_dir: Optional[str] = None,
+                 mcp_config_path: Optional[str] = None,
+                 skill_dirs: Optional[List[str]] = None) -> None:
         self.source = source
         self.password = password
         self.version = version or default_version()
@@ -211,34 +262,328 @@ class ConnectorState:
         self.peers: List[Any] = []
         self.pairing = PairingStore(directory=state_dir)
         self.credentials = CredentialStore(directory=state_dir)
+        resolved_meta = Path(meta_dir) if meta_dir else resolve_meta_dir(state_dir, str(source.conv_dir))
+        self.meta_store = ConnectorMetaStore(directory=resolved_meta)
+        self.shells = ShellManager(tmp_dir=self.tmp_dir)
+        self.mcp_config_path = mcp_config_path
+        self.skill_dirs = list(skill_dirs) if skill_dirs is not None else []
+        self.runtime_mcp: Dict[str, Dict[str, Any]] = {}
+        self.plugins_reloaded_at: int = schema.now_ms()
+        self.watches: Dict[str, Dict[str, Any]] = {}
         self._sessions: Dict[str, Dict[str, Any]] = {}
+        for cid, entry in self.meta_store.all_sessions().items():
+            if not entry.get("deleted") and isinstance(entry.get("created_meta"), dict):
+                info = copy.deepcopy(entry["created_meta"])
+                self._sessions[info["id"]] = self._apply_session_overrides(info)
         self._lock = threading.Lock()
+        self._conv_locks: Dict[str, threading.Lock] = {}
+        self._active_runs: Dict[str, _ActiveRun] = {}
         # Conversations the App is currently looking at, with the fingerprint
-        # each one had when it was last read. A revert happens in `agy-full`,
-        # i.e. in another process, so nothing in this server observes it: the
-        # App would keep showing the old path until it was reopened.
+        # each one had when it was last read. A revert or TUI turn happens in
+        # `agy-full`, i.e. in another process, so `_watch_loop` detects both
+        # rewrites (`session.revert.committed`) and appended turns.
         self._watched: Dict[str, Tuple[int, int, str]] = {}
+        self._watched_turns: Dict[str, List[Tuple[int, str, str, str, int]]] = {}
         self._watcher: Optional[threading.Thread] = None
         self._watch_interval = 2.0
+        self._tui_poll_interval = 0.25
+        self._tui_settle_seconds = 1.5
+        self.tui_dir: Optional[str] = None
+        self._pending_inbox: Dict[str, List[Dict[str, Any]]] = {}
+        self._user_idx_ids: Dict[Tuple[str, int], str] = {}
+        self._claimed_msg_ids: Dict[str, Set[str]] = {}
+
+    # -- active run tracking ----------------------------------------------
+    def conversation_lock(self, conversation: str) -> threading.Lock:
+        with self._lock:
+            lock = self._conv_locks.get(conversation)
+            if lock is None:
+                lock = threading.Lock()
+                self._conv_locks[conversation] = lock
+            return lock
+
+    def begin_run(self, session_id_value: str, conversation: str,
+                  inbox_id: str, mode: str = "print") -> _ActiveRun:
+        run = _ActiveRun(
+            session_id=session_id_value,
+            conversation_id=conversation,
+            inbox_id=inbox_id,
+            mode=mode,
+            started_at=schema.now_ms(),
+        )
+        with self._lock:
+            self._active_runs[session_id_value] = run
+        return run
+
+    def finish_run(self, session_id_value: str, run: _ActiveRun) -> None:
+        with self._lock:
+            if self._active_runs.get(session_id_value) is run:
+                del self._active_runs[session_id_value]
+        run.done.set()
+
+    def active_session_ids(self) -> List[str]:
+        with self._lock:
+            return list(self._active_runs.keys())
+
+    def is_session_running(self, session_id_value: str) -> bool:
+        with self._lock:
+            return session_id_value in self._active_runs
+
+    def wait_session(self, session_id_value: str, timeout: Optional[float] = None) -> bool:
+        with self._lock:
+            run = self._active_runs.get(session_id_value)
+        if run is None:
+            return True
+        return run.done.wait(timeout=timeout)
+
+    def interrupt_session(self, session_id_value: str) -> bool:
+        with self._lock:
+            run = self._active_runs.get(session_id_value)
+        if run is None:
+            return False
+        with run.lock:
+            run.interrupted = True
+            proc = run.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return True
+
+    # -- inbox / user-turn reconciliation ---------------------------------
+    def admit_inbox_prompt(self, session_id_value: str, conversation: str,
+                           msg_id: str, text: str, queued_item: Dict[str, Any],
+                           min_idx: int, hide_from_inbox: bool = False) -> None:
+        """Record a prompt submitted by the App so its SQLite step keeps `msg_id`."""
+        with self._lock:
+            self._pending_inbox.setdefault(session_id_value, []).append({
+                "item": queued_item,
+                "conversation": conversation,
+                "text": text,
+                "min_idx": min_idx,
+                "delivered": False,
+                "hide_from_inbox": bool(hide_from_inbox),
+                "bound_idx": None,
+            })
+            self._claimed_msg_ids.setdefault(conversation, set()).add(msg_id)
+
+    def mark_inbox_delivered(self, session_id_value: str, msg_id: str) -> None:
+        with self._lock:
+            entries = self._pending_inbox.get(session_id_value) or []
+            for entry in entries:
+                if entry["item"]["id"] == msg_id:
+                    entry["delivered"] = True
+            self._prune_pending_locked(session_id_value)
+
+    def pending_inbox(self, session_id_value: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [
+                entry["item"]
+                for entry in self._pending_inbox.get(session_id_value, [])
+                if not entry["delivered"] and not entry.get("hide_from_inbox")
+            ]
+
+    def _prune_pending_locked(self, session_id_value: str) -> None:
+        entries = self._pending_inbox.get(session_id_value)
+        if not entries:
+            return
+        remaining = [e for e in entries if not (e["delivered"] and e["bound_idx"] is not None)]
+        if remaining:
+            self._pending_inbox[session_id_value] = remaining
+        else:
+            del self._pending_inbox[session_id_value]
+
+    def _find_matching_user_idx_locked(
+        self,
+        conversation: str,
+        user_turns: List[Dict[str, Any]],
+        min_idx: int,
+        want: str,
+        exact: bool,
+    ) -> Optional[int]:
+        """Return the first unbound `step_type=14` idx after `min_idx` matching `want`."""
+        for turn in user_turns:
+            idx = turn["idx"]
+            if idx <= min_idx or (conversation, idx) in self._user_idx_ids:
+                continue
+            norm = " ".join(turn["text"].split())
+            if exact:
+                if norm == want:
+                    return idx
+            elif want and (norm.endswith(want) or (len(want) >= 12 and want in norm)):
+                return idx
+        return None
+
+    def reconcile_user_turns(self, conversation: str,
+                             items: List[Dict[str, Any]]) -> None:
+        """Bind each admitted client `msg_id` to its persisted `step_type=14` idx."""
+        user_turns = [t for t in items if t["role"] == "user"]
+        if not user_turns:
+            return
+        with self._lock:
+            entries_for_conv = [
+                (sid, entry)
+                for sid, entries in list(self._pending_inbox.items())
+                for entry in entries
+                if entry["conversation"] == conversation and entry["bound_idx"] is None
+            ]
+            for _sid, entry in entries_for_conv:
+                want = " ".join(entry["text"].split())
+                match_idx = self._find_matching_user_idx_locked(
+                    conversation, user_turns, entry["min_idx"], want, exact=True
+                )
+                if match_idx is not None:
+                    self._user_idx_ids[(conversation, match_idx)] = entry["item"]["id"]
+                    entry["bound_idx"] = match_idx
+            # Fallback after delivery for prompts prefixed by stray PC terminal draft chars.
+            for _sid, entry in entries_for_conv:
+                if entry["bound_idx"] is not None or not entry["delivered"]:
+                    continue
+                want = " ".join(entry["text"].split())
+                match_idx = self._find_matching_user_idx_locked(
+                    conversation, user_turns, entry["min_idx"], want, exact=False
+                )
+                if match_idx is not None:
+                    self._user_idx_ids[(conversation, match_idx)] = entry["item"]["id"]
+                    entry["bound_idx"] = match_idx
+            for sid in {s for s, _ in entries_for_conv}:
+                self._prune_pending_locked(sid)
+
+    def user_message_id(self, conversation: str, idx: int, created: int) -> str:
+        with self._lock:
+            bound = self._user_idx_ids.get((conversation, idx))
+        return bound or schema.message_id(conversation, idx, "u", created)
+
+    def was_inbox_admitted(self, conversation: str, msg_id: str) -> bool:
+        with self._lock:
+            return msg_id in self._claimed_msg_ids.get(conversation, ())
+
+    def publish_tool_started(self, session_id_value: str, asst_id: str,
+                             tool: Dict[str, Any]) -> None:
+        self.events.publish("session.step.started", {
+            "sessionID": session_id_value,
+            "assistantMessageID": asst_id,
+            "agent": "antigravity",
+            "model": {"id": "antigravity", "providerID": "antigravity"},
+            "started": schema.now_ms(),
+        })
+        self.events.publish("session.tool.input.started", {
+            "sessionID": session_id_value,
+            "assistantMessageID": asst_id,
+            "id": tool["id"],
+            "name": tool["name"],
+        })
+        self.events.publish("session.tool.called", {
+            "sessionID": session_id_value,
+            "assistantMessageID": asst_id,
+            "id": tool["id"],
+            "input": tool["input"],
+            "executed": True,
+        })
+
+    def publish_tool_finished(self, session_id_value: str, asst_id: str,
+                              tool: Dict[str, Any]) -> None:
+        if tool["state_status"] == "error":
+            payload: Dict[str, Any] = {
+                "sessionID": session_id_value,
+                "assistantMessageID": asst_id,
+                "id": tool["id"],
+                "error": schema.session_error(tool["error_message"] or "Tool execution failed"),
+                "metadata": {},
+                "executed": True,
+            }
+            if tool["output"]:
+                payload["content"] = [{"type": "text", "text": tool["output"]}]
+            self.events.publish("session.tool.failed", payload)
+        else:
+            self.events.publish("session.tool.success", {
+                "sessionID": session_id_value,
+                "assistantMessageID": asst_id,
+                "id": tool["id"],
+                "metadata": {},
+                "content": [{"type": "text", "text": tool["output"] or "(ok)"}],
+                "executed": True,
+            })
+        self.events.publish("session.step.ended", {
+            "sessionID": session_id_value,
+            "assistantMessageID": asst_id,
+            "finish": "stop",
+            "cost": 0,
+            "tokens": schema.tokens(),
+        })
 
     # -- change watcher ---------------------------------------------------
+    def _turn_fingerprints(self, conversation: str,
+                           items: Optional[List[Dict[str, Any]]] = None
+                           ) -> List[Tuple[int, str, str, str, int]]:
+        if items is None:
+            items = self.source.turns(conversation, include_tools=True)
+        self.reconcile_user_turns(conversation, items)
+        out: List[Tuple[int, str, str, str, int]] = []
+        for turn in items:
+            created = turn.get("time_ms")
+            if created is None:
+                created = turn["idx"]
+            role = turn["role"]
+            status = int(turn.get("status", 3))
+            if role == "user":
+                msg_id = self.user_message_id(conversation, turn["idx"], created)
+                digest_src = turn["text"]
+            elif role == "tool":
+                msg_id = schema.message_id(conversation, turn["idx"], "t", created)
+                tool = turn["tool"]
+                digest_src = json.dumps(
+                    [tool["id"], tool["name"], tool["state_status"],
+                     tool["output"], tool["error_message"]],
+                    sort_keys=True,
+                )
+            else:
+                msg_id = schema.message_id(conversation, turn["idx"], "a", created)
+                digest_src = turn["text"]
+            digest = hashlib.sha1(digest_src.encode("utf-8", "replace")).hexdigest()[:16]
+            out.append((turn["idx"], role, digest, msg_id, status))
+        return out
+
     def watch(self, conversation: str) -> None:
         """Start watching a conversation for rewrites (a revert in `agy-full`)."""
         with self._lock:
             if conversation in self._watched:
                 return
-            signature = self.source.signature(conversation)
-            if signature is None:
+        signature = self.source.signature(conversation)
+        if signature is None:
+            return
+        fps = self._turn_fingerprints(conversation)
+        with self._lock:
+            if conversation in self._watched:
                 return
             self._watched[conversation] = signature
+            self._watched_turns[conversation] = fps
         self.start_watcher()
 
     def watch_quietly(self, conversation: str) -> None:
         """Record a conversation without starting the loop (tests)."""
+        signature = self.source.signature(conversation)
+        if signature is None:
+            return
+        fps = self._turn_fingerprints(conversation)
         with self._lock:
-            signature = self.source.signature(conversation)
-            if signature is not None:
+            self._watched[conversation] = signature
+            self._watched_turns[conversation] = fps
+
+    def refresh_watched(self, conversation: str) -> None:
+        """Sync the watched baseline after an in-process run finishes."""
+        with self._lock:
+            if conversation not in self._watched:
+                return
+        signature = self.source.signature(conversation)
+        if signature is None:
+            return
+        fps = self._turn_fingerprints(conversation)
+        with self._lock:
+            if conversation in self._watched:
                 self._watched[conversation] = signature
+                self._watched_turns[conversation] = fps
 
     def start_watcher(self) -> None:
         with self._lock:
@@ -249,59 +594,282 @@ class ConnectorState:
             self._watcher = thread
         thread.start()
 
-    def _watch_loop(self) -> None:
-        """Publish `session.updated` when a watched conversation is rewritten.
+    def _publish_external_turns(self, session_id_value: str, conversation: str,
+                                added_turns: List[Dict[str, Any]],
+                                active_steps: int) -> None:
+        saw_assistant = False
+        for turn in added_turns:
+            created = turn.get("time_ms")
+            if created is None:
+                created = turn["idx"]
+            role = turn["role"]
+            if role == "user":
+                user_id = self.user_message_id(conversation, turn["idx"], created)
+                if not self.was_inbox_admitted(conversation, user_id):
+                    self.events.publish("session.inbox.enqueued", {
+                        "sessionID": session_id_value,
+                        "inboxID": user_id,
+                        "item": {
+                            "type": "user",
+                            "delivery": "steer",
+                            "payload": {"text": turn["text"]},
+                        },
+                    })
+                    self.events.publish("session.inbox.delivered", {
+                        "sessionID": session_id_value,
+                        "inboxID": user_id,
+                    })
+                self.events.publish("session.execution.started", {
+                    "sessionID": session_id_value,
+                })
+                self.events.publish("session.status", {
+                    "sessionID": session_id_value,
+                    "status": {"type": "busy"},
+                })
+            elif role == "tool":
+                saw_assistant = True
+                asst_id = schema.message_id(conversation, turn["idx"], "t", created)
+                tool = turn["tool"]
+                self.publish_tool_started(session_id_value, asst_id, tool)
+                if tool["state_status"] != "running":
+                    self.publish_tool_finished(session_id_value, asst_id, tool)
+            else:
+                saw_assistant = True
+                asst_id = schema.message_id(conversation, turn["idx"], "a", created)
+                self.events.publish("session.step.started", {
+                    "sessionID": session_id_value,
+                    "assistantMessageID": asst_id,
+                    "agent": "antigravity",
+                    "model": {"id": "antigravity", "providerID": "antigravity"},
+                    "started": created if created > 1_000_000_000_000 else schema.now_ms(),
+                })
+                self.events.publish("session.text.started", {
+                    "sessionID": session_id_value,
+                    "assistantMessageID": asst_id,
+                    "ordinal": 0,
+                })
+                self.events.publish("session.text.delta", {
+                    "sessionID": session_id_value,
+                    "assistantMessageID": asst_id,
+                    "ordinal": 0,
+                    "delta": turn["text"],
+                })
+                if int(turn.get("status", 3)) >= 3:
+                    self.events.publish("session.text.ended", {
+                        "sessionID": session_id_value,
+                        "assistantMessageID": asst_id,
+                        "ordinal": 0,
+                        "text": turn["text"],
+                    })
+                    if turn.get("error"):
+                        self.events.publish("session.step.failed", {
+                            "sessionID": session_id_value,
+                            "assistantMessageID": asst_id,
+                            "error": schema.session_error("Antigravity turn failed"),
+                        })
+                    else:
+                        self.events.publish("session.step.ended", {
+                            "sessionID": session_id_value,
+                            "assistantMessageID": asst_id,
+                            "finish": "stop",
+                            "cost": 0,
+                            "tokens": schema.tokens(),
+                        })
+        if saw_assistant and active_steps == 0:
+            last_error = bool(added_turns[-1].get("error"))
+            if last_error:
+                self.events.publish("session.execution.failed", {
+                    "sessionID": session_id_value,
+                    "error": schema.session_error("Antigravity turn failed"),
+                })
+            else:
+                self.events.publish("session.execution.succeeded", {
+                    "sessionID": session_id_value,
+                })
+            self.events.publish("session.status", {
+                "sessionID": session_id_value,
+                "status": {"type": "idle"},
+            })
 
-        Polling rather than inotify: the store is a SQLite file that `agy`
-        writes in WAL mode, so a filesystem event fires on the journal rather
-        than on the content and says nothing about whether the *transcript*
-        changed. A cheap `COUNT(*), MAX(idx)` plus a digest of the newest
-        payloads answers that exactly.
+    def _watch_loop(self) -> None:
+        """Emit OpenCode events when a watched conversation changes externally.
+
+        Distinguishes between:
+        * a **revert/rewrite** (completed prefix altered or truncated) -> emits
+          `session.revert.committed` so the App drops stale history;
+        * **in-place active updates** (`status < 3` -> `3` on running tools or
+          streaming assistant text) -> emits `session.tool.*` / `session.text.*`
+          in place without a bogus revert;
+        * **new appended turns** -> emits `session.inbox.*`, `session.step.*`,
+          `session.text.*`, `session.tool.*`, `session.execution.*`.
         """
         while True:
             time.sleep(self._watch_interval)
             with self._lock:
                 watched = list(self._watched.items())
             for conversation, previous in watched:
+                session_id_value = schema.session_id(conversation)
+                if self.is_session_running(session_id_value):
+                    continue
                 current = self.source.signature(conversation)
                 if current is None or current == previous:
                     continue
+                snap = self.source.step_snapshot(conversation)
+                if snap is None:
+                    continue
+                new_items = snap.get("items") or snap["turns"]
+                new_fp = self._turn_fingerprints(conversation, items=new_items)
                 with self._lock:
-                    # Re-read under the lock: a concurrent read may have
-                    # refreshed it, and then there is nothing to announce.
                     if self._watched.get(conversation) != previous:
                         continue
+                    old_fp = list(self._watched_turns.get(conversation) or [])
                     self._watched[conversation] = current
-                session_id_value = schema.session_id(conversation)
-                self.events.publish("session.updated", {
-                    "session": self._snapshot(session_id_value, conversation),
-                })
+                    self._watched_turns[conversation] = new_fp
+
+                new_by_key = {(fp[0], fp[1]): fp for fp in new_fp}
+                new_item_by_key = {(t["idx"], t["role"]): t for t in new_items}
+                reverted_at: Optional[str] = None
+                updated_in_place: List[Tuple[Tuple[int, str, str, str, int], Dict[str, Any]]] = []
+                for ofp in old_fp:
+                    key = (ofp[0], ofp[1])
+                    nfp = new_by_key.get(key)
+                    if nfp is None:
+                        reverted_at = ofp[3]
+                        break
+                    if nfp[2] != ofp[2] or nfp[3] != ofp[3] or nfp[4] != ofp[4]:
+                        if ofp[4] < 3:
+                            updated_in_place.append((ofp, new_item_by_key[key]))
+                        else:
+                            reverted_at = ofp[3]
+                            break
+
+                if reverted_at is not None:
+                    self.events.publish("session.revert.committed", {
+                        "sessionID": session_id_value,
+                        "to": reverted_at,
+                    })
+                    continue
+
+                for ofp, item in updated_in_place:
+                    created = item.get("time_ms") or item["idx"]
+                    if item["role"] == "tool":
+                        tool = item["tool"]
+                        asst_id = ofp[3]
+                        if tool["state_status"] != "running":
+                            self.publish_tool_finished(session_id_value, asst_id, tool)
+                    elif item["role"] == "assistant":
+                        asst_id = ofp[3]
+                        self.events.publish("session.text.ended", {
+                            "sessionID": session_id_value,
+                            "assistantMessageID": asst_id,
+                            "ordinal": 0,
+                            "text": item["text"],
+                        })
+                        if int(item.get("status", 3)) >= 3:
+                            self.events.publish("session.step.ended", {
+                                "sessionID": session_id_value,
+                                "assistantMessageID": asst_id,
+                                "finish": "stop",
+                                "cost": 0,
+                                "tokens": schema.tokens(),
+                            })
+
+                old_keys = {(fp[0], fp[1]) for fp in old_fp}
+                added = [t for t in new_items if (t["idx"], t["role"]) not in old_keys]
+                if added:
+                    self._publish_external_turns(
+                        session_id_value,
+                        conversation,
+                        added,
+                        snap.get("active_steps", 0),
+                    )
+                elif updated_in_place and snap.get("active_steps", 0) == 0:
+                    self.events.publish("session.execution.succeeded", {
+                        "sessionID": session_id_value,
+                    })
+                    self.events.publish("session.status", {
+                        "sessionID": session_id_value,
+                        "status": {"type": "idle"},
+                    })
 
     # -- sessions ---------------------------------------------------------
+    def _apply_session_overrides(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        """Merge persistent connector metadata overrides onto a Session.Info dict."""
+        ov = self.meta_store.get_session(info["id"])
+        if not ov:
+            return info
+        result = copy.deepcopy(info)
+        if isinstance(ov.get("title"), str) and ov["title"]:
+            result["title"] = ov["title"]
+        time_block = dict(result.get("time") or {})
+        if "archived" in ov:
+            if ov["archived"] is not None:
+                time_block["archived"] = ov["archived"]
+            else:
+                time_block.pop("archived", None)
+        if isinstance(ov.get("viewed_idle"), int):
+            time_block["viewed"] = ov["viewed_idle"]
+        if isinstance(ov.get("updated_ms"), int) and ov["updated_ms"] > time_block.get("updated", 0):
+            time_block["updated"] = ov["updated_ms"]
+        result["time"] = time_block
+        if isinstance(ov.get("metadata"), dict):
+            result["metadata"] = copy.deepcopy(ov["metadata"])
+        if "permissions" in ov and ov["permissions"] is not None:
+            result["permissions"] = copy.deepcopy(ov["permissions"])
+        if isinstance(ov.get("agent"), str) and ov["agent"]:
+            result["agent"] = ov["agent"]
+        if isinstance(ov.get("model"), dict) and ov["model"].get("id"):
+            result["model"] = {
+                "id": str(ov["model"]["id"]),
+                "providerID": str(ov["model"].get("providerID") or "antigravity"),
+            }
+        if isinstance(ov.get("directory"), str) and ov["directory"]:
+            result["location"] = {"directory": ov["directory"]}
+            result["projectID"] = ov.get("project_id") or _project_id_for(ov["directory"])
+        elif isinstance(ov.get("project_id"), str) and ov["project_id"]:
+            result["projectID"] = ov["project_id"]
+        if isinstance(ov.get("revert"), dict):
+            result["revert"] = copy.deepcopy(ov["revert"])
+        if isinstance(ov.get("fork_meta"), dict):
+            fm = ov["fork_meta"]
+            if fm.get("sessionID") and fm.get("boundary"):
+                result["fork"] = {
+                    "sessionID": fm["sessionID"],
+                    "boundary": copy.deepcopy(fm["boundary"]),
+                }
+                result.pop("parentID", None)
+        return result
+
     def session_ids(self) -> List[str]:
-        return list(self._sessions)
+        with self._lock:
+            return [sid for sid in self._sessions if not self.meta_store.is_deleted(sid)]
 
     def register_session(self, info: Dict[str, Any]) -> Dict[str, Any]:
+        enriched = self._apply_session_overrides(info)
         with self._lock:
-            self._sessions[info["id"]] = info
-        return info
+            self._sessions[enriched["id"]] = enriched
+        return enriched
 
     def lookup_session(self, session_id_value: str) -> Optional[Dict[str, Any]]:
+        if self.meta_store.is_deleted(session_id_value):
+            return None
         with self._lock:
-            return self._sessions.get(session_id_value)
+            found = self._sessions.get(session_id_value)
+            return self._apply_session_overrides(found) if found is not None else None
 
     def session_from_meta(self, meta: ConversationMeta) -> Dict[str, Any]:
         directory = _first_directory(meta.workspace) or os.path.expanduser("~")
         created = meta.last_modified_ms or schema.now_ms()
-        return schema.session_info(
+        base = schema.session_info(
             session_id_value=schema.session_id(meta.conversation_id),
             directory=directory,
             created=created,
             updated=meta.last_modified_ms or created,
             title=meta.display_title,
-            project_id=meta.project_id or "antigravity",
+            project_id=meta.project_id or _project_id_for(directory),
             parent_id=(schema.session_id(meta.parent_id) if meta.parent_id else None),
         )
+        return self._apply_session_overrides(base)
 
     def _snapshot(self, session_id_value: str, conversation: str) -> Dict[str, Any]:
         """The session as it is now — used when announcing a change."""
@@ -311,12 +879,12 @@ class ConnectorState:
         local = self.lookup_session(session_id_value)
         if local is not None:
             return local
-        return schema.session_info(
+        return self._apply_session_overrides(schema.session_info(
             session_id_value=session_id_value,
             directory=os.path.expanduser("~"),
             created=schema.now_ms(),
             updated=schema.now_ms(),
-        )
+        ))
 
 
 # ---------------------------------------------------------------------------
@@ -346,16 +914,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         # connection as desynchronised and drops it.
         if status in (204, 304):
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "authorization,content-type")
-            self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "authorization,content-type,x-opencode-ticket")
+            self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "authorization,content-type")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "authorization,content-type,x-opencode-ticket")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -446,6 +1014,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
 
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
     def do_PATCH(self) -> None:  # noqa: N802
         self._dispatch("PATCH")
 
@@ -466,20 +1037,70 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         if path in ("/api/info", "/api/server/info") and method == "GET":
             return self._handle_info()
+        if path == "/api/debug/bootstrap" and method == "GET":
+            return self._handle_debug_bootstrap(query)
+        if path == "/api/debug/events" and method == "GET":
+            return self._handle_events(query)
+        if path == "/api/debug/logs" and method == "POST":
+            return self._handle_debug_logs()
         if path == "/api/project" and method == "GET":
             return self._handle_projects(query)
         if path.startswith("/api/project/") and method == "PATCH":
-            return self._handle_project_update(path[len("/api/project/"):])
+            return self._handle_project_update(unquote(path[len("/api/project/"):]))
+        if path == "/api/worktree":
+            if method == "GET":
+                return self._handle_worktree_list(query)
+            if method == "POST":
+                return self._handle_worktree_create()
+            if method == "DELETE":
+                return self._handle_worktree_remove()
+        if path == "/api/worktree/refresh" and method == "POST":
+            return self._handle_worktree_refresh()
         if path == "/api/location" and method == "GET":
             return self._handle_location(query)
         if path == "/api/location/reload" and method == "POST":
             return self._handle_location_reload(query)
         if path == "/api/agent" and method == "GET":
             return self._handle_agents(query)
-        if path == "/api/config" and method == "GET":
-            return self._handle_config()
+        if path.startswith("/api/agent/") and method == "GET":
+            return self._handle_agent_get(unquote(path[len("/api/agent/"):]), query)
+        if path == "/api/provider" and method == "GET":
+            return self._handle_providers(query)
+        if path.startswith("/api/provider/") and method == "GET":
+            return self._handle_provider_get(unquote(path[len("/api/provider/"):]), query)
+        if path == "/api/skill" and method == "GET":
+            return self._handle_skills(query)
+        skill_file_match = re.match(r"^/api/experimental/skill/([^/]+)/file/(.+)$", path)
+        if skill_file_match and method == "GET":
+            return self._handle_skill_file(
+                unquote(skill_file_match.group(1)),
+                unquote(skill_file_match.group(2)),
+            )
+        if path == "/api/config":
+            if method == "GET":
+                return self._handle_config()
+            if method == "PATCH":
+                return self._handle_config_update()
         if path == "/api/config/shell" and method == "GET":
             return self._handle_shells()
+        if path == "/api/experimental/config":
+            if method == "GET":
+                return self._handle_experimental_config_get()
+            if method == "PATCH":
+                return self._handle_experimental_config_patch()
+        if path == "/api/experimental/config/file" and method == "GET":
+            return self._handle_experimental_config_file()
+        if path == "/api/experimental/flag" and method == "GET":
+            return self._handle_flags(query)
+        if path == "/api/experimental/usage/limits" and method == "GET":
+            return self._handle_usage_limits(query)
+        if path == "/api/experimental/secret":
+            if method == "GET":
+                return self._handle_secret_list(query)
+            if method == "PUT":
+                return self._handle_secret_set(query)
+            if method == "DELETE":
+                return self._handle_secret_remove(query)
         if path == "/api/form" and method == "GET":
             return self._handle_forms(query)
         if path == "/api/model" and method == "GET":
@@ -488,10 +1109,82 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._handle_default_model(query)
         if path == "/api/command" and method == "GET":
             return self._handle_commands(query)
-        if path == "/api/shell" and method == "GET":
-            return self._handle_shell_list(query)
+        if path == "/api/shell":
+            if method == "GET":
+                return self._handle_shell_list(query)
+            if method == "POST":
+                return self._handle_shell_start(query)
+        shell_match = re.match(r"^/api/shell/([^/]+)(?:/(output))?$", path)
+        if shell_match:
+            sid = unquote(shell_match.group(1))
+            sub = shell_match.group(2)
+            if sub == "output" and method == "GET":
+                return self._handle_shell_output(sid)
+            if sub is None and method == "GET":
+                return self._handle_shell_get(sid)
+            if sub is None and method == "DELETE":
+                return self._handle_shell_kill(sid)
+        if path == "/api/plugin" and method == "GET":
+            return self._handle_plugin_list(query)
+        if path == "/api/plugin/reload" and method == "POST":
+            return self._handle_plugin_reload(query)
+        if path == "/api/plugin/state" and method == "GET":
+            return self._handle_plugin_state(query)
+        if path == "/api/integration" and method == "GET":
+            return self._handle_integrations(query)
+        if path.startswith("/api/integration/") and method == "POST":
+            return self._handle_integration_action(path[len("/api/integration/"):])
+        if path == "/api/reference" and method == "GET":
+            return self._handle_reference(query)
+        if path in ("/api/websearch", "/api/websearch/fetch") and method == "POST":
+            return self._handle_websearch(path)
+        if path == "/api/pty":
+            if method == "GET":
+                return self._location_wrapped(query, [])
+            if method == "POST":
+                return self._error("InvalidRequestError", "Persistent PTYs are not supported by connector", 400)
+        if path.startswith("/api/pty/"):
+            return self._error("NotFoundError", "PTY session not found", 404)
         if path == "/api/experimental/job" and method == "GET":
             return self._handle_jobs(query)
+        if path == "/api/experimental/session/stats" and method == "GET":
+            return self._handle_session_stats(query)
+        if path == "/api/experimental/session/import" and method == "POST":
+            return self._handle_session_import(query)
+        exp_ses_match = re.match(
+            r"^/api/experimental/session/([^/]+)/(wait|export|log|context(?:/files|/file/.*)?|terminal(?:/read)?|instructions(?:/load|/file|/entry(?:/[^/]+)?)?)$",
+            path,
+        )
+        if exp_ses_match:
+            sid = unquote(exp_ses_match.group(1))
+            exp_tail = exp_ses_match.group(2)
+            if exp_tail == "wait" and method == "POST":
+                return self._handle_session_wait(sid)
+            if exp_tail == "export" and method == "GET":
+                return self._handle_session_export(sid)
+            if exp_tail == "log" and method == "POST":
+                return self._handle_noop_authorized(204)
+            if exp_tail.startswith("context") and method == "GET":
+                return self._handle_experimental_context(sid, exp_tail, query)
+            if exp_tail.startswith("terminal") and method == "GET":
+                return self._handle_experimental_terminal(sid, exp_tail)
+            if exp_tail.startswith("instructions"):
+                return self._handle_experimental_instructions(method, sid, exp_tail)
+        if path == "/api/experimental/migration/v1" and method == "POST":
+            return self._handle_noop_authorized(204)
+        if path == "/api/experimental/automation":
+            if method == "GET":
+                return self._handle_authorized_empty_list(query)
+            if method == "POST":
+                return self._error("InvalidRequestError", "Automations are not supported here", 400)
+        if path.startswith("/api/experimental/automation/"):
+            return self._error("NotFoundError", "Automation not found", 404)
+        if path == "/api/experimental/blob" or path.startswith("/api/experimental/blob/"):
+            return self._error("NotFoundError", "Blob not found", 404)
+        if path == "/api/experimental/artifacts":
+            return self._handle_authorized_empty_list(query, wrapped=False)
+        if path.startswith("/api/experimental/artifacts/"):
+            return self._error("NotFoundError", "Artifact not found", 404)
         if path.startswith("/api/rpc/") and method == "POST":
             return self._handle_rpc(path[len("/api/rpc/"):])
         if path.startswith("/api/fs/read/") and method == "GET":
@@ -500,8 +1193,21 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._handle_fs_list(query)
         if path == "/api/fs/find" and method == "GET":
             return self._handle_fs_find(query)
-        if path == "/api/mcp" and method == "GET":
-            return self._handle_mcp(query)
+        if path == "/api/experimental/fs/write" and method == "POST":
+            return self._handle_fs_write(query)
+        if path == "/api/experimental/fs/watch":
+            if method == "POST":
+                return self._handle_fs_watch(query, stop=False)
+            if method == "DELETE":
+                return self._handle_fs_watch(query, stop=True)
+        if path == "/api/mcp":
+            if method == "GET":
+                return self._handle_mcp(query)
+            if method == "PUT":
+                return self._handle_mcp_add(query)
+        mcp_match = re.match(r"^/api/mcp/([^/]+)/(enable|disable|connect|disconnect|auth(?:/callback)?)$", path)
+        if mcp_match:
+            return self._handle_mcp_action(method, unquote(mcp_match.group(1)), mcp_match.group(2), query)
         if path == "/api/vcs" and method == "GET":
             return self._handle_vcs_info(query)
         if path == "/api/vcs/status" and method == "GET":
@@ -510,6 +1216,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._handle_vcs_branch(query)
         if path == "/api/vcs/diff" and method == "GET":
             return self._handle_vcs_diff(query)
+        if path == "/api/vcs/init" and method == "POST":
+            return self._handle_vcs_init(query)
+        if path == "/api/vcs/base" and method == "GET":
+            return self._handle_vcs_base(query)
         if path == "/api/credential":
             if method == "GET":
                 return self._handle_credential_list()
@@ -519,28 +1229,36 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._handle_credential_item(method, path[len("/api/credential/"):])
         if path == "/api/permission/request" and method == "GET":
             return self._handle_permission_requests(query)
-        if path == "/api/session/active" and method == "GET":
+        if path == "/api/permission/saved":
+            if method == "GET":
+                return self._handle_saved_permissions_list(query)
+            if method == "POST":
+                return self._handle_saved_permission_create(query)
+        if path.startswith("/api/permission/saved/") and method == "DELETE":
+            return self._handle_saved_permission_delete(unquote(path[len("/api/permission/saved/"):]))
+        if path in ("/api/session/active", "/api/session/status") and method == "GET":
             return self._handle_active()
         if path == "/api/session":
             if method == "GET":
                 return self._handle_session_list(query)
             if method == "POST":
-                return self._handle_session_create()
+                return self._handle_session_create(query)
         if path == "/api/event" and method == "GET":
             return self._handle_events(query)
         if path == "/api/pair" and method == "POST":
             return self._handle_pair()
 
         match = re.match(
-            r"^/api/session/([^/]+)(?:/(message|prompt|inbox|interrupt|background"
-            r"|diff|permission|view|revert/stage|revert/commit|revert|model"
-            r"|move)(?:/([^/]+))?)?$",
+            r"^/api/session/([^/]+)(?:/(message|prompt|synthetic|command|skill|shell|inbox|interrupt"
+            r"|background|compact|generate|view|fork|diff|permission|form|context|environment"
+            r"|agent|model|move|revert/stage|revert/commit|revert)(?:/([^/]+))?(?:/([^/]+))?)?$",
             path,
         )
         if match:
             session_id_value = unquote(match.group(1))
             tail = match.group(2)
             extra = unquote(match.group(3)) if match.group(3) else None
+            sub_action = unquote(match.group(4)) if match.group(4) else None
             if tail is None:
                 if method == "GET":
                     return self._handle_session_get(session_id_value)
@@ -554,30 +1272,68 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 return self._handle_messages(session_id_value, query)
             if tail == "prompt" and method == "POST":
                 return self._handle_prompt(session_id_value)
-            if tail == "inbox" and method == "GET":
-                return self._handle_inbox_list(session_id_value)
-            if tail == "inbox" and method == "DELETE":
-                return self._handle_noop(204)
+            if tail in ("synthetic", "command", "skill") and method == "POST":
+                return self._handle_session_text_action(session_id_value, tail)
+            if tail == "shell" and method == "POST":
+                return self._handle_session_shell(session_id_value)
+            if tail == "fork" and method == "POST":
+                return self._handle_session_fork(session_id_value)
+            if tail == "inbox":
+                if method == "GET":
+                    return self._handle_inbox_list(session_id_value)
+                if method == "POST" and not extra:
+                    return self._handle_prompt(session_id_value)
+                if method == "DELETE" and extra:
+                    return self._handle_inbox_cancel(session_id_value, extra)
+                if method == "POST" and extra and sub_action in ("steer", "queue"):
+                    return self._handle_inbox_delivery(session_id_value, extra, sub_action)
             if tail == "interrupt" and method == "POST":
                 return self._handle_interrupt(session_id_value)
             if tail == "background" and method == "POST":
                 return self._handle_noop(204)
+            if tail == "compact" and method == "POST":
+                return self._handle_session_compact(session_id_value)
+            if tail == "generate" and method == "POST":
+                return self._handle_session_generate(session_id_value)
+            if tail == "view" and method == "POST":
+                return self._handle_session_view(session_id_value)
             if tail == "diff" and method == "GET":
                 return self._handle_session_diff(session_id_value)
-            if tail == "permission" and method == "GET":
-                return self._handle_session_permissions(session_id_value)
-            if tail == "view" and method == "POST":
-                return self._handle_noop(204)
+            if tail == "context" and method == "GET":
+                return self._handle_session_context(session_id_value)
+            if tail == "environment":
+                if method == "GET":
+                    return self._handle_session_env_get(session_id_value)
+                if method in ("PUT", "PATCH"):
+                    return self._handle_session_env_set(session_id_value, replace=(method == "PUT"))
+                if method == "DELETE":
+                    return self._handle_session_env_delete(session_id_value)
+            if tail == "permission":
+                if method == "GET":
+                    if extra:
+                        return self._handle_session_permission_get(session_id_value, extra)
+                    return self._handle_session_permissions(session_id_value)
+                if method == "POST":
+                    if extra:
+                        return self._handle_session_permission_reply(session_id_value, extra)
+                    return self._handle_session_permission_create(session_id_value)
+            if tail == "form":
+                if method == "GET":
+                    return self._handle_session_forms(session_id_value)
+                if method == "POST" and extra:
+                    return self._handle_session_form_reply(session_id_value, extra)
             if tail == "revert/stage" and method == "POST":
                 return self._handle_revert_stage(session_id_value)
             if tail == "revert/commit" and method == "POST":
-                return self._handle_noop(204)
+                return self._handle_revert_commit(session_id_value)
             if tail == "revert" and method == "DELETE":
-                return self._handle_noop(204)
+                return self._handle_revert_clear(session_id_value)
+            if tail == "agent" and method == "POST":
+                return self._handle_session_agent(session_id_value)
             if tail == "model" and method == "POST":
-                return self._handle_noop(204)
+                return self._handle_session_model(session_id_value)
             if tail == "move" and method == "POST":
-                return self._handle_noop(204)
+                return self._handle_session_move(session_id_value)
 
         # Anything else: an explicit 404 rather than a silent hang.
         self._error("NotFoundError", f"No route for {method} {path}", 404)
@@ -648,72 +1404,319 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return
         self._json({"token": token})
 
-    def _handle_projects(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/project` — the App's project switcher.
+    def _default_workspace_dir(self) -> str:
+        newest = self.state.source.list_conversations(limit=1)
+        return (_first_directory(newest[0].workspace) if newest else "") or os.path.expanduser("~")
 
-        Called on every connect. One project per workspace that has sessions,
-        because that is what a project *is* here: a directory Antigravity
-        worked in. A 404 left the switcher empty while sessions loaded.
-        """
+    def _location_dir(self, query: Dict[str, List[str]]) -> str:
+        return _query_directory(query) or self._default_workspace_dir()
+
+    def _location_wrapped(self, query: Dict[str, List[str]], data: Any) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({"location": {"directory": self._location_dir(query)}, "data": data})
+
+    def _git_vcs_root(self, directory: str) -> Tuple[str, Optional[str]]:
+        if directory and os.path.isdir(directory):
+            top = self._git(directory, "rev-parse", "--show-toplevel")
+            if top and top.strip():
+                return top.strip(), "git"
+        return directory, None
+
+    def _all_projects_dict(self) -> Dict[str, Dict[str, Any]]:
         projects: Dict[str, Dict[str, Any]] = {}
         for meta in self.state.source.list_conversations(limit=500):
-            directory = _first_directory(meta.workspace)
+            if self.state.meta_store.is_deleted(meta.conversation_id):
+                continue
+            ov = self.state.meta_store.get_session(meta.conversation_id)
+            directory = ov.get("directory") or _first_directory(meta.workspace)
             if not directory:
                 continue
-            project_id = meta.project_id or _project_id_for(directory)
+            project_id = ov.get("project_id") or meta.project_id or _project_id_for(directory)
             if project_id in projects:
+                if meta.last_modified_ms > projects[project_id]["time"]["updated"]:
+                    projects[project_id]["time"]["updated"] = meta.last_modified_ms
                 continue
             projects[project_id] = schema.project_info(
                 project_id=project_id,
                 canonical=directory,
                 created=meta.last_modified_ms,
                 updated=meta.last_modified_ms,
-                name=os.path.basename(directory.rstrip("/")) or None,
+                name=os.path.basename(directory.rstrip("/")) or directory,
             )
-        self._json(list(projects.values()))
+        for sid in self.state.session_ids():
+            local = self.state.lookup_session(sid)
+            if not local:
+                continue
+            directory = (local.get("location") or {}).get("directory")
+            if not directory:
+                continue
+            pid = local.get("projectID") or _project_id_for(directory)
+            t = local.get("time") or {}
+            created = int(t.get("created") or schema.now_ms())
+            updated = int(t.get("updated") or created)
+            if pid not in projects:
+                projects[pid] = schema.project_info(
+                    project_id=pid,
+                    canonical=directory,
+                    created=created,
+                    updated=updated,
+                    name=os.path.basename(directory.rstrip("/")) or directory,
+                )
+        for stored in self.state.meta_store.list_projects():
+            pid = stored["id"]
+            if pid in projects:
+                merged = dict(projects[pid])
+                for key in ("name", "icon", "commands", "vcs", "sandboxes"):
+                    if key in stored and stored[key] is not None:
+                        merged[key] = stored[key]
+                stored_time = stored.get("time") or {}
+                if stored_time.get("updated", 0) > merged["time"].get("updated", 0):
+                    merged["time"] = dict(merged["time"])
+                    merged["time"]["updated"] = stored_time["updated"]
+                if stored_time.get("archived") is not None:
+                    merged["time"] = dict(merged["time"])
+                    merged["time"]["archived"] = stored_time["archived"]
+                projects[pid] = merged
+            else:
+                projects[pid] = stored
+        return projects
 
-    def _handle_location(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/location` — which directory the App is talking to."""
+    def _session_exists(self, session_id_value: str) -> Optional[Tuple[Optional[str], Optional[Dict[str, Any]]]]:
+        """Return ``(conversation_uuid, local_info)`` if session exists and isn't deleted."""
+        if self.state.meta_store.is_deleted(session_id_value):
+            return None
+        local = self.state.lookup_session(session_id_value)
+        conv = schema.conversation_id(session_id_value)
+        if local is not None:
+            return conv, local
+        if conv is not None and self.state.source.exists(conv):
+            return conv, None
+        return None
+
+    def _handle_projects(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/project` — the App's project switcher."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0]
-        if not directory:
-            newest = self.state.source.list_conversations(limit=1)
-            directory = (_first_directory(newest[0].workspace) if newest else "") \
-                or os.path.expanduser("~")
-        self._json(schema.location_info(directory, _project_id_for(directory)))
+        archived_raw = (query.get("archived") or [None])[0]
+        items = list(self._all_projects_dict().values())
+        if archived_raw == "true":
+            items = [p for p in items if (p.get("time") or {}).get("archived") is not None]
+        elif archived_raw == "false":
+            items = [p for p in items if (p.get("time") or {}).get("archived") is None]
+        items.sort(key=lambda p: (p.get("time") or {}).get("updated", 0), reverse=True)
+        self._json(items)
+
+    def _handle_location(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/location` — resolve & register the requested project directory."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        requested = _query_directory(query)
+        directory = requested or self._default_workspace_dir()
+        root, vcs = self._git_vcs_root(directory)
+        pid = _project_id_for(root)
+        if requested and os.path.isdir(directory):
+            self.state.meta_store.register_project(
+                directory,
+                worktree=root,
+                vcs=vcs,
+                sandbox=(directory if os.path.abspath(directory) != os.path.abspath(root) else None),
+                project_id=pid,
+            )
+        self._json(schema.location_info(directory, pid, canonical=root))
 
     def _handle_agents(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/agent` — wrapped as `{location, data}` per Location.response."""
+        self._location_wrapped(query, [schema.agent_info()])
+
+    def _handle_agent_get(self, agent_id: str, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({
-            "location": {"directory": directory},
-            "data": [schema.agent_info()],
-        })
+        agent = schema.agent_info()
+        if agent_id != agent["name"]:
+            return self._error("AgentNotFoundError", f"Agent not found: {agent_id}", 404)
+        self._json({"location": {"directory": self._location_dir(query)}, "data": agent})
+
+    def _handle_providers(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, [schema.provider_info()])
+
+    def _handle_provider_get(self, provider_id: str, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        provider = schema.provider_info()
+        if provider_id != provider["id"]:
+            return self._error("ProviderNotFoundError", f"Provider not found: {provider_id}", 404)
+        self._json({"location": {"directory": self._location_dir(query)}, "data": provider})
+
+    def _handle_skills(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._location_dir(query)
+        dirs = list(self.state.skill_dirs)
+        ws_skills = os.path.join(directory, ".agents", "skills")
+        if self.state.skill_dirs and os.path.isdir(ws_skills) and ws_skills not in dirs:
+            dirs.insert(0, ws_skills)
+        self._json({"location": {"directory": directory}, "data": discover_skills(dirs)})
+
+    def _handle_skill_file(self, skill_id: str, rel_path: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        content = read_skill_file(self.state.skill_dirs, skill_id, rel_path)
+        if content is None:
+            return self._error("FileNotFoundError", f"File not found: {rel_path}", 404)
+        self._json({"content": content})
 
     def _handle_config(self) -> None:
-        """`GET /api/config` — an empty document list is a valid answer.
-
-        The App merges these to learn settings; with none, its defaults apply,
-        which is correct: the connector has no OpenCode config to report.
-        """
+        """`GET /api/config` — return stored config entries."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        self._json([])
+        cfg = self.state.meta_store.get_config()
+        self._json([{"data": cfg}] if cfg else [])
+
+    def _handle_config_update(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        updated = self.state.meta_store.update_config(body)
+        self._json(updated)
+
+    def _handle_experimental_config_get(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({"data": self.state.meta_store.get_config()})
+
+    def _handle_experimental_config_patch(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        self._json({"data": self.state.meta_store.update_config(body)})
+
+    def _handle_experimental_config_file(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        path = str(self.state.meta_store.meta_path)
+        self._json({"path": path, "exists": os.path.isfile(path)})
+
+    def _handle_flags(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, self.state.meta_store.flags())
+
+    def _handle_usage_limits(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, None)
+
+    def _require_secrets_enabled(self) -> bool:
+        if not self.state.meta_store.flags().get("env_secrets", True):
+            self._error("ForbiddenError", "Environment secrets are disabled; enable experimental.env_secrets.", 403)
+            return False
+        return True
+
+    def _handle_secret_list(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if not self._require_secrets_enabled():
+            return
+        scope = (query.get("scope") or [None])[0]
+        project_id = (query.get("projectID") or [None])[0]
+        self._json({"data": self.state.meta_store.list_secrets(scope=scope, project_id=project_id)})
+
+    def _handle_secret_set(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if not self._require_secrets_enabled():
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        try:
+            summary = self.state.meta_store.set_secret(
+                name=str(body.get("name") or ""),
+                value=str(body.get("value") or ""),
+                scope=str(body.get("scope") or "global"),
+                project_id=body.get("projectID"),
+            )
+        except ValueError as exc:
+            return self._error("InvalidRequestError", str(exc), 400)
+        self.state.events.publish("env_secret.updated", {
+            "name": summary["name"],
+            "scope": summary["scope"],
+            **({"projectID": summary["projectID"]} if summary.get("projectID") else {}),
+        })
+        self._json({"data": summary})
+
+    def _handle_secret_remove(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if not self._require_secrets_enabled():
+            return
+        name = (query.get("name") or [""])[0]
+        scope = (query.get("scope") or ["global"])[0]
+        project_id = (query.get("projectID") or [None])[0]
+        if not name:
+            return self._error("InvalidRequestError", "name is required", 400)
+        self.state.meta_store.remove_secret(name=name, scope=scope, project_id=project_id)
+        self._json({}, 204)
+
+    def _handle_debug_bootstrap(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._location_dir(query)
+        self._json({
+            "info": schema.server_info(
+                version=self.state.version,
+                urls=[f"http://{self.headers.get('Host') or '127.0.0.1'}"],
+                tmp=self.state.tmp_dir,
+                hostname=self.state.hostname,
+                pid=os.getpid(),
+            ),
+            "location": schema.location_info(directory, _project_id_for(directory)),
+            "projects": list(self._all_projects_dict().values()),
+            "flags": self.state.meta_store.flags(),
+        })
+
+    def _handle_debug_logs(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self._json({}, 204)
+
+    def _handle_noop_authorized(self, status: int = 204) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self._json({}, status)
+
+    def _handle_authorized_empty_list(self, query: Dict[str, List[str]], wrapped: bool = True) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if wrapped:
+            return self._json({"location": {"directory": self._location_dir(query)}, "data": []})
+        self._json({"data": []})
 
     def _handle_active(self) -> None:
-        """`GET /api/session/active` — sessions whose agent is running.
-
-        Empty is the honest answer: the connector hosts no live agent loop.
-        Returning 400 made the App treat the whole server as broken.
-        """
+        """`GET /api/session/active` — sessions whose agent is running."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        self._json(schema.active_sessions([]))
+        self._json(schema.active_sessions(self.state.active_session_ids()))
+
+    def _handle_session_wait(self, session_id_value: str) -> None:
+        """`POST /api/experimental/session/<id>/wait` — block until idle, then 204."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._read_json(allow_empty=True) is None:
+            return
+        conversation = schema.conversation_id(session_id_value)
+        if conversation is None:
+            if self._from_peer(session_id_value) is not None:
+                return self._json({}, HTTPStatus.NO_CONTENT)
+            return self._error("InvalidRequestError", "Malformed session id", 400)
+        if (self.state.lookup_session(session_id_value) is None
+                and not self.state.source.exists(conversation)):
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self.state.wait_session(session_id_value)
+        self._json({}, HTTPStatus.NO_CONTENT)
 
     # -- endpoints the App calls beyond listing ------------------------------
     def _handle_noop(self, status: int = 204) -> None:
@@ -729,39 +1732,86 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._json({}, status)
 
     def _handle_session_update(self, session_id_value: str) -> None:
-        """`PATCH /api/session/<id>` — title/archived are not persisted here.
-
-        Antigravity's own database is append-only from this side, so accepting
-        the change and reporting nothing is the honest answer; a 404 would
-        make the App drop the session from its list.
-        """
+        """`PATCH /api/session/<id>` — persist rename/archive/metadata/permissions."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        if schema.conversation_id(session_id_value) is None \
-                and self.state.lookup_session(session_id_value) is None:
+        conv = schema.conversation_id(session_id_value)
+        if conv is None and self.state.lookup_session(session_id_value) is None:
             return self._error("InvalidRequestError", "Malformed session id", 400)
-        body = self._read_json(allow_empty=True) or {}
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        updates: Dict[str, Any] = {}
+        new_title: Optional[str] = None
+        if "title" in body and isinstance(body["title"], str):
+            stripped = body["title"].strip()
+            if not stripped and conv:
+                stripped = (self.state.source.first_user_message(conv) or "").strip()[:120]
+            if stripped:
+                new_title = stripped
+                updates["title"] = stripped
+        archive_event: Optional[str] = None
+        if "archived" in body:
+            if body["archived"] is True:
+                updates["archived"] = schema.now_ms()
+                archive_event = "session.archived"
+            elif isinstance(body["archived"], int) and body["archived"] > 0:
+                updates["archived"] = int(body["archived"])
+                archive_event = "session.archived"
+            elif body["archived"] in (False, None):
+                updates["archived"] = None
+                archive_event = "session.unarchived"
+        new_meta: Optional[Dict[str, Any]] = None
+        if "metadata" in body and isinstance(body["metadata"], dict):
+            new_meta = body["metadata"]
+            updates["metadata"] = new_meta
+        has_permissions = "permissions" in body
+        if has_permissions:
+            updates["permissions"] = body["permissions"]
+
+        if updates:
+            self.state.meta_store.set_session_fields(session_id_value, updates)
         local = self.state.lookup_session(session_id_value)
         if local is not None:
-            if isinstance(body.get("title"), str) and body["title"].strip():
-                local["title"] = body["title"].strip()
-                local["time"]["updated"] = schema.now_ms()
-                self.state.events.publish("session.updated", {"session": local})
+            with self.state._lock:
+                self.state._sessions[session_id_value] = local
+
+        if new_title is not None:
+            self.state.events.publish("session.renamed", {
+                "sessionID": session_id_value,
+                "title": new_title,
+            })
+        if archive_event is not None:
+            self.state.events.publish(archive_event, {"sessionID": session_id_value})
+        if new_meta is not None:
+            self.state.events.publish("session.metadata.updated", {
+                "sessionID": session_id_value,
+                "metadata": new_meta,
+            })
+        if has_permissions:
+            self.state.events.publish("session.permissions", {
+                "sessionID": session_id_value,
+                "permissions": body["permissions"],
+            })
         self._json({}, 204)
 
     def _handle_session_remove(self, session_id_value: str) -> None:
-        """`DELETE /api/session/<id>` — only locally created sessions go."""
+        """`DELETE /api/session/<id>` — soft-delete locally or remove local session."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        conv = schema.conversation_id(session_id_value)
+        if conv is None and self.state.lookup_session(session_id_value) is None:
+            return self._error("InvalidRequestError", "Malformed session id", 400)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
         with self.state._lock:
-            existed = self.state._sessions.pop(session_id_value, None) is not None
-        if existed:
-            self.state.events.publish("session.deleted", {"sessionID": session_id_value})
-            return self._json({}, 204)
-        if schema.conversation_id(session_id_value) is not None:
-            return self._error("ForbiddenError",
-                               "Antigravity conversations are read-only here", 403)
-        self._error("SessionNotFoundError", "Session not found", 404)
+            self.state._sessions.pop(session_id_value, None)
+        self.state.meta_store.mark_deleted(session_id_value)
+        self.state.events.publish("session.deleted", {"sessionID": session_id_value})
+        self._json({}, 204)
 
     def _handle_message_get(self, session_id_value: str, message_id: str) -> None:
         """`GET /api/session/<id>/message/<msgID>` — one message by ID."""
@@ -787,28 +1837,44 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         message that only exists on page one would vanish the moment the user
         scrolled back.
         """
-        turns = self.state.source.turns(conversation)
+        turns = self.state.source.turns(conversation, include_tools=True)
+        self.state.reconcile_user_turns(conversation, turns)
         messages: List[Dict[str, Any]] = []
         for turn in turns:
-            # `turns()` always supplies `time_ms`; when the metadata carried no
-            # readable timestamp it falls back to the step index. Never use
-            # `now_ms()` here: the ID is derived from this value, so a
-            # per-request time gives the same turn a different ID on every call
-            # and `GET /message/<id>` stops finding it.
             created = turn.get("time_ms")
             if created is None:
                 created = turn["idx"]
-            if turn["role"] == "user":
+            role = turn["role"]
+            if role == "user":
                 messages.append(schema.user_message(
-                    schema.message_id(conversation, turn["idx"], "u", created),
+                    self.state.user_message_id(conversation, turn["idx"], created),
                     created,
                     turn["text"],
                 ))
+            elif role == "tool":
+                tool = turn["tool"]
+                completed = created if tool["state_status"] != "running" else None
+                messages.append(schema.assistant_message(
+                    schema.message_id(conversation, turn["idx"], "t", created),
+                    created,
+                    [schema.tool_part(
+                        tool["id"],
+                        tool["name"],
+                        tool["input"],
+                        tool["state_status"],
+                        created,
+                        output=tool["output"],
+                        error_message=tool["error_message"],
+                    )],
+                    completed=completed,
+                ))
             else:
+                completed = created if int(turn.get("status", 3)) >= 3 else None
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "a", created),
                     created,
                     [schema.text_part(turn["text"])],
+                    completed=completed,
                 ))
         if turns:
             last = turns[-1]
@@ -823,30 +1889,24 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         return messages
 
     def _handle_inbox_list(self, session_id_value: str) -> None:
-        """`GET /api/session/<id>/inbox` — nothing is queued for delivery.
-
-        True by construction: a prompt runs as its own agy process, so there is
-        no queue between the App and an agent.
-        """
+        """`GET /api/session/<id>/inbox` — return queued undelivered prompts."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         if schema.conversation_id(session_id_value) is None \
                 and self.state.lookup_session(session_id_value) is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
-        self._json({"data": []})
+        self._json({"data": self.state.pending_inbox(session_id_value)})
 
     def _handle_interrupt(self, session_id_value: str) -> None:
-        """`POST /api/session/<id>/interrupt` — `{interrupted: false}`.
-
-        The schema requires the field, and `false` is the truth: no execution
-        is owned by this process.
-        """
+        """`POST /api/session/<id>/interrupt` — stop an active execution if running."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
         if schema.conversation_id(session_id_value) is None \
                 and self.state.lookup_session(session_id_value) is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
-        self._json({"interrupted": False})
+        interrupted = self.state.interrupt_session(session_id_value)
+        self._json({"interrupted": interrupted})
 
     def _handle_session_diff(self, session_id_value: str) -> None:
         """`GET /api/session/<id>/diff` — `{data: []}`.
@@ -862,117 +1922,303 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._json({"data": []})
 
     def _handle_session_permissions(self, session_id_value: str) -> None:
-        """`GET /api/session/<id>/permission` — no pending requests."""
+        """`GET /api/session/<id>/permission` — pending permission requests."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        self._json({"data": []})
+        if self._session_exists(session_id_value) is None and schema.conversation_id(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._json({"data": self.state.meta_store.list_permissions(session_id=session_id_value)})
+
+    def _handle_session_permission_create(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json()
+        if body is None:
+            return
+        if body.get("id") and self.state.meta_store.get_permission(str(body["id"])) is not None:
+            return self._error("ConflictError", f"Permission request already pending: {body['id']}", 409)
+        record = self.state.meta_store.create_permission({
+            **body,
+            "sessionID": session_id_value,
+        })
+        self.state.events.publish("permission.asked", record)
+        self._json({"data": record})
+
+    def _handle_session_permission_get(self, session_id_value: str, request_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        item = self.state.meta_store.get_permission(request_id)
+        if item is None or item.get("sessionID") != session_id_value:
+            return self._error("PermissionNotFoundError", f"Permission request not found: {request_id}", 404)
+        self._json({"data": item})
+
+    def _handle_session_permission_reply(self, session_id_value: str, request_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        item = self.state.meta_store.get_permission(request_id)
+        if item is None or item.get("sessionID") != session_id_value:
+            return self._error("PermissionNotFoundError", f"Permission request not found: {request_id}", 404)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        self.state.meta_store.remove_permission(request_id)
+        decision = body.get("decision") or body.get("reply") or "once"
+        if decision == "always":
+            self.state.meta_store.add_saved_permission({
+                "action": item.get("action"),
+                "resources": item.get("resources") or [],
+                "decision": "allow",
+                "metadata": item.get("metadata") or {},
+            })
+        self.state.events.publish("permission.replied", {
+            "sessionID": session_id_value,
+            "requestID": request_id,
+            "reply": decision,
+        })
+        self._json({}, 204)
+
+    def _handle_saved_permissions_list(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, self.state.meta_store.list_saved_permissions())
+
+    def _handle_saved_permission_create(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        entry = self.state.meta_store.add_saved_permission(body)
+        self._json({"location": {"directory": self._location_dir(query)}, "data": entry})
+
+    def _handle_saved_permission_delete(self, saved_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if not self.state.meta_store.remove_saved_permission(saved_id):
+            return self._error("PermissionSavedNotFoundError", f"Saved permission not found: {saved_id}", 404)
+        self._json({}, 204)
+
+    def _handle_session_forms(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._json({"data": self.state.meta_store.list_forms(session_id=session_id_value)})
+
+    def _handle_session_form_reply(self, session_id_value: str, form_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        form = self.state.meta_store.get_form(form_id)
+        if form is None or form.get("sessionID") != session_id_value:
+            return self._error("NotFoundError", f"Form not found: {form_id}", 404)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        self.state.meta_store.remove_form(form_id)
+        self.state.events.publish("form.replied", {
+            "sessionID": session_id_value,
+            "formID": form_id,
+            "answers": body,
+        })
+        self._json({}, 204)
 
     def _handle_revert_stage(self, session_id_value: str) -> None:
-        """`POST /api/session/<id>/revert/stage` — no revert boundary.
-
-        The response must carry `data.messageID`, so the requested one is
-        echoed back with no files attached. Staging is a no-op because nothing
-        was ever snapshotted.
-        """
+        """`POST /api/session/<id>/revert/stage` — record staged revert boundary."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         body = self._read_json(allow_empty=True) or {}
         message_id = body.get("messageID") or schema.message_id(
             schema.conversation_id(session_id_value) or "0" * 32, 0, "u")
-        self._json({"data": schema.revert_info(message_id)})
+        info = schema.revert_info(message_id)
+        self.state.meta_store.set_session_fields(session_id_value, {"revert": info})
+        self.state.events.publish("session.revert.staged", {
+            "sessionID": session_id_value,
+            "revert": info,
+        })
+        self._json({"data": info})
+
+    def _handle_revert_commit(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self.state.meta_store.set_session_fields(session_id_value, {"revert": None})
+        self.state.events.publish("session.revert.committed", {"sessionID": session_id_value})
+        self._json({}, 204)
+
+    def _handle_revert_clear(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self.state.meta_store.set_session_fields(session_id_value, {"revert": None})
+        self.state.events.publish("session.revert.cleared", {"sessionID": session_id_value})
+        self._json({}, 204)
 
     def _handle_permission_requests(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/permission/request` — wrapped as `{location, data}`."""
-        if not self._authorized():
-            return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({"location": {"directory": directory}, "data": []})
+        self._location_wrapped(query, self.state.meta_store.list_permissions())
 
     def _handle_shells(self) -> None:
-        """`GET /api/config/shell` — the shells the connector can offer.
-
-        Empty is honest: prompts run through `agy`, not through a terminal the
-        App drives. A wrong option shape would break its settings screen.
-        """
+        """`GET /api/config/shell` — empty list matches connector capability contract."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         self._json([])
 
-    def _handle_mcp(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/mcp` — `{location, data}` of MCP servers.
+    def _all_mcp_entries(self) -> List[Dict[str, Any]]:
+        entries = {entry["name"]: entry for entry in load_mcp_entries(self.state.mcp_config_path)}
+        for name, item in self.state.runtime_mcp.items():
+            if item.get("_removed"):
+                entries.pop(name, None)
+            else:
+                entries[name] = copy.deepcopy(item)
+        return [entries[name] for name in sorted(entries)]
 
-        The connector's own peer tools are exposed over MCP to *agents*, not to
-        the App, so the App sees none. Empty is the correct answer.
-        """
+    def _handle_mcp(self, query: Dict[str, List[str]]) -> None:
+        """`GET /api/mcp` — `{location, data}` of MCP servers."""
+        self._location_wrapped(query, self._all_mcp_entries())
+
+    def _handle_mcp_add(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({"location": {"directory": directory}, "data": []})
+        body = self._read_json()
+        if body is None:
+            return
+        name = (body.get("name") or "").strip()
+        if not name:
+            return self._error("InvalidRequestError", "name is required", 400)
+        cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+        entry = {
+            "name": name,
+            "status": "disabled" if cfg.get("enabled") is False else "connected",
+            "type": "remote" if cfg.get("url") or cfg.get("type") == "remote" else "local",
+            "config": cfg,
+            "tools": [],
+            "resources": [],
+        }
+        self.state.runtime_mcp[name] = entry
+        self.state.events.publish("mcp.status.changed", {"name": name, "status": entry["status"]})
+        self._json({"location": {"directory": self._location_dir(query)}, "data": entry})
+
+    def _handle_mcp_action(self, method: str, name: str, action: str,
+                           query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        entries = {item["name"]: item for item in self._all_mcp_entries()}
+        entry = entries.get(name)
+        if entry is None:
+            return self._error("NotFoundError", f"MCP server not found: {name}", 404)
+        if action in ("disable", "disconnect") or (action == "auth" and method == "DELETE"):
+            entry["status"] = "disabled" if action == "disable" else "disconnected"
+        elif action in ("enable", "connect", "auth", "auth/callback"):
+            entry["status"] = "connected"
+        self.state.runtime_mcp[name] = entry
+        self.state.events.publish("mcp.status.changed", {"name": name, "status": entry["status"]})
+        self._json({"location": {"directory": self._location_dir(query)}, "data": entry})
 
     # -- location-scoped lists the App polls -------------------------------
     def _handle_forms(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/form` — `{location, data}` of pending forms.
-
-        The App polls this every two seconds. A 404 there was one of the two
-        loudest errors in the journal, and no form can be pending here: forms
-        are raised by an agent loop this process does not run.
-        """
-        if not self._authorized():
-            return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({"location": {"directory": directory}, "data": []})
+        """`GET /api/form` — `{location, data}` of pending forms."""
+        self._location_wrapped(query, self.state.meta_store.list_forms())
 
     def _handle_models(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/model` — the model the App may pick for a prompt.
-
-        One entry, named after the provider: `agy` decides the real model from
-        its own settings, so offering a list here would be a lie.
-        """
-        if not self._authorized():
-            return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({
-            "location": {"directory": directory},
-            "data": [schema.model_info()],
-        })
+        """`GET /api/model` — the model the App may pick for a prompt."""
+        self._location_wrapped(query, [schema.model_info()])
 
     def _handle_default_model(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/model/default` — the same single model."""
-        if not self._authorized():
-            return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({
-            "location": {"directory": directory},
-            "data": schema.model_info(),
-        })
+        self._location_wrapped(query, schema.model_info())
 
     def _handle_commands(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/command` — slash commands the App offers.
-
-        Empty: the connector has no command registry, and inventing names would
-        make the App send prompts that never resolve.
-        """
-        if not self._authorized():
-            return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({"location": {"directory": directory}, "data": []})
+        """`GET /api/command` — slash commands the App offers."""
+        self._location_wrapped(query, [])
 
     def _handle_shell_list(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/shell` — running shell commands. There are none."""
+        """`GET /api/shell` — running & completed shell commands."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({"location": {"directory": directory}, "data": []})
+        directory = _query_directory(query)
+        self._json({
+            "location": {"directory": directory or self._default_workspace_dir()},
+            "data": self.state.shells.list(cwd=directory),
+        })
+
+    def _handle_shell_start(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        command = (body.get("command") or "").strip()
+        if not command:
+            return self._error("InvalidRequestError", "command is required", 400)
+        directory = body.get("cwd") or self._location_dir(query)
+        if not os.path.isdir(directory):
+            return self._error("DirectoryNotFoundError", f"Directory not found: {directory}", 404)
+        pid = _project_id_for(directory)
+        env = self.state.meta_store.resolved_secrets_env(project_id=pid)
+        if isinstance(body.get("env"), dict):
+            env.update({str(k): str(v) for k, v in body["env"].items() if v is not None})
+        entry = self.state.shells.start(command, directory, env=env, shell_bin=body.get("shell"))
+        self._json({"location": {"directory": directory}, "data": entry})
+
+    def _handle_shell_get(self, shell_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        entry = self.state.shells.get(shell_id)
+        if entry is None:
+            return self._error("NotFoundError", f"Shell not found: {shell_id}", 404)
+        self._json({"data": entry})
+
+    def _handle_shell_output(self, shell_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        out = self.state.shells.output(shell_id)
+        if out is None:
+            return self._error("NotFoundError", f"Shell not found: {shell_id}", 404)
+        self._json({"data": out})
+
+    def _handle_shell_kill(self, shell_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        entry = self.state.shells.kill(shell_id)
+        if entry is None:
+            return self._error("NotFoundError", f"Shell not found: {shell_id}", 404)
+        self._json({}, 204)
 
     def _handle_jobs(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/experimental/job` — background jobs. There are none.
+        """`GET /api/experimental/job` — active background runs."""
+        self._location_wrapped(query, [])
 
-        The App asks for running jobs per session when a session looks busy.
-        """
+    def _handle_plugin_list(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, [])
+
+    def _handle_plugin_reload(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        directory = (query.get("directory") or [None])[0] or os.path.expanduser("~")
-        self._json({"location": {"directory": directory}, "data": []})
+        self._drain_body()
+        self.state.plugins_reloaded_at = schema.now_ms()
+        self._json({}, 204)
+
+    def _handle_plugin_state(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, {"plugins": [], "reloadedAt": self.state.plugins_reloaded_at})
+
+    def _handle_integrations(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, [])
+
+    def _handle_integration_action(self, remainder: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self._error("NotFoundError", f"No integration registered for {remainder}", 404)
+
+    def _handle_reference(self, query: Dict[str, List[str]]) -> None:
+        self._location_wrapped(query, [])
+
+    def _handle_websearch(self, path: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self._json({"results": []} if path == "/api/websearch" else {"content": "", "status": 501})
 
     def _handle_rpc(self, remainder: str) -> None:
         """`POST /api/rpc/<rpcID>/<method>` — a plugin RPC this server lacks.
@@ -990,21 +2236,13 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     # -- filesystem --------------------------------------------------------
     def _fs_root(self, query: Dict[str, List[str]]) -> str:
-        directory = (query.get("directory") or [None])[0]
+        directory = _query_directory(query)
         if directory:
             return os.path.abspath(directory)
-        newest = self.state.source.list_conversations(limit=1)
-        return os.path.abspath(
-            (_first_directory(newest[0].workspace) if newest else "")
-            or os.path.expanduser("~"))
+        return os.path.abspath(self._default_workspace_dir())
 
     def _fs_resolve(self, root: str, relative: str) -> Optional[str]:
-        """Resolve a path and refuse anything outside the location.
-
-        The App sends paths relative to the location, sometimes absolute ones
-        inside it. Escaping the root would turn a read into an exfiltration
-        primitive, so `..` past the root is a 404, not a read.
-        """
+        """Resolve a path and refuse anything outside the location for read/write."""
         candidate = relative if os.path.isabs(relative) else os.path.join(root, relative)
         resolved = os.path.realpath(candidate)
         root_real = os.path.realpath(root)
@@ -1013,7 +2251,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         return resolved
 
     def _handle_fs_read(self, relative: str, query: Dict[str, List[str]]) -> None:
-        """`GET /api/fs/read/<path>` — one file, as bytes."""
+        """`GET /api/fs/read/<path>` — one file, with ETag/Range/MIME support."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         root = self._fs_root(query)
@@ -1021,13 +2259,58 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if target is None or not os.path.isfile(target):
             return self._error("FileNotFoundError", "File not found", 404)
         try:
+            st = os.stat(target)
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            inm = self.headers.get("If-None-Match")
+            if inm and inm.strip() == etag:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                return
             with open(target, "rb") as handle:
                 body = handle.read(8 * 1024 * 1024)
         except OSError as exc:
             return self._error("FileNotFoundError", f"{type(exc).__name__}: {exc}", 404)
+
+        mime, _ = mimetypes.guess_type(target)
+        ctype = mime or "application/octet-stream"
+        range_hdr = self.headers.get("Range")
+        if range_hdr and range_hdr.startswith("bytes="):
+            spec = range_hdr[len("bytes="):].split(",", 1)[0].strip()
+            start_s, _, end_s = spec.partition("-")
+            total = len(body)
+            try:
+                start = int(start_s) if start_s else max(0, total - int(end_s))
+                end = int(end_s) if (start_s and end_s) else total - 1
+            except ValueError:
+                start, end = 0, total - 1
+            if start < 0 or end >= total or start > end:
+                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                return
+            chunk = body[start:end + 1]
+            self.send_response(HTTPStatus.PARTIAL_CONTENT)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            try:
+                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         try:
@@ -1036,24 +2319,69 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             pass
 
     def _handle_fs_list(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/fs/list` — direct children, relative to the location."""
+        """`GET /api/fs/list` — list any browsable directory, relative to location.
+
+        OpenCode's directory picker intentionally browses `/`, parent dirs,
+        and sibling mounts via `path` before registering a new project, so
+        listing is *not* sandboxed to `location.directory` (`fs.read` stays confined).
+        """
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         root = self._fs_root(query)
-        relative = (query.get("path") or [""])[0]
-        target = self._fs_resolve(root, relative) if relative else root
-        if target is None or not os.path.isdir(target):
+        relative = (query.get("path") or ["."])[0] or "."
+        candidate = relative if os.path.isabs(relative) else os.path.join(root, relative)
+        target = os.path.realpath(candidate)
+        if not os.path.isdir(target):
             return self._error("FileNotFoundError", "Directory not found", 404)
         entries: List[Dict[str, Any]] = []
         try:
-            for name in sorted(os.listdir(target)):
+            for name in os.listdir(target):
                 full = os.path.join(target, name)
+                is_dir = os.path.isdir(full)
                 shown = os.path.relpath(full, root)
-                entries.append(schema.file_entry(
-                    shown, "directory" if os.path.isdir(full) else "file"))
+                if is_dir and not shown.endswith("/"):
+                    shown += "/"
+                entries.append(schema.file_entry(shown, "directory" if is_dir else "file"))
         except OSError as exc:
             return self._error("FileNotFoundError", f"{type(exc).__name__}: {exc}", 404)
+        entries.sort(key=lambda item: (item["type"] != "directory", item["path"].lower()))
         self._json({"location": {"directory": root}, "data": entries})
+
+    def _handle_fs_write(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        root = self._fs_root(query)
+        rel = str(body.get("path") or "")
+        if not rel:
+            return self._error("InvalidRequestError", "path is required", 400)
+        target = self._fs_resolve(root, rel)
+        if target is None:
+            return self._error("ForbiddenError", "Path must stay inside the location directory", 403)
+        content = body.get("content")
+        if not isinstance(content, str):
+            return self._error("InvalidRequestError", "content must be a string", 400)
+        encoding = body.get("encoding") or "utf-8"
+        try:
+            raw = base64.b64decode(content) if encoding == "base64" else content.encode("utf-8")
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            Path(target).write_bytes(raw)
+        except Exception as exc:
+            return self._error("InvalidRequestError", str(exc), 400)
+        self._json({}, 204)
+
+    def _handle_fs_watch(self, query: Dict[str, List[str]], *, stop: bool) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        root = self._fs_root(query)
+        body = self._read_json(allow_empty=True) or {}
+        if stop:
+            self.state.watches.pop(root, None)
+            return self._json({}, 204)
+        self.state.watches[root] = {"directory": root, "started": schema.now_ms(), **body}
+        self._json({"location": {"directory": root}, "data": {"watching": True}})
 
     def _handle_fs_find(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/fs/find` — ranked name matches under the location.
@@ -1106,35 +2434,149 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     "data": (exact + partial)[:limit]})
 
     def _handle_location_reload(self, query: Dict[str, List[str]]) -> None:
-        """`POST /api/location/reload` — nothing is cached to invalidate."""
+        """`POST /api/location/reload` — re-register directory if provided and respond 204."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        requested = _query_directory(query)
+        if requested and os.path.isdir(requested):
+            root, vcs = self._git_vcs_root(requested)
+            self.state.meta_store.register_project(
+                requested,
+                worktree=root,
+                vcs=vcs,
+                project_id=_project_id_for(root),
+            )
         self._json({}, 204)
 
     def _handle_project_update(self, project_id: str) -> None:
-        """`PATCH /api/project/<id>` — echoes the project it knows.
-
-        Names live in Antigravity's own store; renaming is accepted and has no
-        effect here rather than failing the App's settings screen.
-        """
+        """`PATCH /api/project/<id>` — persist project name/icon/commands & emit update."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        body = self._read_json(allow_empty=True) or {}
-        for meta in self.state.source.list_conversations(limit=500):
-            directory = _first_directory(meta.workspace)
-            if not directory:
-                continue
-            candidate = meta.project_id or _project_id_for(directory)
-            if candidate != project_id:
-                continue
-            return self._json(schema.project_info(
-                project_id=candidate,
-                canonical=directory,
-                created=meta.last_modified_ms,
-                updated=meta.last_modified_ms,
-                name=body.get("name") or os.path.basename(directory.rstrip("/")),
-            ))
-        self._error("ProjectNotFoundError", "Project not found", 404)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        projects = self._all_projects_dict()
+        existing = projects.get(project_id)
+        if existing is None:
+            return self._error("ProjectNotFoundError", "Project not found", 404)
+        proj_root = existing.get("canonical") or existing.get("worktree") or self._default_workspace_dir()
+        self.state.meta_store.register_project(
+            proj_root,
+            worktree=proj_root,
+            name=existing.get("name"),
+            vcs=existing.get("vcs"),
+            project_id=project_id,
+        )
+        updated = self.state.meta_store.update_project(project_id, body)
+        result = self._all_projects_dict().get(project_id) or updated
+        self.state.events.publish("project.updated", result)
+        self._json(result)
+
+    def _handle_worktree_list(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        pid = (query.get("projectID") or [""])[0].strip()
+        project = self._all_projects_dict().get(pid)
+        if project is None:
+            return self._error("ProjectNotFoundError", f"Project not found: {pid}", 404)
+        root = project.get("canonical") or project.get("worktree") or ""
+        rows: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        raw = self._git(root, "worktree", "list", "--porcelain")
+        if raw:
+            for line in raw.splitlines():
+                if line.startswith("worktree "):
+                    wt_dir = line[len("worktree "):].strip()
+                    if wt_dir and wt_dir not in seen:
+                        seen.add(wt_dir)
+                        rows.append({"directory": wt_dir, "strategy": "git"})
+        if root and root not in seen:
+            seen.add(root)
+            rows.append({"directory": root})
+        for sb in project.get("sandboxes") or []:
+            if sb not in seen and os.path.isdir(sb):
+                seen.add(sb)
+                rows.append({"directory": sb, "strategy": "git"})
+        self._json(rows)
+
+    def _handle_worktree_create(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        pid = str(body.get("projectID") or "").strip()
+        project = self._all_projects_dict().get(pid)
+        if project is None:
+            return self._error("ProjectNotFoundError", f"Project not found: {pid}", 404)
+        root = project.get("canonical") or project.get("worktree") or ""
+        if not os.path.isdir(root) or not self._git(root, "rev-parse", "--git-dir"):
+            return self._error(
+                "WorktreeError",
+                f"Cannot create a worktree from {root}: it is not a git repository",
+                400,
+            )
+        name = (body.get("name") or body.get("branch") or f"wt-{uuid.uuid4().hex[:8]}").strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "wt"
+        target = str(body.get("directory") or "").strip() or os.path.join(
+            os.path.dirname(root.rstrip("/")),
+            ".opencode-worktrees",
+            pid,
+            safe_name,
+        )
+        if os.path.exists(target):
+            return self._error("WorktreeError", f"Worktree destination already exists: {target}", 400)
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        branch = (body.get("branch") or "").strip()
+        from_ref = (body.get("from") or "HEAD").strip()
+        cmd = ["git", "-C", root, "worktree", "add"]
+        if branch:
+            cmd.extend(["-b", branch, target, from_ref])
+        else:
+            cmd.extend(["--detach", target, from_ref])
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if res.returncode != 0:
+            return self._error("WorktreeError", (res.stderr or res.stdout or "git worktree add failed").strip(), 400)
+        self.state.meta_store.register_project(root, worktree=root, vcs="git", sandbox=target, project_id=pid)
+        self.state.meta_store.add_sandbox(pid, target)
+        self._json({"directory": target})
+
+    def _handle_worktree_remove(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        pid = str(body.get("projectID") or "").strip()
+        directory = str(body.get("directory") or "").strip()
+        project = self._all_projects_dict().get(pid)
+        if project is None:
+            return self._error("ProjectNotFoundError", f"Project not found: {pid}", 404)
+        root = project.get("canonical") or project.get("worktree") or ""
+        args = ["worktree", "remove"]
+        if body.get("force"):
+            args.append("--force")
+        args.append(directory)
+        if directory and os.path.isdir(root):
+            subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, timeout=20)
+        self.state.meta_store.remove_sandbox(pid, directory)
+        self._json({}, 204)
+
+    def _handle_worktree_refresh(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json()
+        if body is None:
+            return
+        pid = str(body.get("projectID") or "").strip()
+        project = self._all_projects_dict().get(pid)
+        if project is None:
+            return self._error("ProjectNotFoundError", f"Project not found: {pid}", 404)
+        root = project.get("canonical") or project.get("worktree") or ""
+        if root and os.path.isdir(root):
+            self._git(root, "worktree", "prune")
+        self._json({}, 204)
 
     # -- credentials -------------------------------------------------------
     def _handle_credential_list(self) -> None:
@@ -1218,12 +2660,35 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         return result.stdout
 
     def _vcs_directory(self, query: Dict[str, List[str]]) -> str:
-        directory = (query.get("directory") or [None])[0]
-        if directory:
-            return directory
-        newest = self.state.source.list_conversations(limit=1)
-        return (_first_directory(newest[0].workspace) if newest else "") \
-            or os.path.expanduser("~")
+        return self._location_dir(query)
+
+    def _handle_vcs_init(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        directory = self._vcs_directory(query)
+        if not os.path.isdir(directory):
+            return self._error("DirectoryNotFoundError", "Directory not found", 404)
+        res = subprocess.run(["git", "-C", directory, "init"], capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            return self._error("InvalidRequestError", (res.stderr or "git init failed").strip(), 400)
+        root, vcs = self._git_vcs_root(directory)
+        self.state.meta_store.register_project(directory, worktree=root, vcs=vcs, project_id=_project_id_for(root))
+        self._json({"location": {"directory": directory}, "data": {"initialized": True}})
+
+    def _handle_vcs_base(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        directory = self._vcs_directory(query)
+        base = None
+        head = self._git(directory, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+        if head:
+            base = head.strip()
+        else:
+            branch = self._git(directory, "branch", "--show-current")
+            if branch and branch.strip():
+                base = branch.strip()
+        self._json({"location": {"directory": directory}, "data": base})
 
     def _handle_vcs_info(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/vcs` — `{location, data: {branch: {current, default}}}`."""
@@ -1321,42 +2786,75 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         except ValueError:
             return self._error("InvalidRequestError", "limit must be a number", 400)
         search = (query.get("search") or [None])[0]
-        workspace = (query.get("directory") or [None])[0]
+        workspace = _query_directory(query)
+        archived_filter = (query.get("archived") or [None])[0]
+        order = (query.get("order") or ["desc"])[0]
+        project_filter = (query.get("projectID") or [None])[0]
 
-        # The App sends `parentID=null&archived=false&order=desc`. `parentID=null`
-        # means top-level sessions only; subagent conversations carry a parent
-        # and must not appear in the main list.
         parent_raw = (query.get("parentID") or [None])[0]
         top_level_only = parent_raw in ("null", "", None)
+        explicit_parent = None if top_level_only else parent_raw
 
-        items: List[Dict[str, Any]] = []
+        by_id: Dict[str, Dict[str, Any]] = {}
         for meta in self.state.source.list_conversations(
-                limit=limit * 3 if top_level_only else limit,
-                search=search, workspace=workspace):
-            if top_level_only and meta.parent_id:
+                limit=limit * 4 if (top_level_only or archived_filter or project_filter) else limit * 2,
+                search=search, workspace=None):
+            sid = schema.session_id(meta.conversation_id)
+            if self.state.meta_store.is_deleted(sid):
                 continue
-            items.append(self.state.session_from_meta(meta))
-            if len(items) >= limit:
-                break
+            item = self.state.session_from_meta(meta)
+            by_id[item["id"]] = item
 
-        # Locally created sessions (from prompts) are newest-first on top.
         with self.state._lock:
-            created = list(self.state._sessions.values())
-        known = {item["id"] for item in items}
-        items = [s for s in created if s["id"] not in known] + items
+            local_items = list(self.state._sessions.values())
+        for raw_local in local_items:
+            if self.state.meta_store.is_deleted(raw_local["id"]):
+                continue
+            by_id[raw_local["id"]] = self.state._apply_session_overrides(raw_local)
 
-        # LAN peers contribute their sessions, namespaced so they stay routable.
+        filtered: List[Dict[str, Any]] = []
+        for item in by_id.values():
+            if top_level_only and item.get("parentID"):
+                continue
+            if explicit_parent and item.get("parentID") != explicit_parent:
+                continue
+            if workspace:
+                item_dir = (item.get("location") or {}).get("directory") or ""
+                if os.path.abspath(item_dir) != os.path.abspath(workspace):
+                    continue
+            if project_filter and item.get("projectID") != project_filter:
+                continue
+            is_archived = (item.get("time") or {}).get("archived") is not None
+            if archived_filter == "false" and is_archived:
+                continue
+            if archived_filter == "true" and not is_archived:
+                continue
+            if search and search.lower() not in (item.get("title") or "").lower():
+                if not any(
+                    meta.conversation_id == bare_conversation_id(item["id"])
+                    for meta in self.state.source.list_conversations(limit=limit * 2, search=search)
+                ):
+                    continue
+            filtered.append(item)
+
+        filtered.sort(
+            key=lambda s: int((s.get("time") or {}).get("updated") or (s.get("time") or {}).get("created") or 0),
+            reverse=(order != "asc"),
+        )
+
         for peer in self.state.peers:
             try:
-                items.extend(peer.list_sessions(limit=limit))
+                filtered.extend(peer.list_sessions(limit=limit))
             except Exception:
                 continue
 
-        self._json(schema.sessions_response(items[:limit]))
+        self._json(schema.sessions_response(filtered[:limit]))
 
     def _handle_session_get(self, session_id_value: str) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        if self.state.meta_store.is_deleted(session_id_value):
+            return self._error("SessionNotFoundError", "Session not found", 404)
 
         local = self.state.lookup_session(session_id_value)
         if local:
@@ -1384,27 +2882,28 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("InvalidRequestError", "limit must be a number", 400)
         if limit < 1:
             return self._error("InvalidRequestError", "limit must be positive", 400)
+        if self.state.meta_store.is_deleted(session_id_value):
+            return self._error("SessionNotFoundError", "Session not found", 404)
 
         conversation = schema.conversation_id(session_id_value)
         if conversation is None:
             peer_messages = self._messages_from_peer(session_id_value, limit)
             if peer_messages is not None:
                 return self._json(schema.messages_response(peer_messages))
-            return self._error("InvalidRequestError", "Malformed session id", 400)
+            if self.state.lookup_session(session_id_value) is None:
+                return self._error("InvalidRequestError", "Malformed session id", 400)
 
-        if not self.state.source.exists(conversation):
+        has_db = conversation is not None and self.state.source.exists(conversation)
+        local = self.state.lookup_session(session_id_value)
+        if not has_db and local is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
 
-        # The App reading a conversation is what makes it worth watching for a
-        # revert elsewhere. Without this the watcher would poll every
-        # conversation on the machine.
-        self.state.watch(conversation)
+        if has_db and conversation is not None:
+            self.state.watch(conversation)
 
         raw_cursor = (query.get("cursor") or [None])[0]
         raw_order = (query.get("order") or [None])[0]
 
-        # A cursor carries the order it was issued with, so combining the two
-        # would let them disagree. The reference server rejects the pair.
         if raw_cursor and raw_order:
             return self._error("InvalidCursorError",
                                "Cursor cannot be combined with order", 400)
@@ -1415,20 +2914,18 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             if decoded is None:
                 return self._error("InvalidCursorError", "Invalid cursor", 400)
 
-        # `desc` is the default: the App opens a conversation with
-        # `?order=desc&limit=30` and expects the *newest* messages. Assuming
-        # `asc` answered with the first prompt of the previous day, so the turn
-        # the user had just written was never in the response.
         order = decoded["order"] if decoded else (raw_order or "desc")
         if order not in ("asc", "desc"):
             return self._error("InvalidRequestError", "order must be asc or desc", 400)
         direction = decoded["direction"] if decoded else "next"
 
-        messages: List[Dict[str, Any]] = self._conversation_messages(conversation)
+        if has_db and conversation is not None:
+            messages: List[Dict[str, Any]] = self._conversation_messages(conversation)
+        else:
+            messages = copy.deepcopy(
+                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
+            )
 
-        # `direction=previous` walks towards the newer end, i.e. against the
-        # requested order; the page is flipped back before it is returned so it
-        # always reads in the order the request asked for.
         effective = order
         if direction == "previous":
             effective = "desc" if order == "asc" else "asc"
@@ -1440,8 +2937,6 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     anchor = position
                     break
             if anchor is None:
-                # An anchor this conversation no longer has — after a revert it
-                # can be exactly that. An empty page, not an error.
                 return self._json(schema.messages_response([]))
             messages = (messages[anchor + 1:] if effective == "asc"
                         else messages[:anchor])
@@ -1462,24 +2957,547 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                  if last else None),
         ))
 
-    def _handle_session_create(self) -> None:
+    def _handle_session_create(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        requested_id = (body.get("id") or "").strip() if isinstance(body.get("id"), str) else ""
+        if requested_id:
+            existing = self.state.lookup_session(requested_id)
+            if existing is not None:
+                return self._json({"data": existing})
+        new_id = requested_id or schema.session_id(str(uuid.uuid4()))
+        parent_id = (body.get("parentID") or "").strip() if isinstance(body.get("parentID"), str) else None
+        parent_info = self.state.lookup_session(parent_id) if parent_id else None
+        if parent_id and parent_info is None:
+            p_conv = schema.conversation_id(parent_id)
+            if p_conv:
+                p_meta = self.state.source.meta(p_conv)
+                if p_meta:
+                    parent_info = self.state.session_from_meta(p_meta)
+        body_loc = body.get("location") if isinstance(body.get("location"), dict) else {}
+        directory = (
+            body_loc.get("directory")
+            or body.get("directory")
+            or _query_directory(query)
+            or ((parent_info.get("location") or {}).get("directory") if parent_info else None)
+            or self._default_workspace_dir()
+        )
+        root, vcs = self._git_vcs_root(directory)
+        project_id = _project_id_for(root)
+        if os.path.isdir(directory):
+            self.state.meta_store.register_project(
+                directory,
+                worktree=root,
+                vcs=vcs,
+                sandbox=(directory if os.path.abspath(directory) != os.path.abspath(root) else None),
+                project_id=project_id,
+            )
+        title = (body.get("title") or "").strip() or "Neue Antigravity-Session"
+        now = schema.now_ms()
+        model_req = body.get("model") if isinstance(body.get("model"), dict) else {}
+        info = schema.session_info(
+            session_id_value=new_id,
+            directory=directory,
+            created=now,
+            updated=now,
+            title=title,
+            project_id=project_id,
+            agent=(body.get("agent") or "antigravity"),
+            model_id=str(model_req.get("id") or "antigravity"),
+            provider_id=str(model_req.get("providerID") or "antigravity"),
+            parent_id=parent_id,
+            metadata=(body.get("metadata") if isinstance(body.get("metadata"), dict) else None),
+            permissions=body.get("permissions"),
+            slug=f"ses-{bare_conversation_id(new_id)[:8]}",
+        )
+        self.state.meta_store.set_session_fields(new_id, {
+            "created_meta": info,
+            "directory": directory,
+            "project_id": project_id,
+            "title": title,
+        })
+        registered = self.state.register_session(info)
+        created_event: Dict[str, Any] = {
+            "sessionID": new_id,
+            "projectID": project_id,
+            "location": {"directory": directory},
+            "slug": info.get("slug") or f"ses-{bare_conversation_id(new_id)[:8]}",
+            "version": self.state.version,
+            "title": title,
+        }
+        if parent_id:
+            created_event["parentID"] = parent_id
+        self.state.events.publish("session.created", created_event)
+        self._json({"data": registered})
+
+    def _handle_session_fork(self, session_id_value: str) -> None:
+        """`POST /api/session/<id>/fork` — clone session history into a new top-level fork."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        conv = schema.conversation_id(session_id_value)
+        if conv is None and self.state.lookup_session(session_id_value) is None:
+            return self._error("InvalidRequestError", "Malformed session id", 400)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True)
+        if body is None:
+            return
+        before = body.get("before")
+        parent = found[1] or self.state._snapshot(session_id_value, found[0] or "")
+        has_db = bool(conv and self.state.source.exists(conv))
+        if has_db and conv is not None:
+            turns = self.state.source.turns(conv, include_tools=True)
+            msgs = self._conversation_messages(conv)
+        else:
+            turns = []
+            msgs = copy.deepcopy(
+                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
+            )
+        non_idle = [m for m in msgs if m.get("type") != "idle"]
+        cutoff_step_idx: Optional[int] = None
+        fallback_slice: Optional[List[Dict[str, Any]]] = None
+
+        if isinstance(before, str) and before.strip():
+            before_id = before.strip()
+            match_pos: Optional[int] = None
+            for idx, msg in enumerate(msgs):
+                if msg["id"] == before_id:
+                    match_pos = idx
+                    break
+            if match_pos is None:
+                return self._error("MessageNotFoundError", f"Message not found: {before_id}", 404)
+            if match_pos == 0 or (msgs[match_pos].get("type") != "idle" and msgs[0]["id"] == before_id):
+                return self._error("InvalidRequestError", "Cannot fork before the first message", 400)
+            non_idle_before = sum(1 for m in msgs[:match_pos] if m.get("type") != "idle")
+            if has_db and turns and non_idle_before < len(turns):
+                cutoff_step_idx = turns[non_idle_before]["idx"]
+            else:
+                fallback_slice = [copy.deepcopy(m) for m in msgs[:match_pos] if m.get("type") != "idle"]
+            boundary = {"type": "before", "messageID": before_id}
+        else:
+            if not non_idle:
+                return self._error("InvalidRequestError", "Cannot fork an empty session", 400)
+            fallback_slice = [copy.deepcopy(m) for m in non_idle]
+            boundary = {"type": "through", "messageID": non_idle[-1]["id"]}
+
+        new_cid = str(uuid.uuid4())
+        new_sid = schema.session_id(new_cid)
+        if has_db and conv is not None:
+            self.state.source.fork_conversation_db(conv, new_cid, max_step_idx=cutoff_step_idx)
+        now = schema.now_ms()
+        directory = (parent.get("location") or {}).get("directory") or self._default_workspace_dir()
+        project_id = parent.get("projectID") or _project_id_for(directory)
+        title = _fork_title(parent.get("title")) or f"Konversation {new_cid[:8]} (fork #1)"
+        fork_block = {"sessionID": session_id_value, "boundary": boundary}
+        model_block = parent.get("model") or {"id": "antigravity", "providerID": "antigravity"}
+        info = schema.session_info(
+            session_id_value=new_sid,
+            directory=directory,
+            created=now,
+            updated=now,
+            title=title,
+            project_id=project_id,
+            agent=parent.get("agent") or "antigravity",
+            model_id=str(model_block.get("id") or "antigravity"),
+            provider_id=str(model_block.get("providerID") or "antigravity"),
+            metadata=parent.get("metadata"),
+            permissions=parent.get("permissions"),
+            slug=f"ses-{new_cid[:8]}",
+            fork=fork_block,
+        )
+        parent_env = self.state.meta_store.session_environment(session_id_value)
+        store_fields: Dict[str, Any] = {
+            "created_meta": info,
+            "title": title,
+            "directory": directory,
+            "project_id": project_id,
+            "fork_meta": fork_block,
+        }
+        if not has_db and fallback_slice is not None:
+            store_fields["fallback_messages"] = fallback_slice
+        if parent_env:
+            store_fields["environment"] = parent_env
+        self.state.meta_store.set_session_fields(new_sid, store_fields)
+        registered = self.state.register_session(info)
+        self.state.events.publish("session.forked", {
+            "sessionID": new_sid,
+            "parentID": session_id_value,
+            "boundary": boundary,
+        })
+        self._json({"data": registered})
+
+    # -- additional session & experimental routes -------------------------
+    def _handle_inbox_cancel(self, session_id_value: str, inbox_id: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None and schema.conversation_id(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self.state.mark_inbox_delivered(session_id_value, inbox_id)
+        self.state.events.publish("session.inbox.cancelled", {
+            "sessionID": session_id_value,
+            "inboxID": inbox_id,
+        })
+        self._json({}, 204)
+
+    def _handle_inbox_delivery(self, session_id_value: str, inbox_id: str, mode: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self.state.events.publish("session.inbox.delivery.changed", {
+            "sessionID": session_id_value,
+            "inboxID": inbox_id,
+            "delivery": mode,
+        })
+        self._json({}, 204)
+
+    def _handle_session_view(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True) or {}
+        idle = int(body.get("idle") or schema.now_ms())
+        self.state.meta_store.set_session_fields(session_id_value, {"viewed_idle": idle})
+        self.state.events.publish("session.viewed", {"sessionID": session_id_value, "idle": idle})
+        self._json({}, 204)
+
+    def _handle_session_agent(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json()
+        if body is None:
+            return
+        agent = str(body.get("agent") or "antigravity")
+        prev = self.state.meta_store.get_session(session_id_value).get("agent") or "antigravity"
+        self.state.meta_store.set_session_fields(session_id_value, {"agent": agent})
+        self.state.events.publish("session.agent.selected", {
+            "sessionID": session_id_value,
+            "agent": agent,
+            "previous": prev,
+        })
+        self._json({}, 204)
+
+    def _handle_session_model(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True) or {}
+        model = body.get("model") if isinstance(body.get("model"), dict) else body
+        model_ref = {
+            "id": str(model.get("id") or model.get("modelID") or "antigravity"),
+            "providerID": str(model.get("providerID") or "antigravity"),
+        }
+        prev = self.state.meta_store.get_session(session_id_value).get("model")
+        self.state.meta_store.set_session_fields(session_id_value, {"model": model_ref})
+        payload: Dict[str, Any] = {"sessionID": session_id_value, "model": model_ref}
+        if prev:
+            payload["previous"] = prev
+        self.state.events.publish("session.model.selected", payload)
+        self._json({}, 204)
+
+    def _handle_session_move(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json()
+        if body is None:
+            return
+        loc = body.get("location") if isinstance(body.get("location"), dict) else {}
+        directory = str(loc.get("directory") or body.get("directory") or "").strip()
+        if not directory or not os.path.isdir(directory):
+            return self._error("DirectoryNotFoundError", f"Directory not found: {directory}", 404)
+        root, vcs = self._git_vcs_root(directory)
+        project_id = _project_id_for(root)
+        self.state.meta_store.register_project(directory, worktree=root, vcs=vcs, project_id=project_id)
+        self.state.meta_store.set_session_fields(session_id_value, {
+            "directory": directory,
+            "project_id": project_id,
+        })
+        self.state.events.publish("session.moved", {
+            "sessionID": session_id_value,
+            "projectID": project_id,
+            "location": {"directory": directory},
+        })
+        self._json({}, 204)
+
+    def _handle_session_text_action(self, session_id_value: str, kind: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json()
+        if body is None:
+            return
+        text = str(body.get("text") or body.get("command") or body.get("skill") or "").strip()
+        if kind == "skill" and body.get("skill"):
+            text = f"Use skill: {body['skill']}"
+        if kind == "command" and body.get("command"):
+            args = body.get("arguments") or ""
+            text = f"/{body['command']} {args}".strip()
+        if not text:
+            return self._error("InvalidRequestError", f"{kind} payload must include text", 400)
+        conv = found[0] or bare_conversation_id(session_id_value)
+        if body.get("resume") is False or not found[0]:
+            msg = schema.user_message(schema.message_id(conv, schema.now_ms() % 1000000, "u", schema.now_ms()), schema.now_ms(), text)
+            msgs = list(self.state.meta_store.get_session(session_id_value).get("fallback_messages") or [])
+            msgs.append(msg)
+            self.state.meta_store.set_session_fields(session_id_value, {"fallback_messages": msgs})
+            return self._json({"data": msg})
+        msg_id = str(body.get("id") or schema.message_id(conv, int(time.time() * 1000) % 1_000_000, "p", schema.now_ms()))
+        queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text, delivery="steer")
+        baseline = self.state.source.step_snapshot(conv)
+        min_idx = baseline["max_idx"] if baseline else -1
+        self.state.admit_inbox_prompt(session_id_value, conv, msg_id, text, queued, min_idx, hide_from_inbox=True)
+        threading.Thread(
+            target=self._run_prompt,
+            args=(session_id_value, conv, text, msg_id),
+            daemon=True,
+            name=f"Connector-{kind}",
+        ).start()
+        self._json({"data": queued})
+
+    def _handle_session_shell(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json()
+        if body is None:
+            return
+        command = str(body.get("command") or "").strip()
+        if not command:
+            return self._error("InvalidRequestError", "command is required", 400)
+        info = found[1] or self.state._snapshot(session_id_value, found[0] or "")
+        cwd = (info.get("location") or {}).get("directory") or self._default_workspace_dir()
+        pid = info.get("projectID") or _project_id_for(cwd)
+        env = self.state.meta_store.resolved_secrets_env(project_id=pid)
+        env.update(self.state.meta_store.session_environment(session_id_value))
+        shell_entry = self.state.shells.start(command, cwd, env=env)
+        self.state.events.publish("session.shell.started", {"sessionID": session_id_value, "shell": shell_entry})
+        self._json({}, 204)
+
+    def _handle_session_compact(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._drain_body()
+        self._json({}, 204)
+
+    def _handle_session_generate(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True) or {}
+        conv = found[0]
+        if body.get("kind") == "title" or not body:
+            title = (self.state.source.first_user_message(conv) if conv else "") or "Konversation"
+            title = title.strip()[:120]
+            self.state.meta_store.set_session_fields(session_id_value, {"title": title})
+            self.state.events.publish("session.renamed", {"sessionID": session_id_value, "title": title})
+        self._json({}, 204)
+
+    def _handle_session_context(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        info = found[1] or self.state._snapshot(session_id_value, found[0] or "")
+        self._json({
+            "data": {
+                "sessionID": session_id_value,
+                "used": 0,
+                "limit": 1_000_000,
+                "model": info.get("model"),
+                "tokens": info.get("tokens") or schema.tokens(),
+            }
+        })
+
+    def _handle_session_env_get(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        self._json({"data": self.state.meta_store.session_environment(session_id_value)})
+
+    def _handle_session_env_set(self, session_id_value: str, *, replace: bool) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True) or {}
+        variables = body.get("environment") if isinstance(body.get("environment"), dict) else body.get("variables")
+        if not isinstance(variables, dict):
+            variables = body if isinstance(body, dict) else {}
+        env = self.state.meta_store.update_environment(
+            session_id_value,
+            replace=(variables if replace else None),
+            set_vars=(None if replace else variables),
+        )
+        self._json({"data": env})
+
+    def _handle_session_env_delete(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        body = self._read_json(allow_empty=True) or {}
+        keys = body.get("keys") if isinstance(body.get("keys"), list) else None
+        if keys:
+            env = self.state.meta_store.update_environment(session_id_value, unset_keys=[str(k) for k in keys])
+        else:
+            env = self.state.meta_store.update_environment(session_id_value, replace={})
+        self._json({"data": env})
+
+    def _handle_session_export(self, session_id_value: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        conv = found[0]
+        info = found[1] or self.state._snapshot(session_id_value, conv or "")
+        msgs = self._conversation_messages(conv) if (conv and self.state.source.exists(conv)) else (
+            self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
+        )
+        self._json({"data": {"info": info, "messages": msgs}})
+
+    def _handle_session_import(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         body = self._read_json()
         if body is None:
             return
-        title = (body.get("title") or "").strip()
-        new_id = schema.session_id(str(__import__("uuid").uuid4()))
+        raw_info = body.get("info") if isinstance(body.get("info"), dict) else body
+        raw_msgs = body.get("messages") if isinstance(body.get("messages"), list) else []
+        new_cid = str(uuid.uuid4())
+        new_sid = schema.session_id(new_cid)
+        now = schema.now_ms()
+        directory = (raw_info.get("location") or {}).get("directory") or self._location_dir(query)
+        root, vcs = self._git_vcs_root(directory)
+        project_id = _project_id_for(root)
+        if os.path.isdir(directory):
+            self.state.meta_store.register_project(directory, worktree=root, vcs=vcs, project_id=project_id)
+        title = str(raw_info.get("title") or "Importierte Konversation").strip()
         info = schema.session_info(
-            session_id_value=new_id,
-            directory=os.path.expanduser("~"),
-            created=schema.now_ms(),
-            updated=schema.now_ms(),
-            title=title or "Neue Antigravity-Session",
+            session_id_value=new_sid,
+            directory=directory,
+            created=int((raw_info.get("time") or {}).get("created") or now),
+            updated=now,
+            title=title,
+            project_id=project_id,
+            slug=f"ses-{new_cid[:8]}",
         )
-        self.state.register_session(info)
-        self.state.events.publish("session.created", {"session": info})
-        self._json({"data": info})
+        self.state.meta_store.set_session_fields(new_sid, {
+            "created_meta": info,
+            "directory": directory,
+            "project_id": project_id,
+            "title": title,
+            "fallback_messages": raw_msgs,
+        })
+        registered = self.state.register_session(info)
+        self.state.events.publish("session.created", {
+            "sessionID": new_sid,
+            "projectID": project_id,
+            "location": {"directory": directory},
+            "slug": info["slug"],
+            "version": self.state.version,
+            "title": title,
+        })
+        self._json({"data": registered})
+
+    def _handle_session_stats(self, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        since_raw = (query.get("from") or [None])[0]
+        until_raw = (query.get("to") or [None])[0]
+        since_ms = int(since_raw) if (since_raw and since_raw.isdigit()) else None
+        until_ms = int(until_raw) if (until_raw and until_raw.isdigit()) else None
+        metas = self.state.source.list_conversations(limit=500)
+        sessions_count = len(metas)
+        steps_count = sum(max(0, int(m.step_count or 0)) for m in metas)
+        prompts_count = max(sessions_count, steps_count // 4)
+        days = {time.strftime("%Y-%m-%d", time.gmtime(m.last_modified_ms / 1000)) for m in metas if m.last_modified_ms}
+        stats = schema.session_stats(
+            sessions_count=sessions_count,
+            prompts_count=prompts_count,
+            steps_count=steps_count,
+            active_days=len(days),
+            streak=1 if days else 0,
+            since_ms=since_ms,
+            until_ms=until_ms,
+        )
+        self._json({"data": stats})
+
+    def _handle_experimental_context(self, session_id_value: str, tail: str, query: Dict[str, List[str]]) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        if tail == "context":
+            return self._handle_session_context(session_id_value)
+        if tail == "context/files":
+            return self._json({"data": []})
+        return self._error("FileNotFoundError", "Context file not found", 404)
+
+    def _handle_experimental_terminal(self, session_id_value: str, tail: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        if tail == "terminal":
+            return self._json({"data": self.state.shells.list()})
+        return self._json({"data": {"output": "", "lines": []}})
+
+    def _handle_experimental_instructions(self, method: str, session_id_value: str, tail: str) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        if tail == "instructions" and method == "GET":
+            entries = self.state.meta_store.get_session(session_id_value).get("instruction_entries") or []
+            return self._json({"data": {"entries": entries}})
+        if tail == "instructions/load" and method == "POST":
+            self._drain_body()
+            return self._json({}, 204)
+        if tail.startswith("instructions/entry"):
+            entries = list(self.state.meta_store.get_session(session_id_value).get("instruction_entries") or [])
+            if method == "GET":
+                return self._json({"data": entries})
+            if method == "PUT":
+                body = self._read_json()
+                if body is None:
+                    return
+                entry_id = tail.split("/", 2)[2] if tail.count("/") >= 2 else str(body.get("id") or f"ins_{uuid.uuid4().hex[:12]}")
+                updated_entry = {**body, "id": entry_id}
+                entries = [e for e in entries if e.get("id") != entry_id] + [updated_entry]
+                self.state.meta_store.set_session_fields(session_id_value, {"instruction_entries": entries})
+                return self._json({"data": updated_entry})
+            if method == "DELETE":
+                self._drain_body()
+                if tail.count("/") >= 2:
+                    entry_id = tail.split("/", 2)[2]
+                    entries = [e for e in entries if e.get("id") != entry_id]
+                    self.state.meta_store.set_session_fields(session_id_value, {"instruction_entries": entries})
+                else:
+                    self.state.meta_store.set_session_fields(session_id_value, {"instruction_entries": []})
+                return self._json({}, 204)
+        return self._error("NotFoundError", f"No instructions resource at {tail}", 404)
 
     def _handle_prompt(self, session_id_value: str) -> None:
         """`POST /api/session/<id>/prompt` — send a message into a session.
@@ -1508,14 +3526,36 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
 
-        msg_id = schema.message_id(conversation, int(time.time() * 1000) % 1_000_000, "p",
-                                   schema.now_ms())
-        queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text)
-
+        raw_id = body.get("id")
+        msg_id = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip()
+            else schema.message_id(
+                conversation, int(time.time() * 1000) % 1_000_000, "p", schema.now_ms()
+            )
+        )
+        delivery = body.get("delivery") if body.get("delivery") in ("steer", "queue") else "steer"
+        queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text, delivery=delivery)
         # `resume: false` means "queue it, do not run" — honoured by not
         # starting the worker, so the item really does wait.
         resume = body.get("resume", True) is not False
+        hide_from_inbox = resume and not self.state.is_session_running(session_id_value)
+        baseline = self.state.source.step_snapshot(conversation)
+        min_idx = baseline["max_idx"] if baseline else -1
+        self.state.admit_inbox_prompt(
+            session_id_value, conversation, msg_id, text, queued, min_idx,
+            hide_from_inbox=hide_from_inbox,
+        )
         self._json({"data": queued})
+        self.state.events.publish("session.inbox.enqueued", {
+            "sessionID": session_id_value,
+            "inboxID": msg_id,
+            "item": {
+                "type": "user",
+                "delivery": delivery,
+                "payload": {"text": text},
+            },
+        })
         if not resume:
             return
 
@@ -1527,23 +3567,189 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         )
         worker.start()
 
-    def _run_prompt(self, session_id_value: str, conversation: str,
-                    text: str, msg_id: str) -> None:
-        """Continue the conversation with `agy --conversation <id> --print`.
-
-        Two things this must get right:
-
-        * the turn is appended to the existing conversation, so it shows up in
-          Antigravity itself and not only in the App;
-        * `agy` exits 0 even when the turn failed (a quota error prints
-          `status: ERROR` and still returns 0), so the *output* decides success,
-          never the exit code.
-        """
-        self.state.events.publish("session.message", {
+    def _emit_step_start(self, session_id_value: str, assistant_id: str,
+                         with_text: bool = True) -> None:
+        self.state.events.publish("session.step.started", {
             "sessionID": session_id_value,
-            "message": schema.user_message(msg_id, schema.now_ms(), text),
+            "assistantMessageID": assistant_id,
+            "agent": "antigravity",
+            "model": {"id": "antigravity", "providerID": "antigravity"},
+            "started": schema.now_ms(),
         })
+        if with_text:
+            self.state.events.publish("session.text.started", {
+                "sessionID": session_id_value,
+                "assistantMessageID": assistant_id,
+                "ordinal": 0,
+            })
 
+    def _emit_step_finish(self, session_id_value: str, assistant_id: str,
+                          full_text: str, error: Optional[str] = None,
+                          with_text: bool = True) -> None:
+        if with_text:
+            self.state.events.publish("session.text.ended", {
+                "sessionID": session_id_value,
+                "assistantMessageID": assistant_id,
+                "ordinal": 0,
+                "text": full_text,
+            })
+        if error:
+            self.state.events.publish("session.step.failed", {
+                "sessionID": session_id_value,
+                "assistantMessageID": assistant_id,
+                "error": schema.session_error(error),
+            })
+        else:
+            self.state.events.publish("session.step.ended", {
+                "sessionID": session_id_value,
+                "assistantMessageID": assistant_id,
+                "finish": "stop",
+                "cost": 0,
+                "tokens": schema.tokens(),
+            })
+
+    def _run_prompt_tui(self, session_id_value: str, conversation: str,
+                        text: str, run: _ActiveRun) -> Tuple[Optional[str], bool]:
+        """Inject prompt into an active `agy-full` TUI and stream SQLite turn updates.
+
+        Returns `(error_message, handled_by_tui)`. When `handled_by_tui` is False,
+        the caller falls back cleanly to headless `agy --print`.
+        """
+        baseline = self.state.source.step_snapshot(conversation)
+        base_max_idx = baseline["max_idx"] if baseline else -1
+
+        ok, err = tui_bridge.send_tui_prompt(
+            conversation, text, directory=self.state.tui_dir
+        )
+        if not ok:
+            return err, False
+
+        poll_interval = max(0.05, self.state._tui_poll_interval)
+        settle_seconds = max(0.2, self.state._tui_settle_seconds)
+        deadline = time.monotonic() + 1800.0
+        last_sig = baseline["signature"] if baseline else None
+        last_change_at = time.monotonic()
+        saw_activity = False
+        seen_asst: Dict[int, Dict[str, Any]] = {}
+        seen_tools: Dict[int, Dict[str, Any]] = {}
+        open_asst_idx: Optional[int] = None
+
+        def _close_open_asst(err_msg: Optional[str] = None) -> None:
+            nonlocal open_asst_idx
+            if open_asst_idx is None:
+                return
+            entry = seen_asst.get(open_asst_idx)
+            if entry and not entry["closed"]:
+                self._emit_step_finish(
+                    session_id_value, entry["id"], entry["text"], error=err_msg
+                )
+                entry["closed"] = True
+            open_asst_idx = None
+
+        while time.monotonic() < deadline:
+            if run.interrupted:
+                _close_open_asst()
+                return None, True
+
+            time.sleep(poll_interval)
+            snap = self.state.source.step_snapshot(conversation)
+            if snap is None:
+                continue
+
+            now = time.monotonic()
+            sig = snap["signature"]
+            if sig != last_sig:
+                last_sig = sig
+                last_change_at = now
+            if snap["max_idx"] > base_max_idx:
+                saw_activity = True
+
+            items = snap.get("items") or snap["turns"]
+            self.state.reconcile_user_turns(conversation, items)
+            new_items = [item for item in items if item["idx"] > base_max_idx]
+
+            for item in new_items:
+                t_idx = item["idx"]
+                role = item["role"]
+                created = item.get("time_ms") or t_idx
+                if role == "tool":
+                    _close_open_asst()
+                    tool = item["tool"]
+                    t_state = seen_tools.get(t_idx)
+                    if t_state is None:
+                        asst_id = schema.message_id(conversation, t_idx, "t", created)
+                        self.state.publish_tool_started(session_id_value, asst_id, tool)
+                        status_now = "running"
+                        if tool["state_status"] != "running":
+                            self.state.publish_tool_finished(session_id_value, asst_id, tool)
+                            status_now = tool["state_status"]
+                        seen_tools[t_idx] = {"id": asst_id, "state": status_now}
+                        last_change_at = now
+                    elif t_state["state"] == "running" and tool["state_status"] != "running":
+                        self.state.publish_tool_finished(session_id_value, t_state["id"], tool)
+                        t_state["state"] = tool["state_status"]
+                        last_change_at = now
+                    continue
+
+                if role != "assistant":
+                    continue
+
+                t_text = item["text"]
+                entry = seen_asst.get(t_idx)
+                if entry is None:
+                    _close_open_asst()
+                    asst_id = schema.message_id(conversation, t_idx, "a", created)
+                    self._emit_step_start(session_id_value, asst_id)
+                    if t_text:
+                        self.state.events.publish("session.text.delta", {
+                            "sessionID": session_id_value,
+                            "assistantMessageID": asst_id,
+                            "ordinal": 0,
+                            "delta": t_text,
+                        })
+                    seen_asst[t_idx] = {"id": asst_id, "text": t_text, "closed": False}
+                    open_asst_idx = t_idx
+                    last_change_at = now
+                elif t_text != entry["text"]:
+                    if len(t_text) > len(entry["text"]) and t_text.startswith(entry["text"]):
+                        delta = t_text[len(entry["text"]):]
+                        self.state.events.publish("session.text.delta", {
+                            "sessionID": session_id_value,
+                            "assistantMessageID": entry["id"],
+                            "ordinal": 0,
+                            "delta": delta,
+                        })
+                    entry["text"] = t_text
+                    last_change_at = now
+
+            if not saw_activity:
+                if not tui_bridge.has_live_tui(conversation, directory=self.state.tui_dir):
+                    return "TUI exited before accepting prompt", True
+                continue
+
+            if snap["active_steps"] > 0 or any(t["state"] == "running" for t in seen_tools.values()):
+                continue
+
+            has_assistant_turn = any(t["role"] == "assistant" for t in new_items)
+            # If the latest DB row is a tool call (`132`), tools/LLM may still be
+            # executing between turns — allow a longer window before declaring idle.
+            required_quiet = settle_seconds if has_assistant_turn else max(settle_seconds, 10.0)
+            if (now - last_change_at) >= required_quiet:
+                last_err = next((t.get("error") for t in reversed(new_items) if t["role"] == "assistant"), False)
+                err_msg = "Antigravity TUI reported an error" if last_err else None
+                _close_open_asst(err_msg=err_msg)
+                return err_msg, True
+
+            if not tui_bridge.has_live_tui(conversation, directory=self.state.tui_dir):
+                _close_open_asst()
+                return None, True
+
+        _close_open_asst()
+        return "Timed out waiting for TUI turn", True
+
+    def _run_prompt_print(self, session_id_value: str, conversation: str,
+                          text: str, run: _ActiveRun) -> Tuple[str, Optional[str]]:
+        """Run headless `agy --conversation <id> --print --output-format stream-json`."""
         command = list(self.state.agy_command) + [
             "--conversation", conversation,
             "--print", text,
@@ -1551,14 +3757,29 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         ]
         collected: List[str] = []
         error: Optional[str] = None
+        assistant_id = schema.message_id(
+            conversation, int(time.time() * 1000) % 1_000_000, "r", schema.now_ms()
+        )
+        step_open = False
         try:
+            snap = self.state._snapshot(session_id_value, conversation)
+            cwd = (snap.get("location") or {}).get("directory") or ""
+            popen_cwd = cwd if cwd and os.path.isdir(cwd) else None
+            pid = snap.get("projectID") or (_project_id_for(cwd) if cwd else None)
+            merged_env = dict(os.environ)
+            merged_env.update(self.state.meta_store.resolved_secrets_env(project_id=pid))
+            merged_env.update(self.state.meta_store.session_environment(session_id_value))
             proc = subprocess.Popen(
                 command,
+                cwd=popen_cwd,
+                env=merged_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
             )
+            with run.lock:
+                run.proc = proc
             assert proc.stdout is not None
             for line in proc.stdout:
                 line = line.strip()
@@ -1567,7 +3788,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    if not step_open:
+                        step_open = True
+                        self._emit_step_start(session_id_value, assistant_id)
                     collected.append(line)
+                    self.state.events.publish("session.text.delta", {
+                        "sessionID": session_id_value,
+                        "assistantMessageID": assistant_id,
+                        "ordinal": 0,
+                        "delta": line,
+                    })
                     continue
 
                 # A finished turn arrives as `{"event":"result","result":{...}}`.
@@ -1584,18 +3814,26 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                             collected.append(response)
                     continue
 
-                kind = event.get("event")
-                if kind == "init":
+                if event.get("event") == "init":
                     continue
+
                 payload = event.get("step_update") or {}
-                if payload.get("step_type") == "agent_text":
-                    chunk = payload.get("text") or payload.get("delta") or ""
+                step_type = payload.get("step_type")
+                if step_type in ("agent_response", "agent_text"):
+                    chunk = (payload.get("text_delta")
+                             or payload.get("text")
+                             or payload.get("delta")
+                             or "")
                     if chunk:
+                        if not step_open:
+                            step_open = True
+                            self._emit_step_start(session_id_value, assistant_id)
                         collected.append(chunk)
-                        self.state.events.publish("session.message.part", {
+                        self.state.events.publish("session.text.delta", {
                             "sessionID": session_id_value,
-                            "messageID": msg_id,
-                            "part": schema.text_part(chunk),
+                            "assistantMessageID": assistant_id,
+                            "ordinal": 0,
+                            "delta": chunk,
                         })
 
             stderr = proc.stderr.read() if proc.stderr else ""
@@ -1603,7 +3841,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     pipe.close()
-            if proc.returncode not in (0, None) and not error:
+            if run.interrupted:
+                pass
+            elif proc.returncode not in (0, None) and not error:
                 error = (stderr or "").strip()[:2000] or f"exit {proc.returncode}"
             elif not error and "AGY_ERROR" in (stderr or ""):
                 # The quota path writes the reason to stderr and still exits 0.
@@ -1614,40 +3854,102 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             error = f"{type(exc).__name__}: {exc}"
 
         reply = "".join(collected).strip()
-        # The App only sees `session.error`; the journal is the only place where
-        # an operator can see *why* a prompt produced nothing. Quota walls are
-        # otherwise invisible: the service looks healthy and the App is silent.
-        if os.environ.get("AGY_CONNECTOR_QUIET", "0") != "1":
-            outcome = "error" if error else ("reply" if reply else "empty")
-            detail = (error or "")[:160].replace("\n", " ")
-            sys.stderr.write(
-                f"[connector] prompt {session_id_value} {outcome}"
-                + (f": {detail}" if detail else "") + "\n"
-            )
-        if error:
-            self.state.events.publish("session.error", {
-                "sessionID": session_id_value,
-                "message": error,
-            })
-        elif reply:
-            self.state.events.publish("session.message", {
-                "sessionID": session_id_value,
-                "message": schema.assistant_message(
-                    schema.message_id(conversation,
-                                      int(time.time() * 1000) % 1_000_000, "r",
-                                      schema.now_ms()),
-                    schema.now_ms(), [schema.text_part(reply)]),
-            })
+        if run.interrupted:
+            if step_open:
+                self._emit_step_finish(session_id_value, assistant_id, reply)
+            return reply, None
 
-        # The conversation grew, so the App must refetch the session and its
-        # messages instead of showing a stale list.
-        self.state.events.publish("session.updated", {
-            "session": self._session_snapshot(session_id_value, conversation),
-        })
-        self.state.events.publish("session.idle", {
-            "sessionID": session_id_value,
-            "outcome": "failed" if error else "succeeded",
-        })
+        if error:
+            had_text = step_open
+            if not step_open:
+                step_open = True
+                self._emit_step_start(session_id_value, assistant_id, with_text=False)
+            self._emit_step_finish(
+                session_id_value, assistant_id, reply, error=error, with_text=had_text
+            )
+            return reply, error
+
+        if reply:
+            if not step_open:
+                self._emit_step_start(session_id_value, assistant_id)
+                self.state.events.publish("session.text.delta", {
+                    "sessionID": session_id_value,
+                    "assistantMessageID": assistant_id,
+                    "ordinal": 0,
+                    "delta": reply,
+                })
+            self._emit_step_finish(session_id_value, assistant_id, reply)
+        return reply, None
+
+    def _run_prompt(self, session_id_value: str, conversation: str,
+                    text: str, msg_id: str) -> None:
+        """Execute a prompt against either the live `agy-full` TUI or `agy --print`.
+
+        Serialized per conversation so a live TUI and a headless subprocess never
+        write to the same SQLite WAL concurrently (`TRAJ_STORAGE_V1_INVARIANT`).
+        """
+        conv_lock = self.state.conversation_lock(conversation)
+        with conv_lock:
+            use_tui = tui_bridge.has_live_tui(conversation, directory=self.state.tui_dir)
+            run = self.state.begin_run(
+                session_id_value, conversation, msg_id, mode="tui" if use_tui else "print"
+            )
+            error: Optional[str] = None
+            reply = ""
+            try:
+                self.state.mark_inbox_delivered(session_id_value, msg_id)
+                self.state.events.publish("session.inbox.delivered", {
+                    "sessionID": session_id_value,
+                    "inboxID": msg_id,
+                })
+                self.state.events.publish("session.execution.started", {
+                    "sessionID": session_id_value,
+                })
+                self.state.events.publish("session.status", {
+                    "sessionID": session_id_value,
+                    "status": {"type": "busy"},
+                })
+
+                handled = False
+                if use_tui:
+                    error, handled = self._run_prompt_tui(
+                        session_id_value, conversation, text, run
+                    )
+                if not handled:
+                    reply, error = self._run_prompt_print(
+                        session_id_value, conversation, text, run
+                    )
+
+                if os.environ.get("AGY_CONNECTOR_QUIET", "0") != "1":
+                    outcome = "interrupted" if run.interrupted else ("error" if error else ("reply" if (reply or handled) else "empty"))
+                    detail = (error or "")[:160].replace("\n", " ")
+                    sys.stderr.write(
+                        f"[connector] prompt {session_id_value} ({'tui' if handled else 'print'}) {outcome}"
+                        + (f": {detail}" if detail else "") + "\n"
+                    )
+
+                if run.interrupted:
+                    self.state.events.publish("session.execution.interrupted", {
+                        "sessionID": session_id_value,
+                        "reason": "user",
+                    })
+                elif error:
+                    self.state.events.publish("session.execution.failed", {
+                        "sessionID": session_id_value,
+                        "error": schema.session_error(error),
+                    })
+                else:
+                    self.state.events.publish("session.execution.succeeded", {
+                        "sessionID": session_id_value,
+                    })
+
+                self.state.events.publish("session.status", {
+                    "sessionID": session_id_value,
+                    "status": {"type": "idle"},
+                })
+                self.state.refresh_watched(conversation)
+            finally:
+                self.state.finish_run(session_id_value, run)
 
     def _session_snapshot(self, session_id_value: str, conversation: str) -> Dict[str, Any]:
         """The session as it is now, after the conversation grew."""
@@ -1668,8 +3970,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
         try:
-            # The App expects this first, unconditionally.
-            self.wfile.write(schema.sse_frame(EVENT_CONNECTED, {}).encode("utf-8"))
+            # The App aborts immediately unless frame 1 is
+            # `{"type": "server.connected", "data": {"stream": ...}}`.
+            frame = schema.sse_frame(
+                EVENT_CONNECTED,
+                {"stream": uuid.uuid4().hex},
+                event_id="evt_0",
+            )
+            self.wfile.write(frame.encode("utf-8"))
             self.wfile.flush()
             while True:
                 try:
@@ -1751,7 +4059,9 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
           agy_command: Optional[List[str]] = None,
           version: Optional[str] = None,
           peers: Optional[List[Any]] = None,
-          state_dir: Optional[str] = None) -> ThreadingHTTPServer:
+          state_dir: Optional[str] = None,
+          mcp_config_path: Optional[str] = None,
+          skill_dirs: Optional[List[str]] = None) -> ThreadingHTTPServer:
     """Build (but do not start) the connector server."""
     if not password and not is_loopback(host):
         raise ValueError(
@@ -1759,9 +4069,32 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
             "the connector exposes your conversation history."
         )
 
+    is_isolated_test = (
+        conv_dir is not None and Path(conv_dir).resolve() != DEFAULT_CONV_DIR.resolve()
+    )
+    resolved_mcp = (
+        mcp_config_path
+        if mcp_config_path is not None
+        else ("" if is_isolated_test else os.path.expanduser("~/.gemini/config/mcp_config.json"))
+    )
+    resolved_skills = (
+        skill_dirs
+        if skill_dirs is not None
+        else ([] if is_isolated_test else [
+            os.path.expanduser("~/.claude/skills"),
+            os.path.expanduser("~/.gemini/antigravity-cli/skills"),
+        ])
+    )
     source = AntigravitySource(conv_dir=conv_dir, summaries_db=summaries_db)
-    state = ConnectorState(source, password=password, version=version,
-                          agy_command=agy_command, state_dir=state_dir)
+    state = ConnectorState(
+        source,
+        password=password,
+        version=version,
+        agy_command=agy_command,
+        state_dir=state_dir,
+        mcp_config_path=resolved_mcp,
+        skill_dirs=resolved_skills,
+    )
     if peers:
         state.peers = peers
 

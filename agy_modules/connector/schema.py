@@ -147,17 +147,33 @@ def server_info(version: str, urls: List[str], tmp: str,
 def session_info(session_id_value: str, directory: str, created: int, updated: int,
                  title: Optional[str] = None, project_id: str = "antigravity",
                  agent: str = "antigravity", model_id: str = "antigravity",
+                 provider_id: str = "antigravity",
                  cost: float = 0.0, outcome: Optional[str] = None,
-                 parent_id: Optional[str] = None) -> Dict[str, Any]:
+                 parent_id: Optional[str] = None,
+                 archived: Optional[int] = None,
+                 viewed: Optional[int] = None,
+                 idle: Optional[int] = None,
+                 metadata: Optional[Dict[str, Any]] = None,
+                 permissions: Optional[Any] = None,
+                 slug: Optional[str] = None,
+                 revert: Optional[Dict[str, Any]] = None,
+                 fork: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Session.Info — required: id, projectID, cost, tokens, time, location."""
+    time_block: Dict[str, Any] = {"created": created, "updated": updated}
+    if archived is not None:
+        time_block["archived"] = archived
+    if viewed is not None:
+        time_block["viewed"] = viewed
+    if idle is not None:
+        time_block["idle"] = idle
     info: Dict[str, Any] = {
         "id": session_id_value,
         "projectID": project_id,
         "agent": agent,
-        "model": {"id": model_id, "providerID": "antigravity"},
+        "model": {"id": model_id, "providerID": provider_id},
         "cost": cost,
         "tokens": tokens(),
-        "time": {"created": created, "updated": updated},
+        "time": time_block,
         "location": {"directory": directory},
     }
     if title:
@@ -166,6 +182,16 @@ def session_info(session_id_value: str, directory: str, created: int, updated: i
         info["outcome"] = outcome
     if parent_id:
         info["parentID"] = parent_id
+    if metadata is not None:
+        info["metadata"] = metadata
+    if permissions is not None:
+        info["permissions"] = permissions
+    if slug:
+        info["slug"] = slug
+    if revert is not None:
+        info["revert"] = revert
+    if fork is not None:
+        info["fork"] = fork
     return info
 
 
@@ -207,6 +233,48 @@ def text_part(text: str) -> Dict[str, Any]:
 
 def reasoning_part(text: str) -> Dict[str, Any]:
     return {"type": "reasoning", "text": text}
+
+
+def tool_part(call_id: str, name: str, input_args: Dict[str, Any],
+              state_status: str, created: int,
+              output: str = "", error_message: str = "") -> Dict[str, Any]:
+    """Session.Message.Assistant.Tool — tool call & state for GET /message."""
+    if state_status == "error":
+        state: Dict[str, Any] = {
+            "status": "error",
+            "input": input_args,
+            "error": session_error(error_message or "Tool execution failed"),
+        }
+        if output:
+            state["content"] = [{"type": "text", "text": output}]
+        time_block: Dict[str, Any] = {
+            "created": created,
+            "ran": created,
+            "completed": created,
+        }
+    elif state_status == "running":
+        state = {
+            "status": "running",
+            "input": input_args,
+            "metadata": {},
+        }
+        time_block = {"created": created, "ran": created}
+    else:
+        state = {
+            "status": "completed",
+            "input": input_args,
+            "content": [{"type": "text", "text": output or "(ok)"}],
+            "metadata": {},
+        }
+        time_block = {"created": created, "ran": created, "completed": created}
+    return {
+        "type": "tool",
+        "id": call_id,
+        "name": name,
+        "executed": True,
+        "state": state,
+        "time": time_block,
+    }
 
 
 def idle_message(msg_id: str, created: int, outcome: str = "succeeded") -> Dict[str, Any]:
@@ -294,12 +362,7 @@ def agent_info(agent_id: str = "antigravity", name: Optional[str] = None,
 
 
 def active_sessions(session_ids: List[str]) -> Dict[str, Any]:
-    """`GET /api/session/active` — `{data: {<sessionID>: {type: 'running'}}}`.
-
-    An empty object is the correct answer here: it says no agent is running,
-    which is true — the connector does not host a live agent loop. Returning
-    400 made the App treat the server as broken.
-    """
+    """`GET /api/session/active` — `{data: {<sessionID>: {type: 'running'}}}`."""
     return {"data": {sid: {"type": "running"} for sid in session_ids}}
 
 
@@ -378,14 +441,106 @@ def revert_info(message_id: str) -> Dict[str, Any]:
     return {"messageID": message_id, "files": []}
 
 
-def sse_frame(event_type: str, data: Dict[str, Any],
-              event_id: Optional[str] = None) -> str:
-    """One server-sent event. `data` is JSON, `event` names the type."""
-    import json
+def session_error(message: str, error_type: str = "unknown") -> Dict[str, Any]:
+    """Session.StructuredError — `{type, message}` for step/execution failures."""
+    return {"type": error_type, "message": message}
 
-    lines = []
-    if event_id:
-        lines.append(f"id: {event_id}")
-    lines.append(f"event: {event_type}")
-    lines.append(f"data: {json.dumps(data, ensure_ascii=False)}")
-    return "\n".join(lines) + "\n\n"
+
+def sse_frame(event_type: str, data: Dict[str, Any],
+              event_id: Optional[str] = None,
+              created: Optional[int] = None) -> str:
+    """One server-sent event matching OpenCode's JSON `Event.Payload` envelope.
+
+    The OpenCode client parses only `data:` JSON lines and inspects
+    `{id, created, type, data}`; writing `event:` headers with raw `{}` data
+    caused the App to reject frame 1 (`server.connected`) and drop the stream.
+    """
+    envelope = {
+        "id": event_id or f"evt_{now_ms()}",
+        "created": now_ms() if created is None else created,
+        "type": event_type,
+        "data": data,
+    }
+    return f"data: {json.dumps(envelope, ensure_ascii=False)}\n\n"
+
+
+def provider_info(provider_id: str = "antigravity", name: str = "Antigravity",
+                  activation: str = "auto", package: str = "agy") -> Dict[str, Any]:
+    """Provider.Info — required: id, name, activation, package."""
+    return {
+        "id": provider_id,
+        "canonical": provider_id,
+        "name": name,
+        "activation": activation,
+        "package": package,
+    }
+
+
+def skill_info(skill_id: str, name: str, path: str, content: str,
+               description: Optional[str] = None) -> Dict[str, Any]:
+    """Skill.Info — `{id, name, description?, path, content}`."""
+    entry: Dict[str, Any] = {
+        "id": skill_id,
+        "name": name,
+        "path": path,
+        "content": content,
+    }
+    if description:
+        entry["description"] = description
+    return entry
+
+
+def shell_info(shell_id: str, command: str, cwd: str, status: str,
+               started: int, completed: Optional[int] = None,
+               exit_code: Optional[int] = None,
+               file: str = "", shell: str = "/bin/bash",
+               metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Shell.Info — status running|exited|timeout|killed."""
+    time_block: Dict[str, Any] = {"started": started}
+    if completed is not None:
+        time_block["completed"] = completed
+    info: Dict[str, Any] = {
+        "id": shell_id,
+        "status": status,
+        "command": command,
+        "cwd": cwd,
+        "shell": shell,
+        "file": file,
+        "metadata": metadata or {},
+        "time": time_block,
+    }
+    if exit_code is not None:
+        info["exitCode"] = exit_code
+    return info
+
+
+def session_stats(sessions_count: int, prompts_count: int, steps_count: int,
+                  active_days: int = 0, streak: int = 0,
+                  since_ms: Optional[int] = None, until_ms: Optional[int] = None,
+                  activity: Optional[List[Dict[str, Any]]] = None,
+                  models: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """SessionStats.Info — aggregate usage statistics across sessions."""
+    now = now_ms()
+    return {
+        "range": {
+            "from": since_ms if since_ms is not None else 0,
+            "to": until_ms if until_ms is not None else now,
+        },
+        "sessions": sessions_count,
+        "subagents": 0,
+        "prompts": prompts_count,
+        "steps": steps_count,
+        "tokens": {
+            "total": 0,
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache": {"read": 0, "write": 0},
+        },
+        "cost": 0.0,
+        "tools": {"mode": "summary", "totals": {}},
+        "activeDays": active_days,
+        "streak": streak,
+        "activity": activity or [],
+        "models": models or [],
+    }

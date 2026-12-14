@@ -16,7 +16,7 @@ import urllib.request
 from base64 import b64encode
 from urllib.parse import quote
 
-from agy_modules.connector import schema
+from agy_modules.connector import schema, tui_bridge
 from agy_modules.connector.dialogue import score_turn, query_peer
 from agy_modules.connector.lan import Peer, PeerRegistry
 from agy_modules.connector.server import ConnectorState, serve
@@ -130,10 +130,15 @@ class TestSchema(unittest.TestCase):
         self.assertEqual(idle["outcome"], "failed")
 
     def test_sse_frame_names_the_event(self):
-        frame = schema.sse_frame("server.connected", {}, "evt_1")
-        self.assertIn("event: server.connected", frame)
-        self.assertIn("id: evt_1", frame)
+        frame = schema.sse_frame("server.connected", {"stream": "abc"}, "evt_1")
+        self.assertTrue(frame.startswith("data: "))
+        self.assertNotIn("\nevent:", frame)
         self.assertTrue(frame.endswith("\n\n"))
+        payload = json.loads(frame[len("data: "):].strip())
+        self.assertEqual(payload["id"], "evt_1")
+        self.assertEqual(payload["type"], "server.connected")
+        self.assertEqual(payload["data"], {"stream": "abc"})
+        self.assertIsInstance(payload["created"], int)
 
 
 class TestProtobufExtraction(unittest.TestCase):
@@ -1226,11 +1231,10 @@ class TestPromptResultParsing(unittest.TestCase):
             '"error":"Individual quota reached.","response":""}}',
         ], exit_code=3)
         kinds = [kind for kind, _ in events]
-        self.assertIn("session.error", kinds)
-        error = next(data for kind, data in events if kind == "session.error")
-        self.assertIn("quota", error["message"])
-        idle = next(data for kind, data in events if kind == "session.idle")
-        self.assertEqual(idle["outcome"], "failed")
+        self.assertIn("session.step.failed", kinds)
+        self.assertIn("session.execution.failed", kinds)
+        error = next(data for kind, data in events if kind == "session.execution.failed")
+        self.assertIn("quota", error["error"]["message"])
 
     def test_error_result_with_exit_zero_still_fails(self):
         """The exit code is not a signal: a quota wall exits 0 sometimes."""
@@ -1238,25 +1242,46 @@ class TestPromptResultParsing(unittest.TestCase):
             '{"event":"result","result":{"status":"ERROR",'
             '"error":"RESOURCE_EXHAUSTED","response":""}}',
         ], exit_code=0)
-        idle = next(data for kind, data in events if kind == "session.idle")
-        self.assertEqual(idle["outcome"], "failed")
+        kinds = [kind for kind, _ in events]
+        self.assertIn("session.execution.failed", kinds)
+        self.assertNotIn("session.execution.succeeded", kinds)
 
     def test_success_result_becomes_an_assistant_message(self):
         events = self._run_with([
             '{"event":"result","result":{"status":"SUCCESS",'
             '"response":"Fertig."}}',
         ], exit_code=0)
-        idle = next(data for kind, data in events if kind == "session.idle")
-        self.assertEqual(idle["outcome"], "succeeded")
-        reply = next(data for kind, data in events if kind == "session.message"
-                     and data.get("message", {}).get("type") == "assistant")
-        self.assertEqual(reply["message"]["content"][0]["text"], "Fertig.")
+        kinds = [kind for kind, _ in events]
+        self.assertIn("session.step.started", kinds)
+        self.assertIn("session.text.ended", kinds)
+        self.assertIn("session.step.ended", kinds)
+        self.assertIn("session.execution.succeeded", kinds)
+        ended = next(data for kind, data in events if kind == "session.text.ended")
+        self.assertEqual(ended["text"], "Fertig.")
+
+    def test_agent_response_text_delta_streams_incrementally(self):
+        events = self._run_with([
+            '{"event":"init","init":{}}',
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE",'
+            '"step_type":"agent_response","text_delta":"Hallo "}}',
+            '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE",'
+            '"step_type":"agent_response","text_delta":"Welt"}}',
+            '{"event":"result","result":{"status":"SUCCESS","response":"Hallo Welt"}}',
+        ], exit_code=0)
+        deltas = [data["delta"] for kind, data in events if kind == "session.text.delta"]
+        self.assertEqual(deltas, ["Hallo ", "Welt"])
+        ended = next(data for kind, data in events if kind == "session.text.ended")
+        self.assertEqual(ended["text"], "Hallo Welt")
+        self.assertIn("session.execution.succeeded", [kind for kind, _ in events])
 
     def test_the_conversation_is_updated_so_the_app_refetches(self):
         events = self._run_with([
             '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}',
         ])
-        self.assertIn("session.updated", [kind for kind, _ in events])
+        kinds = [kind for kind, _ in events]
+        self.assertIn("session.execution.succeeded", kinds)
+        idle_status = [data for kind, data in events if kind == "session.status"][-1]
+        self.assertEqual(idle_status["status"]["type"], "idle")
 
 
 class TestLoopbackGuard(unittest.TestCase):
@@ -1539,12 +1564,12 @@ class TestRevertIsVisible(unittest.TestCase):
                          f"abandoned reply still served: {texts}")
 
     def test_watcher_notices_the_rewrite(self):
-        """The App learns about a revert without being reopened."""
+        """The App learns about a revert via `session.revert.committed`."""
         state = self.server.connector_state
         # Interval before the loop starts: the loop reads it once per tick.
-        state._watch_interval = 0.1
+        state._watch_interval = 0.05
         state.watch_quietly(CID)
-        channel = state.events.subscribe(["session.updated"])
+        channel = state.events.subscribe(["session.revert.committed"])
         state.start_watcher()
         try:
             con = sqlite3.connect(self.path)
@@ -1560,7 +1585,1174 @@ class TestRevertIsVisible(unittest.TestCase):
             frame = channel.get(timeout=10)
         finally:
             state.events.unsubscribe(channel)
-        self.assertIn("session.updated", frame)
+        payload = json.loads(frame[len("data: "):].strip())
+        self.assertEqual(payload["type"], "session.revert.committed")
+        self.assertEqual(payload["data"]["sessionID"], f"ses_{CID}")
+        self.assertTrue(payload["data"]["to"])
+
+    def test_watcher_emits_live_events_for_external_appended_turns(self):
+        state = self.server.connector_state
+        state._watch_interval = 0.05
+        state.watch_quietly(CID)
+        channel = state.events.subscribe(["session.*"])
+        state.start_watcher()
+        try:
+            con = sqlite3.connect(self.path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, ?, 3, ?, ?)",
+                (2, 14, _pb_string(1, "Zweite Frage"),
+                 _pb_timestamp(self.T0 // 1000 + 120)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, ?, 3, ?, ?)",
+                (3, 15, _pb_string(1, "Zweite Antwort"),
+                 _pb_timestamp(self.T0 // 1000 + 121)),
+            )
+            con.commit()
+            con.close()
+            received = []
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                frame = channel.get(timeout=5)
+                evt = json.loads(frame[len("data: "):].strip())
+                received.append(evt["type"])
+                if evt["type"] == "session.execution.succeeded":
+                    break
+        finally:
+            state.events.unsubscribe(channel)
+        self.assertIn("session.inbox.enqueued", received)
+        self.assertIn("session.text.ended", received)
+        self.assertIn("session.execution.succeeded", received)
+
+
+class TestLiveSseAndWaitAndTuiBridge(unittest.TestCase):
+    T0 = 1_797_000_000_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.tui_dir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, f"{CID}.db")
+        _steps_db(self.db_path, [
+            (0, 14, _pb_string(1, "Start"), _pb_timestamp(self.T0 // 1000)),
+            (1, 15, _pb_string(1, "Bereit"), _pb_timestamp(self.T0 // 1000 + 1)),
+        ])
+        self.fake = os.path.join(self.tmp.name, "fake-agy")
+        with open(self.fake, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "time.sleep(0.35)\n"
+                "print('{\"event\":\"init\",\"init\":{}}', flush=True)\n"
+                "print('{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,"
+                "\"state\":\"ACTIVE\",\"step_type\":\"agent_response\","
+                "\"text_delta\":\"Läuft!\"}}', flush=True)\n"
+                "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+                "\"response\":\"Läuft!\"}}', flush=True)\n"
+            )
+        os.chmod(self.fake, 0o755)
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.tmp.name,
+            state_dir=self.state.name, agy_command=[self.fake],
+        )
+        self.server.connector_state.tui_dir = self.tui_dir.name
+        self.server.connector_state._tui_poll_interval = 0.05
+        self.server.connector_state._tui_settle_seconds = 0.2
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.05}, daemon=True).start()
+        time.sleep(0.1)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+        self.tui_dir.cleanup()
+
+    def _auth(self):
+        return "Basic " + b64encode(b"opencode:pw").decode()
+
+    def test_sse_stream_prompt_active_and_wait(self):
+        sse_conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            sse_conn.request("GET", "/api/event", headers={"Authorization": self._auth()})
+            sse_resp = sse_conn.getresponse()
+            self.assertEqual(sse_resp.status, 200)
+
+            def read_event():
+                while True:
+                    line = sse_resp.fp.readline().decode("utf-8", errors="replace")
+                    if not line:
+                        return None
+                    if line.startswith("data: "):
+                        return json.loads(line[len("data: "):].strip())
+
+            first = read_event()
+            self.assertIsNotNone(first)
+            self.assertEqual(first["type"], "server.connected")
+            self.assertTrue(first["data"].get("stream"))
+
+            # Idle wait returns 204 immediately with empty body.
+            req_idle_wait = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/experimental/session/ses_{CID}/wait",
+                data=b"{}", method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_idle_wait, timeout=5) as resp:
+                self.assertEqual(resp.status, 204)
+                self.assertEqual(resp.read(), b"")
+
+            # Send prompt with client-minted ID.
+            client_id = "msg_0000000000000001client"
+            req_prompt = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/prompt",
+                data=json.dumps({"id": client_id, "text": "nächste Runde"}).encode(),
+                method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_prompt, timeout=5) as resp:
+                queued = json.loads(resp.read().decode())["data"]
+                self.assertEqual(queued["id"], client_id)
+
+            # While fake-agy sleeps 0.35s, /api/session/active lists the session.
+            time.sleep(0.08)
+            req_active = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/session/active",
+                headers={"Authorization": self._auth()},
+            )
+            with urllib.request.urlopen(req_active, timeout=5) as resp:
+                active = json.loads(resp.read().decode())["data"]
+                self.assertEqual(active.get(f"ses_{CID}"), {"type": "running"})
+
+            # Blocking /wait settles when fake-agy completes.
+            req_wait = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/experimental/session/ses_{CID}/wait",
+                data=b"{}", method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_wait, timeout=10) as resp:
+                self.assertEqual(resp.status, 204)
+
+            events = []
+            while True:
+                evt = read_event()
+                events.append(evt)
+                if evt["type"] == "session.status" and evt["data"]["status"]["type"] == "idle":
+                    break
+            types = [e["type"] for e in events]
+            self.assertIn("session.inbox.enqueued", types)
+            self.assertIn("session.execution.started", types)
+            self.assertIn("session.text.delta", types)
+            self.assertIn("session.execution.succeeded", types)
+            enq = next(e["data"] for e in events if e["type"] == "session.inbox.enqueued")
+            self.assertEqual(enq["inboxID"], client_id)
+        finally:
+            sse_conn.close()
+
+    def test_interrupt_stops_running_prompt(self):
+        with open(self.fake, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+        os.chmod(self.fake, 0o755)
+        channel = self.server.connector_state.events.subscribe(["session.*"])
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/prompt",
+                data=json.dumps({"text": "langsam"}).encode(),
+                method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=5).read()
+            time.sleep(0.15)
+            req_int = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/interrupt",
+                data=b"{}", method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_int, timeout=5) as resp:
+                self.assertEqual(json.loads(resp.read().decode()), {"interrupted": True})
+
+            seen = []
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                evt = json.loads(channel.get(timeout=5)[len("data: "):].strip())
+                seen.append(evt["type"])
+                if evt["type"] == "session.execution.interrupted":
+                    break
+            self.assertIn("session.execution.interrupted", seen)
+        finally:
+            self.server.connector_state.events.unsubscribe(channel)
+
+    def test_tui_bridge_injects_into_pty_and_streams_db_turn(self):
+        r_fd, w_fd = os.pipe()
+        tui = tui_bridge.TuiControlServer(
+            master_fd=w_fd, cid=CID, directory=self.tui_dir.name, submit_delay=0.01
+        )
+        channel = self.server.connector_state.events.subscribe(["session.*"])
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/prompt",
+                data=json.dumps({"text": "nächste Runde"}).encode(),
+                method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            urllib.request.urlopen(req, timeout=5).read()
+
+            # Read injected bytes from the TUI PTY master side.
+            deadline = time.monotonic() + 5.0
+            pty_bytes = b""
+            while time.monotonic() < deadline and not pty_bytes.endswith(b"\r"):
+                chunk = os.read(r_fd, 4096)
+                pty_bytes += chunk
+            self.assertIn(b"\x1b[200~", pty_bytes)
+            self.assertIn("nächste Runde".encode("utf-8"), pty_bytes)
+            self.assertTrue(pty_bytes.endswith(b"\r"))
+
+            # Simulate the live TUI executing and persisting the turn to SQLite.
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, ?, 3, ?, ?)",
+                (2, 14, _pb_string(1, "nächste Runde"),
+                 _pb_timestamp(self.T0 // 1000 + 10)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, ?, 3, ?, ?)",
+                (3, 15, _pb_string(1, "Ergebnis aus der TUI"),
+                 _pb_timestamp(self.T0 // 1000 + 11)),
+            )
+            con.commit()
+            con.close()
+
+            req_wait = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/experimental/session/ses_{CID}/wait",
+                data=b"{}", method="POST",
+                headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_wait, timeout=10) as resp:
+                self.assertEqual(resp.status, 204)
+
+            events = []
+            while not channel.empty():
+                events.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+            types = [e["type"] for e in events]
+            self.assertIn("session.text.delta", types)
+            self.assertIn("session.execution.succeeded", types)
+            ended = next(e["data"] for e in events if e["type"] == "session.text.ended")
+            self.assertEqual(ended["text"], "Ergebnis aus der TUI")
+        finally:
+            self.server.connector_state.events.unsubscribe(channel)
+            tui.close()
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_scan_log_for_cid_tracks_resumed_and_created_conversations(self):
+        log_file = os.path.join(self.tmp.name, "cli-guard.log")
+        with open(log_file, "w", encoding="utf-8") as handle:
+            handle.write("I1214 13:32:46 common.go:539] Resuming conversation " + CID + "\n")
+        found, offset = tui_bridge.scan_log_for_cid(log_file, 0)
+        self.assertEqual(found, CID)
+        self.assertGreater(offset, 0)
+        other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with open(log_file, "a", encoding="utf-8") as handle:
+            handle.write("I1214 13:33:00 server.go:1451] Starting conversation update stream for " + other + "\n")
+        found2, _ = tui_bridge.scan_log_for_cid(log_file, offset)
+        self.assertEqual(found2, other)
+
+
+def _pb_varint_field(field, value):
+    return _varint((field << 3) | 0) + _varint(value)
+
+
+def _pb_msg(field, inner_bytes):
+    return _varint((field << 3) | 2) + _varint(len(inner_bytes)) + inner_bytes
+
+
+def _pb_step15_f20(visible_text="", thinking_text="", tools=()):
+    """Realistic Antigravity step_type=15 payload using f20.{f1,f3,f7,f8}."""
+    inner = bytearray()
+    if visible_text:
+        inner += _pb_string(1, visible_text)
+    if thinking_text:
+        inner += _pb_string(3, thinking_text)
+    for call_id, name, args_json in tools:
+        t_inner = _pb_string(1, call_id) + _pb_string(2, name) + _pb_string(3, args_json)
+        inner += _pb_msg(7, t_inner)
+    if visible_text:
+        inner += _pb_string(8, visible_text)
+    return _pb_varint_field(1, 15) + _pb_varint_field(4, 3) + _pb_msg(20, bytes(inner))
+
+
+def _pb_step14_f19(prompt_text, context_blob=""):
+    """Realistic Antigravity step_type=14 payload using f19.f2 + optional context."""
+    inner = bytearray(_pb_string(2, prompt_text))
+    if context_blob:
+        inner += _pb_msg(12, _pb_string(1, context_blob))
+    return _pb_varint_field(1, 14) + _pb_varint_field(4, 3) + _pb_msg(19, bytes(inner))
+
+
+def _pb_step132_tool(call_id, name, args_json, status=3, output_text=""):
+    """Realistic Antigravity step_type=132 payload using f5.f4 + f140.f2."""
+    f4_inner = _pb_string(1, call_id) + _pb_string(2, name) + _pb_string(3, args_json)
+    f5_inner = _pb_msg(4, f4_inner)
+    out = bytearray(_pb_varint_field(1, 132) + _pb_varint_field(4, status) + _pb_msg(5, f5_inner))
+    if output_text:
+        f140_inner = _pb_msg(2, _pb_string(1, output_text))
+        out += _pb_msg(140, bytes(f140_inner))
+    return bytes(out)
+
+
+class TestFidelityToolsAndPromptOrder(unittest.TestCase):
+    """Popperian TDD tests for TUI fidelity: no thinking leaks, tools surfaced, stable user order."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "convs")
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.tui_dir = tempfile.TemporaryDirectory()
+        os.makedirs(self.conv_dir)
+        self.summaries = os.path.join(self.tmp.name, "conversation_summaries.db")
+        self.db_path = os.path.join(self.conv_dir, f"{CID}.db")
+        self.T0 = 1797253000000
+        _steps_db(self.db_path, [
+            (0, 14, _pb_step14_f19("Hallo", "huge context " * 80), _pb_timestamp(self.T0 // 1000)),
+            (1, 15, _pb_step15_f20(
+                visible_text="Kurze deutsche TUI-Antwort.",
+                thinking_text="Very long internal English reasoning monologue that must stay hidden. " * 15,
+            ), _pb_timestamp(self.T0 // 1000 + 1)),
+        ])
+        _summaries_db(self.summaries, [
+            (CID, "Test", "Hallo", 2, "2026-12-14 13:00:00+00:00",
+             "file:///tmp/ws", "proj1"),
+        ])
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.conv_dir,
+            state_dir=self.state_dir.name,
+            agy_command=["true"],
+        )
+        self.connector_state = self.server.connector_state
+        self.connector_state.source = AntigravitySource(
+            conv_dir=self.conv_dir, summaries_db=self.summaries
+        )
+        self.connector_state._watch_interval = 0.05
+        self.connector_state.tui_dir = self.tui_dir.name
+        self.connector_state._tui_poll_interval = 0.05
+        self.connector_state._tui_settle_seconds = 0.2
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.thread.start()
+        time.sleep(0.05)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tui_dir.cleanup()
+        self.state_dir.cleanup()
+        self.tmp.cleanup()
+
+    def _auth(self):
+        return "Basic " + b64encode(b"opencode:pw").decode()
+
+    def _get(self, path):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            headers={"Authorization": self._auth()},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode())
+
+    def _post(self, path, body):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=json.dumps(body).encode(),
+            method="POST",
+            headers={"Authorization": self._auth(), "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode()
+            return resp.status, (json.loads(raw) if raw else None)
+
+    def test_step15_hides_english_thinking_and_thinking_only_turns(self):
+        # Append a thinking-only step_type=15 (f20.f3 without f20.f1/f20.f8)
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+            (2, _pb_step15_f20(
+                visible_text="",
+                thinking_text="Pure internal English thoughts before calling a tool, zero TUI output.",
+                tools=[("call_x", "read_file", '{"Path":"/a"}')],
+            ), _pb_timestamp(self.T0 // 1000 + 2)),
+        )
+        con.commit()
+        con.close()
+
+        turns = self.connector_state.source.turns(CID)
+        texts = [t["text"] for t in turns]
+        self.assertEqual(texts[0], "Hallo")
+        self.assertEqual(texts[1], "Kurze deutsche TUI-Antwort.")
+        self.assertFalse(
+            any("internal English" in t for t in texts),
+            f"Internal thinking leaked into turns: {texts}",
+        )
+        self.assertFalse(
+            any("huge context" in t for t in texts),
+            f"Context blob leaked into user turn: {texts}",
+        )
+
+    def test_step132_tool_calls_surface_in_messages_endpoint(self):
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 132, 3, ?, ?)",
+            (2, _pb_step132_tool("call_42", "run_command", '{"CommandLine":"echo ok"}',
+                                 status=3, output_text="ok\n"),
+             _pb_timestamp(self.T0 // 1000 + 2)),
+        )
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, error_details, step_payload, metadata) "
+            "VALUES (?, 132, 7, ?, ?, ?)",
+            (3, _pb_string(2, "file does not exist"),
+             _pb_step132_tool("call_43", "read_file", '{"Path":"/missing"}', status=7),
+             _pb_timestamp(self.T0 // 1000 + 3)),
+        )
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+            (4, _pb_step15_f20(
+                visible_text="Befehl fertig.",
+                thinking_text="Done running echo ok and verified read error. " * 20,
+            ), _pb_timestamp(self.T0 // 1000 + 4)),
+        )
+        con.commit()
+        con.close()
+
+        res = self._get(f"/api/session/ses_{CID}/message?order=asc&limit=50")
+        msgs = res["data"]
+        all_parts = [
+            p for m in msgs if m["type"] == "assistant" for p in m["content"]
+        ]
+        tool_parts = [p for p in all_parts if p["type"] == "tool"]
+        text_parts = [p["text"] for p in all_parts if p["type"] == "text"]
+
+        self.assertIn("Kurze deutsche TUI-Antwort.", text_parts)
+        self.assertIn("Befehl fertig.", text_parts)
+        self.assertFalse(any("internal English" in t or "Done running echo ok" in t for t in text_parts))
+
+        by_id = {p["id"]: p for p in tool_parts}
+        self.assertIn("call_42", by_id, f"Completed tool call missing from messages: {msgs}")
+        self.assertEqual(by_id["call_42"]["name"], "run_command")
+        self.assertEqual(by_id["call_42"]["state"]["status"], "completed")
+        self.assertEqual(by_id["call_42"]["state"]["input"], {"CommandLine": "echo ok"})
+        self.assertEqual(by_id["call_42"]["state"]["content"][0]["text"], "ok")
+
+        self.assertIn("call_43", by_id, f"Errored tool call missing from messages: {msgs}")
+        self.assertEqual(by_id["call_43"]["name"], "read_file")
+        self.assertEqual(by_id["call_43"]["state"]["status"], "error")
+        self.assertIn("file does not exist", by_id["call_43"]["state"]["error"]["message"])
+
+    def test_prompt_id_reconciled_and_never_reappears_at_bottom(self):
+        r_fd, w_fd = os.pipe()
+        tui = tui_bridge.TuiControlServer(
+            master_fd=w_fd, cid=CID, directory=self.tui_dir.name, submit_delay=0.01
+        )
+        channel = self.connector_state.events.subscribe(["session.*"])
+        client_id = "msg_client_custom_999"
+        try:
+            status, posted = self._post(
+                f"/api/session/ses_{CID}/prompt",
+                {"id": client_id, "text": "nächste Runde"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(posted["data"]["id"], client_id)
+
+            # Drain PTY write from bridge.
+            deadline = time.monotonic() + 5.0
+            pty_bytes = b""
+            while time.monotonic() < deadline and not pty_bytes.endswith(b"\r"):
+                pty_bytes += os.read(r_fd, 4096)
+
+            # TUI persists user message, thinking-only step + tool call, and German reply.
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, ?)",
+                (2, _pb_step14_f19("nächste Runde", "context " * 50),
+                 _pb_timestamp(self.T0 // 1000 + 10)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+                (3, _pb_step15_f20(
+                    visible_text="",
+                    thinking_text="Should run ls first internally.",
+                ), _pb_timestamp(self.T0 // 1000 + 11)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 132, 3, ?, ?)",
+                (4, _pb_step132_tool("call_live_1", "run_command", '{"CommandLine":"ls"}',
+                                     status=3, output_text="file.txt"),
+                 _pb_timestamp(self.T0 // 1000 + 12)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+                (5, _pb_step15_f20(
+                    visible_text="Hier ist die Ausgabe.",
+                    thinking_text="Internal long English summary of ls output. " * 20,
+                ), _pb_timestamp(self.T0 // 1000 + 13)),
+            )
+            con.commit()
+            con.close()
+
+            wait_status, _ = self._post(f"/api/experimental/session/ses_{CID}/wait", {})
+            self.assertEqual(wait_status, 204)
+
+            # Check GET /message: the user message MUST keep `client_id` and sit ABOVE the reply.
+            res = self._get(f"/api/session/ses_{CID}/message?order=asc&limit=50")
+            msgs = res["data"]
+            user_msgs = [m for m in msgs if m["type"] == "user" and m["text"] == "nächste Runde"]
+            self.assertEqual(len(user_msgs), 1, f"Expected single user msg, got: {user_msgs}")
+            self.assertEqual(
+                user_msgs[0]["id"], client_id,
+                f"User msg lost client-admitted ID (causes App local row to stick at bottom): {user_msgs[0]}",
+            )
+            u_pos = next(i for i, m in enumerate(msgs) if m["id"] == client_id)
+            a_pos = next(
+                i for i, m in enumerate(msgs)
+                if m["type"] == "assistant"
+                and any(p.get("type") == "text" and "Hier ist die Ausgabe." in p.get("text", "")
+                        for p in m["content"])
+            )
+            self.assertLess(u_pos, a_pos, "User message must appear strictly before newer agent reply")
+
+            # Live events must include tool lifecycle and NEVER duplicate inbox events after turn or emit thinking.
+            events = []
+            while not channel.empty():
+                events.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+            types = [e["type"] for e in events]
+            self.assertIn("session.tool.called", types, f"Missing live tool event in {types}")
+            self.assertIn("session.tool.success", types, f"Missing live tool completion in {types}")
+            self.assertEqual(
+                sum(1 for e in events if e["type"] == "session.inbox.enqueued"), 1,
+                f"Duplicate inbox.enqueued events: {events}",
+            )
+            self.assertEqual(
+                sum(1 for e in events if e["type"] == "session.inbox.delivered"), 1,
+                f"Duplicate inbox.delivered events: {events}",
+            )
+            self.assertNotIn("session.revert.committed", types)
+            text_ended = [e["data"]["text"] for e in events if e["type"] == "session.text.ended"]
+            self.assertFalse(any("Internal long English" in t for t in text_ended))
+
+            # Trigger watch loop after another autonomous assistant message arrives: MUST NOT re-emit user inbox.
+            while not channel.empty():
+                channel.get_nowait()
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+                (6, _pb_step15_f20(visible_text="Noch eine Antwort.", thinking_text="more thinking " * 20),
+                 _pb_timestamp(self.T0 // 1000 + 20)),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.25)
+            later_events = []
+            while not channel.empty():
+                later_events.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+            later_types = [e["type"] for e in later_events]
+            self.assertNotIn("session.inbox.enqueued", later_types)
+            self.assertNotIn("session.inbox.delivered", later_types)
+            self.assertNotIn("session.revert.committed", later_types)
+            self.assertIn("session.text.ended", later_types)
+        finally:
+            self.connector_state.events.unsubscribe(channel)
+            tui.close()
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_watch_loop_streams_external_tools_without_false_revert(self):
+        # Start watching via GET /message
+        self._get(f"/api/session/ses_{CID}/message?order=desc&limit=30")
+        channel = self.connector_state.events.subscribe(["session.*"])
+        try:
+            # External TUI starts a running tool call (status=2) then completes it (status=3).
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 132, 2, ?, ?)",
+                (2, _pb_step132_tool("call_ext_1", "edit_file", '{"Path":"/x"}', status=2),
+                 _pb_timestamp(self.T0 // 1000 + 5)),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.15)
+
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "UPDATE steps SET status = 3, step_payload = ? WHERE idx = 2",
+                (_pb_step132_tool("call_ext_1", "edit_file", '{"Path":"/x"}',
+                                  status=3, output_text="edited"),),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.2)
+
+            events = []
+            while not channel.empty():
+                events.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+            types = [e["type"] for e in events]
+            self.assertIn("session.tool.called", types, f"Watcher missed tool.called: {types}")
+            self.assertIn("session.tool.success", types, f"Watcher missed tool.success: {types}")
+            self.assertNotIn("session.revert.committed", types,
+                             f"Tool completion must NOT trigger false revert: {events}")
+
+            # Streaming step_type=15 (status=2 -> status=3) must also update in place without revert.
+            while not channel.empty():
+                channel.get_nowait()
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 2, ?, ?)",
+                (3, _pb_step15_f20(visible_text="Teil 1", thinking_text="internal 1 " * 20),
+                 _pb_timestamp(self.T0 // 1000 + 6)),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.15)
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "UPDATE steps SET status = 3, step_payload = ? WHERE idx = 3",
+                (_pb_step15_f20(visible_text="Teil 1 und Teil 2.", thinking_text="internal 2 " * 20),),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.2)
+            stream_events = []
+            while not channel.empty():
+                stream_events.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+            stream_types = [e["type"] for e in stream_events]
+            self.assertNotIn("session.revert.committed", stream_types,
+                             f"Streaming step_type=15 caused false revert: {stream_events}")
+            ended_texts = [e["data"]["text"] for e in stream_events if e["type"] == "session.text.ended"]
+            self.assertIn("Teil 1 und Teil 2.", ended_texts)
+            self.assertFalse(any("internal" in t for t in ended_texts))
+        finally:
+            self.connector_state.events.unsubscribe(channel)
+
+    def test_prompt_reconciles_with_terminal_draft_prefix(self):
+        """If the PC terminal held draft chars (e.g. 'ü'), client_id still binds to step 14."""
+        r_fd, w_fd = os.pipe()
+        tui = tui_bridge.TuiControlServer(
+            master_fd=w_fd, cid=CID, directory=self.tui_dir.name, submit_delay=0.01
+        )
+        client_id = "msg_client_prefix_777"
+        try:
+            status, _ = self._post(
+                f"/api/session/ses_{CID}/prompt",
+                {"id": client_id, "text": "okay diese Nachricht wurde in der App gesendet"},
+            )
+            self.assertEqual(status, 200)
+            deadline = time.monotonic() + 5.0
+            pty_bytes = b""
+            while time.monotonic() < deadline and not pty_bytes.endswith(b"\r"):
+                pty_bytes += os.read(r_fd, 4096)
+
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, ?)",
+                (2, _pb_step14_f19("üokay diese Nachricht wurde in der App gesendet", "ctx"),
+                 _pb_timestamp(self.T0 // 1000 + 10)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+                (3, _pb_step15_f20(visible_text="Antwort nach Terminal-Präfix."),
+                 _pb_timestamp(self.T0 // 1000 + 11)),
+            )
+            con.commit()
+            con.close()
+
+            wait_status, _ = self._post(f"/api/experimental/session/ses_{CID}/wait", {})
+            self.assertEqual(wait_status, 204)
+
+            res = self._get(f"/api/session/ses_{CID}/message?order=asc&limit=50")
+            msgs = res["data"]
+            user_msgs = [m for m in msgs if m["type"] == "user" and "diese Nachricht wurde in der App gesendet" in m["text"]]
+            self.assertEqual(len(user_msgs), 1)
+            self.assertEqual(
+                user_msgs[0]["id"], client_id,
+                f"Prefixed user turn lost client_id (leaves local row pinned at bottom): {user_msgs[0]}",
+            )
+        finally:
+            tui.close()
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_immediate_inbox_get_after_prompt_has_no_delivered_race(self):
+        """Immediate GET /inbox after idle POST /prompt (resume=True) must not resurrect pending."""
+        # Slow down worker startup deterministically inside _run_prompt by holding conv_lock?
+        # Even simpler: check both resume=True (idle -> immediate empty inbox) and resume=False (stays queued).
+        res_queued_id = "msg_resume_false_1"
+        st_q, _ = self._post(
+            f"/api/session/ses_{CID}/prompt",
+            {"id": res_queued_id, "text": "später ausführen", "resume": False},
+        )
+        self.assertEqual(st_q, 200)
+        inbox_q = self._get(f"/api/session/ses_{CID}/inbox")["data"]
+        self.assertEqual([x["id"] for x in inbox_q], [res_queued_id])
+
+        # Clean pending state and test immediate resume=True on an idle session under lock contention.
+        self.connector_state.mark_inbox_delivered(f"ses_{CID}", res_queued_id)
+        conv_lock = self.connector_state.conversation_lock(CID)
+        conv_lock.acquire()
+        try:
+            imm_id = "msg_immediate_race_2"
+            st_i, _ = self._post(
+                f"/api/session/ses_{CID}/prompt",
+                {"id": imm_id, "text": "sofort starten"},
+            )
+            self.assertEqual(st_i, 200)
+            inbox_i = self._get(f"/api/session/ses_{CID}/inbox")["data"]
+            self.assertEqual(
+                inbox_i, [],
+                f"Immediate GET /inbox after resume=True prompt must not return delivered-bound item: {inbox_i}",
+            )
+        finally:
+            conv_lock.release()
+            self._post(f"/api/experimental/session/ses_{CID}/wait", {})
+
+
+class TestOpenCodeDirectoryBrowseAndProjectFlow(unittest.TestCase):
+    """Directory browser (`fs.list`), project registration (`location`), and worktrees."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "convs")
+        self.ws_dir = os.path.join(self.tmp.name, "workspace_a")
+        self.sibling_dir = os.path.join(self.tmp.name, "workspace_b")
+        os.makedirs(self.conv_dir)
+        os.makedirs(self.ws_dir)
+        os.makedirs(self.sibling_dir)
+        with open(os.path.join(self.ws_dir, "local.txt"), "w") as handle:
+            handle.write("hello")
+        with open(os.path.join(self.sibling_dir, "sib.txt"), "w") as handle:
+            handle.write("sibling")
+
+        _steps_db(os.path.join(self.conv_dir, f"{CID}.db"), [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Hallo Projekt"), _pb_timestamp(1_700_000_000)),
+            (1, 15, _pb_string(1, "Alles klar"), _pb_timestamp(1_700_000_001)),
+        ])
+        self.summaries = os.path.join(self.tmp.name, "summaries.db")
+        _summaries_db(self.summaries, [
+            (CID, "Workspace A", "Hallo Projekt", 2, "2026-12-13 09:00:00+00:00",
+             json.dumps([f"file://{self.ws_dir}"]), ""),
+        ])
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.conv_dir,
+            summaries_db=self.summaries,
+            state_dir=self.state.name,
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _req(self, path, method="GET", body=None):
+        headers = {
+            "Authorization": "Basic " + b64encode(b":pw").decode(),
+        }
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers, method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, (json.loads(raw) if raw else None)
+
+    def test_fs_list_browses_root_parent_and_sibling_while_fs_read_stays_confined(self):
+        loc_q = quote(self.ws_dir, safe="")
+        st_root, pl_root = self._req(f"/api/fs/list?location%5Bdirectory%5D={loc_q}&path=%2F")
+        self.assertEqual(st_root, 200)
+        self.assertEqual(pl_root["location"]["directory"], self.ws_dir)
+        dir_entries = [e for e in pl_root["data"] if e["type"] == "directory"]
+        self.assertTrue(len(dir_entries) > 0)
+        self.assertTrue(all(e["path"].endswith("/") for e in dir_entries))
+
+        st_parent, pl_parent = self._req(f"/api/fs/list?location%5Bdirectory%5D={loc_q}&path=..")
+        self.assertEqual(st_parent, 200)
+        names = [e["path"] for e in pl_parent["data"]]
+        self.assertTrue(any("workspace_b/" in p for p in names))
+
+        st_escape, _ = self._req(f"/api/fs/read/../workspace_b/sib.txt?location%5Bdirectory%5D={loc_q}")
+        self.assertEqual(st_escape, 404)
+
+    def test_new_project_pick_git_repo_and_worktree_and_persist_across_restart(self):
+        import subprocess
+        git_proj = os.path.join(self.tmp.name, "picked_repo")
+        os.makedirs(git_proj)
+        subprocess.run(["git", "-C", git_proj, "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", git_proj, "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", git_proj, "config", "user.name", "Test"], check=True)
+        with open(os.path.join(git_proj, "README.md"), "w") as handle:
+            handle.write("hi\n")
+        subprocess.run(["git", "-C", git_proj, "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", git_proj, "commit", "-m", "init"], check=True, capture_output=True)
+
+        q = quote(git_proj, safe="")
+        st_loc, pl_loc = self._req(f"/api/location?location%5Bdirectory%5D={q}")
+        self.assertEqual(st_loc, 200)
+        pid = pl_loc["project"]["id"]
+
+        st_prj, pl_prj = self._req("/api/project")
+        self.assertEqual(st_prj, 200)
+        matched = [p for p in pl_prj if p["id"] == pid]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["canonical"], git_proj)
+        self.assertEqual(matched[0]["vcs"], "git")
+
+        st_ses, pl_ses = self._req(
+            "/api/session",
+            method="POST",
+            body={"title": "Picked Session", "location": {"directory": git_proj}},
+        )
+        self.assertEqual(st_ses, 200)
+        self.assertEqual(pl_ses["data"]["location"]["directory"], git_proj)
+        self.assertEqual(pl_ses["data"]["projectID"], pid)
+        created_sid = pl_ses["data"]["id"]
+
+        st_wt0, pl_wt0 = self._req(f"/api/worktree?projectID={pid}")
+        self.assertEqual(st_wt0, 200)
+        self.assertIn(git_proj, [w["directory"] for w in pl_wt0])
+
+        wt_dir = os.path.join(self.tmp.name, "wt_feature")
+        st_wt_new, pl_wt_new = self._req(
+            "/api/worktree",
+            method="POST",
+            body={"projectID": pid, "branch": "feat-1", "directory": wt_dir},
+        )
+        self.assertEqual(st_wt_new, 200)
+        self.assertEqual(pl_wt_new["directory"], wt_dir)
+        self.assertTrue(os.path.isdir(wt_dir))
+
+        st_wt1, pl_wt1 = self._req(f"/api/worktree?projectID={pid}")
+        self.assertIn(os.path.realpath(wt_dir), [os.path.realpath(w["directory"]) for w in pl_wt1])
+
+        st_wt_del, _ = self._req(
+            "/api/worktree",
+            method="DELETE",
+            body={"projectID": pid, "directory": wt_dir, "force": True},
+        )
+        self.assertEqual(st_wt_del, 204)
+
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.conv_dir,
+            summaries_db=self.summaries,
+            state_dir=self.state.name,
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        st_prj2, pl_prj2 = self._req("/api/project")
+        self.assertEqual(st_prj2, 200)
+        self.assertIn(pid, [p["id"] for p in pl_prj2])
+        st_sget, pl_sget = self._req(f"/api/session/{created_sid}")
+        self.assertEqual(st_sget, 200)
+        self.assertEqual(pl_sget["data"]["title"], "Picked Session")
+
+
+class TestOpenCodeRenameArchiveForkAndRoutes(unittest.TestCase):
+    """Verify persistent rename, archive, delete, SQLite fork, and extended parity routes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "convs")
+        self.ws_dir = os.path.join(self.tmp.name, "proj")
+        self.other_dir = os.path.join(self.tmp.name, "other_proj")
+        self.skills_root = os.path.join(self.tmp.name, "skills")
+        os.makedirs(self.conv_dir)
+        os.makedirs(self.ws_dir)
+        os.makedirs(self.other_dir)
+        sample_skill = os.path.join(self.skills_root, "demo-skill")
+        os.makedirs(sample_skill)
+        with open(os.path.join(sample_skill, "SKILL.md"), "w") as handle:
+            handle.write("---\nname: demo-skill\ndescription: Demo\n---\nBody\n")
+        with open(os.path.join(sample_skill, "helper.txt"), "w") as handle:
+            handle.write("skill-helper-data")
+
+        db_path = os.path.join(self.conv_dir, f"{CID}.db")
+        _steps_db(db_path, [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Erste Frage"), _pb_timestamp(1_700_000_000)),
+            (1, 15, _pb_string(1, "Erste Antwort"), _pb_timestamp(1_700_000_001)),
+            (2, 14, _pb_string(1, CID) + _pb_string(5, "Zweite Frage"), _pb_timestamp(1_700_000_002)),
+            (3, 15, _pb_string(1, "Zweite Antwort"), _pb_timestamp(1_700_000_003)),
+        ])
+        con = sqlite3.connect(db_path)
+        con.execute("CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text)")
+        con.execute("INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)", ("traj-1", CID))
+        con.commit()
+        con.close()
+
+        self.summaries = os.path.join(self.tmp.name, "summaries.db")
+        _summaries_db(self.summaries, [
+            (CID, "Alter Titel", "Erste Frage", 4, "2026-12-13 09:00:00+00:00",
+             json.dumps([f"file://{self.ws_dir}"]), ""),
+        ])
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.conv_dir,
+            summaries_db=self.summaries,
+            state_dir=self.state.name,
+            skill_dirs=[self.skills_root],
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _req(self, path, method="GET", body=None):
+        headers = {"Authorization": "Basic " + b64encode(b":pw").decode()}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers, method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, (json.loads(raw) if raw else None)
+
+    def _collect_sse_during(self, fn):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/event",
+            headers={"Authorization": "Basic " + b64encode(b":pw").decode()},
+        )
+        events = []
+        ready = threading.Event()
+
+        def reader():
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                ready.set()
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if text.startswith("data: "):
+                        evt = json.loads(text[6:])
+                        events.append(evt)
+                        if evt.get("type") == "sentinel":
+                            break
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        ready.wait(timeout=3)
+        time.sleep(0.05)
+        result = fn()
+        time.sleep(0.08)
+        self.server.connector_state.events.publish("sentinel", {})
+        t.join(timeout=2)
+        return result, events
+
+    def test_rename_persists_across_restart_and_emits_session_renamed(self):
+        def do_rename():
+            return self._req(
+                f"/api/session/ses_{CID}",
+                method="PATCH",
+                body={"title": "Mein Umbenannter Chat"},
+            )
+
+        (st, _), events = self._collect_sse_during(do_rename)
+        self.assertEqual(st, 204)
+        renamed = [e for e in events if e.get("type") == "session.renamed"]
+        self.assertEqual(len(renamed), 1)
+        self.assertEqual(renamed[0]["data"], {"sessionID": f"ses_{CID}", "title": "Mein Umbenannter Chat"})
+
+        _, info = self._req(f"/api/session/ses_{CID}")
+        self.assertEqual(info["data"]["title"], "Mein Umbenannter Chat")
+
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.conv_dir,
+            summaries_db=self.summaries,
+            state_dir=self.state.name,
+            skill_dirs=[self.skills_root],
+        )
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        _, info2 = self._req(f"/api/session/ses_{CID}")
+        self.assertEqual(info2["data"]["title"], "Mein Umbenannter Chat")
+        _, lst = self._req("/api/session")
+        self.assertEqual(lst["data"][0]["title"], "Mein Umbenannter Chat")
+
+        st_regen, _ = self._req(f"/api/session/ses_{CID}", method="PATCH", body={"title": ""})
+        self.assertEqual(st_regen, 204)
+        _, info3 = self._req(f"/api/session/ses_{CID}")
+        self.assertEqual(info3["data"]["title"], "Erste Frage")
+
+    def test_archive_unarchive_metadata_and_delete(self):
+        st_arch, _ = self._req(
+            f"/api/session/ses_{CID}", method="PATCH", body={"archived": True, "metadata": {"pin": True}},
+        )
+        self.assertEqual(st_arch, 204)
+        _, active_list = self._req("/api/session?archived=false")
+        self.assertEqual(active_list["data"], [])
+        _, archived_list = self._req("/api/session?archived=true")
+        self.assertEqual(len(archived_list["data"]), 1)
+        self.assertEqual(archived_list["data"][0]["metadata"], {"pin": True})
+
+        st_unarch, _ = self._req(f"/api/session/ses_{CID}", method="PATCH", body={"archived": False})
+        self.assertEqual(st_unarch, 204)
+        _, active2 = self._req("/api/session?archived=false")
+        self.assertEqual(len(active2["data"]), 1)
+
+        st_del, _ = self._req(f"/api/session/ses_{CID}", method="DELETE")
+        self.assertEqual(st_del, 204)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}")[0], 404)
+
+    def test_fork_full_and_partial_before_message_clones_sqlite_db(self):
+        _, orig_msgs_payload = self._req(f"/api/session/ses_{CID}/message?order=asc&limit=20")
+        orig_msgs = orig_msgs_payload["data"]
+        second_user_id = next(m["id"] for m in orig_msgs if m["type"] == "user" and m["text"] == "Zweite Frage")
+        first_msg_id = orig_msgs[0]["id"]
+
+        def do_partial():
+            return self._req(f"/api/session/ses_{CID}/fork", method="POST", body={"before": second_user_id})
+
+        (st_p, pl_p), ev_p = self._collect_sse_during(do_partial)
+        self.assertEqual(st_p, 200)
+        fork_info = pl_p["data"]
+        self.assertNotIn("parentID", fork_info)
+        self.assertEqual(fork_info["fork"]["sessionID"], f"ses_{CID}")
+        self.assertEqual(fork_info["fork"]["boundary"], {"type": "before", "messageID": second_user_id})
+        self.assertTrue(fork_info["title"].endswith("(fork #1)"))
+        self.assertTrue(any(e["type"] == "session.forked" and e["data"]["sessionID"] == fork_info["id"] for e in ev_p))
+
+        _, fork_msgs = self._req(f"/api/session/{fork_info['id']}/message?order=asc&limit=20")
+        texts = [m.get("text") or m["content"][0]["text"] for m in fork_msgs["data"] if m["type"] in ("user", "assistant")]
+        self.assertEqual(texts, ["Erste Frage", "Erste Antwort"])
+
+        fork_cid = fork_info["id"][4:]
+        con = sqlite3.connect(os.path.join(self.conv_dir, f"{fork_cid}.db"))
+        cascade = con.execute("SELECT cascade_id FROM trajectory_meta").fetchone()[0]
+        con.close()
+        self.assertEqual(cascade, fork_cid)
+
+        st_f, pl_f = self._req(f"/api/session/{fork_info['id']}/fork", method="POST", body={})
+        self.assertEqual(st_f, 200)
+        self.assertTrue(pl_f["data"]["title"].endswith("(fork #2)"))
+
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/fork", method="POST", body={"before": first_msg_id})[0], 400)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/fork", method="POST", body={"before": "msg_missing"})[0], 404)
+        self.assertEqual(self._req("/api/session/ses_00000000-0000-0000-0000-000000000000/fork", method="POST", body={})[0], 404)
+
+    def test_protocol_parity_endpoints(self):
+        st_sec, pl_sec = self._req(
+            "/api/experimental/secret",
+            method="PUT",
+            body={"name": "MY_TEST_SECRET", "value": "supersecret-value", "scope": "global"},
+        )
+        self.assertEqual(st_sec, 200)
+        self.assertEqual(pl_sec["data"]["name"], "MY_TEST_SECRET")
+        self.assertNotIn("value", pl_sec["data"])
+        _, pl_list = self._req("/api/experimental/secret")
+        self.assertEqual([s["name"] for s in pl_list["data"]], ["MY_TEST_SECRET"])
+
+        st_sh, pl_sh = self._req(
+            "/api/shell",
+            method="POST",
+            body={"command": "printf '%s' \"$MY_TEST_SECRET\"", "cwd": self.ws_dir},
+        )
+        self.assertEqual(st_sh, 200)
+        sh_id = pl_sh["data"]["id"]
+        deadline = time.time() + 3.0
+        output_text = ""
+        while time.time() < deadline:
+            st_out, pl_out = self._req(f"/api/shell/{sh_id}/output")
+            self.assertEqual(st_out, 200)
+            if pl_out["data"]["status"] != "running":
+                output_text = pl_out["data"]["output"]
+                break
+            time.sleep(0.05)
+        self.assertEqual(output_text, "supersecret-value")
+        self.assertEqual(self._req("/api/experimental/secret?name=MY_TEST_SECRET&scope=global", method="DELETE")[0], 204)
+
+        self.assertEqual(self._req("/api/provider")[0], 200)
+        self.assertEqual(self._req("/api/provider/antigravity")[0], 200)
+        st_sk, pl_sk = self._req("/api/skill")
+        self.assertEqual(st_sk, 200)
+        self.assertEqual([s["id"] for s in pl_sk["data"]], ["demo-skill"])
+        st_skf, pl_skf = self._req("/api/experimental/skill/demo-skill/file/helper.txt")
+        self.assertEqual(st_skf, 200)
+        self.assertEqual(pl_skf["content"], "skill-helper-data")
+        self.assertEqual(self._req("/api/experimental/skill/demo-skill/file/../../etc/passwd")[0], 404)
+        self.assertIn("env_secrets", self._req("/api/experimental/flag")[1]["data"])
+        self.assertIsNone(self._req("/api/experimental/usage/limits")[1]["data"])
+        self.assertEqual(self._req("/api/experimental/config", method="PATCH", body={"theme": "dark"})[1]["data"]["theme"], "dark")
+
+        self.assertEqual(self._req("/api/mcp", method="PUT", body={"name": "localmcp", "command": ["echo"]})[0], 200)
+        self.assertEqual(self._req("/api/mcp/localmcp/disable", method="POST")[1]["data"]["status"], "disabled")
+
+        st_exp, pl_exp = self._req(f"/api/experimental/session/ses_{CID}/export")
+        self.assertEqual(st_exp, 200)
+        self.assertGreaterEqual(len(pl_exp["data"]["messages"]), 4)
+        st_imp, pl_imp = self._req("/api/experimental/session/import", method="POST", body=pl_exp["data"])
+        self.assertEqual(st_imp, 200)
+        imp_id = pl_imp["data"]["id"]
+        self.assertGreaterEqual(len(self._req(f"/api/session/{imp_id}/message")[1]["data"]), 4)
+        self.assertGreaterEqual(self._req("/api/experimental/session/stats")[1]["data"]["sessions"], 1)
+
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/move", method="POST", body={"location": {"directory": self.other_dir}})[0], 204)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}")[1]["data"]["location"]["directory"], self.other_dir)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/agent", method="POST", body={"agent": "plan"})[0], 204)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/model", method="POST", body={"id": "gemini-3", "providerID": "antigravity"})[0], 204)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/environment", method="PUT", body={"FOO": "bar"})[1]["data"], {"FOO": "bar"})
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/context")[0], 200)
+
+        st_pc, pl_pc = self._req(f"/api/session/ses_{CID}/permission", method="POST", body={"action": "bash", "resources": ["/tmp"]})
+        self.assertEqual(st_pc, 200)
+        req_id = pl_pc["data"]["id"]
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/permission/{req_id}", method="POST", body={"decision": "always"})[0], 204)
+        self.assertEqual(len(self._req("/api/permission/saved")[1]["data"]), 1)
+
+        q_ws = quote(self.ws_dir, safe="")
+        self.assertEqual(self._req(f"/api/experimental/fs/write?location%5Bdirectory%5D={q_ws}", method="POST", body={"path": "new.txt", "content": "ok"})[0], 204)
+        self.assertEqual(self._req(f"/api/experimental/fs/write?location%5Bdirectory%5D={q_ws}", method="POST", body={"path": "../escape.txt", "content": "no"})[0], 403)
 
 
 if __name__ == "__main__":
