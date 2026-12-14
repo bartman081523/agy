@@ -28,6 +28,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -942,6 +943,18 @@ class AntigravitySource:
         self._cache_lock = threading.Lock()
         self._snapshot_cache: Dict[str, Tuple[Tuple[int, int, str], Dict[str, Any]]] = {}
         self._snapshot_order: List[str] = []
+        # Progressive keyword search: the App polls the same query while the
+        # user waits, so each request widens the time horizon. Newest results
+        # arrive first (last 7 days), older history follows on polling.
+        self._search_now_ms: Optional[int] = None
+        self._search_lock = threading.Lock()
+        self._search_stage: Dict[str, int] = {}
+        self._search_windows_ms: Tuple[Optional[int], ...] = (
+            7 * 24 * 3600 * 1000,
+            90 * 24 * 3600 * 1000,
+            365 * 24 * 3600 * 1000,
+            None,
+        )
 
     def _with_resolved_title(self, meta: ConversationMeta) -> ConversationMeta:
         """Populate ``resolved_title`` lazily without mutating databases."""
@@ -1035,16 +1048,39 @@ class AntigravitySource:
         query: str,
         limit: int = 500,
     ) -> List[Tuple[ConversationMeta, history_search.HistoryHit]]:
-        """Search history.db plus recent unindexed conversations, newest-first."""
+        """Search history.db plus recent unindexed conversations, newest-first.
+
+        The first request for a query scans only recent conversations (7 days)
+        so the App can stream something quickly. Repeated polling of the same
+        query widens the window (90 days, 1 year, all history), always newest
+        first and without dropping earlier hits.
+        """
         tokens = history_search.tokenize_query(query)
         if not tokens:
             return []
 
         summaries = self._summaries()
         by_cid: Dict[str, ConversationMeta] = {m.conversation_id: m for m in summaries}
+        if self._search_now_ms is not None:
+            now_ms = int(self._search_now_ms)
+        else:
+            latest_meta = max((m.last_modified_ms for m in summaries), default=0)
+            now_ms = max(latest_meta, self.history_index.indexed_horizon_ms()) or int(time.time() * 1000)
+        query_key = " ".join(tokens)
+        with self._search_lock:
+            stage = self._search_stage.get(query_key, 0)
+            self._search_stage[query_key] = stage + 1
+        window = self._search_windows_ms[min(stage, len(self._search_windows_ms) - 1)]
+        cutoff_ms = (now_ms - window) if window is not None else None
+
+        def _within_window(ts: int) -> bool:
+            return cutoff_ms is None or int(ts or 0) >= cutoff_ms
+
         hits_by_cid: Dict[str, history_search.HistoryHit] = {}
 
         for hit in self.history_index.search_history(query, limit=max(int(limit), 200)):
+            if not _within_window(max(hit.last_activity_ms, by_cid.get(hit.conversation_id).last_modified_ms if by_cid.get(hit.conversation_id) else 0)):
+                continue
             if hit.conversation_id in by_cid or self.exists(hit.conversation_id):
                 hits_by_cid[hit.conversation_id] = hit
 
@@ -1052,6 +1088,8 @@ class AntigravitySource:
         sorted_metas = sorted(summaries, key=lambda c: c.last_modified_ms, reverse=True)
         live_checked = 0
         for meta in sorted_metas:
+            if not _within_window(meta.last_modified_ms):
+                continue
             cid = meta.conversation_id
             meta_haystack = " ".join((
                 meta.display_title,
@@ -1086,6 +1124,8 @@ class AntigravitySource:
         for cid, hit in hits_by_cid.items():
             meta = by_cid.get(cid) or self.meta(cid)
             if meta is None:
+                continue
+            if not _within_window(max(meta.last_modified_ms, hit.last_activity_ms)):
                 continue
             results.append((meta, hit))
 
@@ -1186,10 +1226,10 @@ class AntigravitySource:
             try:
                 con.execute("PRAGMA query_only=ON")
                 row = con.execute(
-                    "SELECT COUNT(*), COALESCE(MAX(idx), 0) FROM steps"
+                    "SELECT COUNT(*), COALESCE(MAX(idx), 0), COALESCE(SUM(status), 0) FROM steps"
                 ).fetchone()
                 tail = con.execute(
-                    "SELECT idx, step_type, length(step_payload), "
+                    "SELECT idx, step_type, status, length(step_payload), "
                     "substr(step_payload, 1, 96) FROM steps "
                     "ORDER BY idx DESC LIMIT 8"
                 ).fetchall()
@@ -1199,7 +1239,9 @@ class AntigravitySource:
             return None
         if not row:
             return None
-        digest = hashlib.sha1(repr(tail).encode("utf-8", "replace")).hexdigest()[:16]
+        digest = hashlib.sha1(
+            repr((int(row[2]), tail)).encode("utf-8", "replace")
+        ).hexdigest()[:16]
         return (int(row[0]), int(row[1]), digest)
 
     def _step_rows(self, conversation_id: str,

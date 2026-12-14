@@ -83,7 +83,9 @@ flowchart TD
    - **Rich Diffs, Todos & Subagents**: Translates file edits into colored unified diffs (`edit`/`write`), `update_steps` and `task_boundary` into `todowrite` checklists, and subagent runs into native task cards.
    - **Per-Account & Model Selection (Google + OpenCode Go)**: Exposes `auto` quota-rotation, individual Google OAuth accounts, and OpenCode Go gateway models directly in the App's bottom selectors and routes execution cleanly per session.
    - **FIFO Queue & Send-Now (`steer`)**: Supports queuing follow-up prompts while busy, cancelling queued items cleanly, and promoting items to run next via `steer` / `PATCH /inbox/:id`.
-   - **LAN Peer Collaboration**: Exposes MCP peer tools (`--mcp`) so sessions can discover and query peer instances across a local network.
+   - **Service-First Standalone Execution**: `agy-connector.service` owns the prompt queue, `agy --print` execution, session binding and watchers with zero open `agy-full` sessions; brand-new App sessions bind their created Antigravity conversation to a stable App session ID. TUIs attach optionally.
+   - **Progressive Search & Clean Projects/Titles**: Keyword search starts with the last 7 days, newest-first, and widens on polling (90d → 1y → all), including live unindexed conversations. Conversation subtitles show canonical per-folder projects instead of `agy` placeholders.
+   - **LAN Peer Collaboration & Remote Continuation**: `POST /api/connector/peer/invite` / `/claim` pair instances over the LAN into a 0600 `peers.json` (redacted in API listings); qualified sessions (`ses_<peer>~<uuid>`) can be listed, read, and continued across machines, plus MCP peer tools (`--mcp`).
 
 6. **Self-Healing & CI/CD**
    - Automated release pipeline with GitHub Actions builds and validates release bundles on every tagged release.
@@ -123,7 +125,7 @@ curl -fsSL https://raw.githubusercontent.com/bartman081523/agy/main/install.sh |
 | `agy-socratic` | Runs with dialectical three-move inquiry active. |
 | `agy-symcomp` | Runs with autonomous construct token saver and compaction active. |
 | `agy-infrastruktur` | Infrastructure tools, MCP sync, and context autocompactor. |
-| `agy-connector` | **OpenCode App bridge.** Serves Antigravity sessions over the OpenCode App's HTTP/SSE contract — no OpenCode, no Node. `--mcp` exposes peer tools so one session can question another across the LAN. `pair` issues one-time `/auth/connect/<code>` links; `service install` keeps it running as a systemd user unit (or a detached process). |
+| `agy-connector` | **OpenCode App bridge & standalone service.** Serves Antigravity sessions and executes prompts/queues over the OpenCode App HTTP/SSE contract without OpenCode, Node, or an open TUI. `pair` issues one-time `/auth/connect/<code>` links; `service install` keeps it running as a systemd user unit (or a detached process). LAN peers pair via `/api/connector/peer/invite` + `/claim` and can list/read/continue each other's sessions; `--mcp` exposes peer tools. `install.sh --with-connector` wires the service. |
 
 ---
 

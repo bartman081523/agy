@@ -3864,5 +3864,690 @@ class TestQuotaBadgesMultiSubturnStopAndDeepFork(unittest.TestCase):
         self.assertEqual(len(small["data"]), 3)
 
 
+class TestRegressionWatchCursorProjectsSearchAndStandalone(unittest.TestCase):
+    """Strict regressions for real failures observed in the App."""
+
+    def test_source_signature_changes_on_status_only_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, f"{CID}.db")
+            _steps_db(path, [(0, 15, _pb_string(1, "status only"))])
+            con = sqlite3.connect(path)
+            con.execute("UPDATE steps SET status = 2 WHERE idx = 0")
+            con.commit()
+            con.close()
+            source = AntigravitySource(tmp, os.path.join(tmp, "missing-summaries.db"))
+            before = source.signature(CID)
+            con = sqlite3.connect(path)
+            con.execute("UPDATE steps SET status = 3 WHERE idx = 0")
+            con.commit()
+            con.close()
+            after = source.signature(CID)
+            self.assertNotEqual(before, after,
+                                f"status-only update missed by signature: {before} == {after}")
+
+    def test_cursor_survives_user_id_rebinding_during_scroll_up(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            path = os.path.join(tmp, f"{CID}.db")
+            _steps_db(path, [
+                (0, 14, _pb_string(1, "Frage eins"), _pb_timestamp(1_797_000_000)),
+                (1, 15, _pb_string(1, "Antwort eins"), _pb_timestamp(1_797_000_001)),
+                (2, 14, _pb_string(1, "Frage zwei"), _pb_timestamp(1_797_000_002)),
+                (3, 15, _pb_string(1, "Antwort zwei"), _pb_timestamp(1_797_000_003)),
+            ])
+            server = serve(port=0, password="pw", conv_dir=tmp, state_dir=state_dir)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def get_page(query):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/session/ses_{CID}/message?{query}")
+                req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read().decode())
+
+            try:
+                page1 = get_page("order=desc&limit=2")
+                self.assertTrue(page1["cursor"]["next"])
+                first_ids = {m["id"] for m in page1["data"]}
+                # A client-admitted prompt binds the persisted user step to the client ID.
+                st = server.connector_state
+                with st._lock:
+                    st._user_idx_ids[(CID, 2)] = "msg_client_rebound_two"
+                page2 = get_page(f"cursor={quote(page1['cursor']['next'])}&limit=2")
+                self.assertTrue(page2["data"],
+                                "scroll-up cursor became an empty page after user ID binding")
+                second_ids = {m["id"] for m in page2["data"]}
+                self.assertEqual(first_ids & second_ids, set())
+                self.assertTrue(any("eins" in json.dumps(m) for m in page2["data"]),
+                                f"older page did not continue at older turns: {page2['data']}")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_watcher_ignores_completed_text_enrichment_and_user_rebind(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            path = os.path.join(tmp, f"{CID}.db")
+            _steps_db(path, [
+                (0, 14, _pb_string(1, "Alte Frage"), _pb_timestamp(1_797_000_000)),
+                (1, 15, _pb_string(1, "Alte Antwort"), _pb_timestamp(1_797_000_001)),
+            ])
+            server = serve(port=0, password="pw", conv_dir=tmp, state_dir=state_dir)
+            state = server.connector_state
+            state._watch_interval = 0.05
+            state.watch_quietly(CID)
+            channel = state.events.subscribe(["session.*"])
+            state.start_watcher()
+            try:
+                # Completed assistant text gets enriched in place (same role/idx, prefix extended).
+                con = sqlite3.connect(path)
+                con.execute(
+                    "UPDATE steps SET step_payload = ? WHERE idx = 1",
+                    (_pb_string(1, "Alte Antwort erweitert"),),
+                )
+                con.commit()
+                con.close()
+                time.sleep(0.25)
+                events = []
+                while not channel.empty():
+                    events.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+                types = [e["type"] for e in events]
+                self.assertNotIn("session.revert.committed", types,
+                                 f"benign completed enrichment triggered false revert: {events}")
+
+                # Rebinding an already persisted user turn to a client ID must not revert either,
+                # even when another external turn arrives in the same watcher tick.
+                while not channel.empty():
+                    channel.get_nowait()
+                with state._lock:
+                    state._user_idx_ids[(CID, 0)] = "msg_client_rebound_zero"
+                con = sqlite3.connect(path)
+                con.execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, ?)",
+                    (2, _pb_string(1, "Externe Frage"), _pb_timestamp(1_797_000_010)),
+                )
+                con.execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)",
+                    (3, _pb_string(1, "Externe Antwort"), _pb_timestamp(1_797_000_011)),
+                )
+                con.commit()
+                con.close()
+                time.sleep(0.3)
+                later = []
+                while not channel.empty():
+                    later.append(json.loads(channel.get_nowait()[len("data: "):].strip()))
+                later_types = [e["type"] for e in later]
+                self.assertNotIn("session.revert.committed", later_types,
+                                 f"user ID rebind triggered false revert: {later}")
+                self.assertIn("session.text.ended", later_types)
+            finally:
+                state.events.unsubscribe(channel)
+                server.server_close()
+
+    def test_placeholder_project_ids_do_not_collapse_distinct_folders(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            dirs = {}
+            for name in ("elektron-net", "riemann", "openchrome"):
+                d = os.path.join(tmp, name)
+                os.makedirs(d, exist_ok=True)
+                dirs[name] = d
+            cids = [f"a000000{i}-1111-4000-8000-00000000000{i}" for i in range(1, 4)]
+            rows_summary = []
+            for i, name in enumerate(("elektron-net", "riemann", "openchrome")):
+                cid = cids[i]
+                _steps_db(os.path.join(tmp, f"{cid}.db"), [
+                    (0, 14, _pb_string(1, cid) + _pb_string(5, f"Arbeit an {name}")),
+                ])
+                rows_summary.append((
+                    cid, "", "", 1, f"2026-12-1{i + 1} 10:00:00+00:00",
+                    json.dumps([f"file://{dirs[name]}"]), "default-cli-project",
+                ))
+            summaries = os.path.join(tmp, "summaries.db")
+            _summaries_db(summaries, rows_summary)
+            history = os.path.join(tmp, "history.db")
+            _history_db(
+                history,
+                sessions=[
+                    (cids[1], dirs["riemann"], "riemann", "", "", "2026-12-12T09:00:00Z",
+                     "2026-12-12T10:00:00Z", "Baue eine Nullstellensuche für Riemann"),
+                    (cids[0], dirs["elektron-net"], "elektron-net", "", "", "2026-12-11T09:00:00Z",
+                     "2026-12-11T10:00:00Z", ""),
+                ],
+                events=[],
+            )
+            server = serve(
+                port=0, password="pw", conv_dir=tmp, summaries_db=summaries,
+                state_dir=state_dir, history_db_path=history, brain_dirs=[],
+            )
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def req(path, method="GET", body=None):
+                data = None if body is None else json.dumps(body).encode()
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data)
+                r.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+                if data is not None:
+                    r.add_header("Content-Type", "application/json")
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    raw = resp.read().decode()
+                    return resp.status, (json.loads(raw) if raw else None)
+
+            try:
+                _, projects = req("/api/project")
+                names = {p.get("name") for p in projects}
+                self.assertTrue({"elektron-net", "riemann", "openchrome"}.issubset(names),
+                                f"projects collapsed or misnamed: {projects}")
+                pids = {p["id"] for p in projects if p.get("name") in {"elektron-net", "riemann", "openchrome"}}
+                self.assertEqual(len(pids), 3)
+                self.assertNotIn("default-cli-project", {p["id"] for p in projects})
+                _, sessions = req("/api/session?limit=20")
+                by_cid = {s["id"]: s for s in sessions["data"]}
+                session_pids = {by_cid[f"ses_{cid}"]["projectID"] for cid in cids}
+                self.assertEqual(len(session_pids), 3,
+                                 f"distinct folders share one projectID: {by_cid}")
+                self.assertNotIn("default-cli-project", session_pids)
+                riemann_title = by_cid[f"ses_{cids[1]}"]["title"]
+                self.assertIn("Nullstellensuche", riemann_title)
+                self.assertNotIn("· Session", riemann_title)
+
+                # Rename works and stays attached to the correct canonical project.
+                st, _ = req(f"/api/session/ses_{cids[0]}", method="PATCH", body={"title": "Wallet Fix"})
+                self.assertEqual(st, 204)
+                _, renamed = req(f"/api/session/ses_{cids[0]}")
+                self.assertEqual(renamed["data"]["title"], "Wallet Fix")
+                self.assertEqual(renamed["data"]["location"]["directory"], dirs["elektron-net"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_search_starts_recent_and_deepens_on_repeated_polling(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            recent = "b0000001-1111-4000-8000-000000000001"
+            old = "b0000002-1111-4000-8000-000000000002"
+            for cid in (recent, old):
+                _steps_db(os.path.join(tmp, f"{cid}.db"), [
+                    (0, 14, _pb_string(1, "Prompt")),
+                ])
+            summaries = os.path.join(tmp, "summaries.db")
+            _summaries_db(summaries, [
+                (recent, "Recent Zeta Project", "zeta", 1, "2026-12-13 12:00:00+00:00",
+                 '["file:///tmp/recent"]', "p1"),
+                (old, "Ancient Zeta Archive", "zeta", 1, "2026-10-01 12:00:00+00:00",
+                 '["file:///tmp/ancient"]', "p2"),
+            ])
+            history = os.path.join(tmp, "history.db")
+            _history_db(history, sessions=[
+                (recent, "/tmp/recent", "recent", "Recent Zeta Project", "", "2026-12-13T11:00:00Z",
+                 "2026-12-13T12:00:00Z", ""),
+                (old, "/tmp/ancient", "ancient", "Ancient Zeta Archive", "", "2026-10-01T11:00:00Z",
+                 "2026-10-01T12:00:00Z", "Alte Zeta Arbeit"),
+            ], events=[])
+            server = serve(
+                port=0, password="pw", conv_dir=tmp, summaries_db=summaries,
+                state_dir=state_dir, history_db_path=history, brain_dirs=[],
+            )
+            server.connector_state.source._search_now_ms = 1_797_206_400_000  # 2026-12-14T00:00Z
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def search():
+                r = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/session?search=Zeta&limit=10")
+                r.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return json.loads(resp.read().decode())["data"]
+
+            try:
+                first = search()
+                self.assertEqual([s["id"] for s in first], [f"ses_{recent}"],
+                                 f"initial search should start with recent 7-day window: {first}")
+                second = search()
+                self.assertEqual([s["id"] for s in second], [f"ses_{recent}", f"ses_{old}"],
+                                 f"repeated polling search did not deepen to older conversations: {second}")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_standalone_service_interrupt_kills_child_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            cid = "c0000001-1111-4000-8000-000000000001"
+            _steps_db(os.path.join(tmp, f"{cid}.db"), [
+                (0, 14, _pb_string(1, "Start")),
+            ])
+            log_path = os.path.join(tmp, "calls.log")
+            fake = os.path.join(tmp, "fake-agy")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, subprocess, sys, time\n"
+                    "prompt = sys.argv[sys.argv.index('--print') + 1]\n"
+                    f"open({log_path!r}, 'a').write(prompt + '\\n')\n"
+                    "if prompt == 'StopMe':\n"
+                    "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n"
+                    "    print(json.dumps({'event': 'init', 'init': {}}), flush=True)\n"
+                    "    print(json.dumps({'event': 'step_update', 'step_update': "
+                    "{'step_type': 'agent_response', 'text_delta': 'Start'}}), flush=True)\n"
+                    "    time.sleep(30)\n"
+                    "else:\n"
+                    "    print(json.dumps({'event': 'result', 'result': "
+                    "{'status': 'SUCCESS', 'response': 'done ' + prompt}}), flush=True)\n"
+                )
+            os.chmod(fake, 0o755)
+            tui_dir = os.path.join(tmp, "no-tui")
+            os.makedirs(tui_dir, exist_ok=True)
+            server = serve(
+                port=0, password="pw", conv_dir=tmp, state_dir=state_dir,
+                agy_command=[fake],
+            )
+            server.connector_state.tui_dir = tui_dir
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def req(path, method="GET", body=None):
+                data = None if body is None else json.dumps(body).encode()
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data)
+                r.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+                if data is not None:
+                    r.add_header("Content-Type", "application/json")
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    raw = resp.read().decode()
+                    return resp.status, (json.loads(raw) if raw else None)
+
+            try:
+                st, _ = req(f"/api/session/ses_{cid}/prompt", method="POST",
+                            body={"id": "stop-1", "text": "StopMe"})
+                self.assertEqual(st, 200)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    _, active = req("/api/session/active")
+                    if f"ses_{cid}" in active["data"]:
+                        break
+                    time.sleep(0.03)
+                _, stopped = req(f"/api/session/ses_{cid}/interrupt", method="POST", body={})
+                self.assertEqual(stopped, {"interrupted": True})
+                deadline = time.monotonic() + 2.5
+                active_now = {"data": {"x": {}}}
+                while time.monotonic() < deadline:
+                    _, active_now = req("/api/session/active")
+                    if f"ses_{cid}" not in active_now["data"]:
+                        break
+                    time.sleep(0.05)
+                self.assertNotIn(f"ses_{cid}", active_now["data"],
+                                 "standalone print run stayed active after Stop (child held stdout open)")
+                self.assertFalse(server.connector_state.is_session_running(f"ses_{cid}"))
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_new_app_session_runs_standalone_without_tui_and_binds_created_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            conv_dir = os.path.join(tmp, "convs")
+            workspace = os.path.join(tmp, "workspace")
+            tui_dir = os.path.join(tmp, "no-tui")
+            os.makedirs(conv_dir)
+            os.makedirs(workspace)
+            os.makedirs(tui_dir)
+            created_cid = "e0000001-1111-4000-8000-000000000001"
+            calls_log = os.path.join(tmp, "calls.jsonl")
+            cfg_path = os.path.join(tmp, "fake-cfg.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "created_cid": created_cid,
+                    "conv_dir": conv_dir,
+                    "create_db": True,
+                    "user_payload": (_pb_string(1, "Erste App-Frage")).hex(),
+                    "assistant_payload": (_pb_string(1, "Antwort vom Dienst")).hex(),
+                    "reply": "Antwort vom Dienst",
+                }, fh)
+            fake = os.path.join(tmp, "fake-agy")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sqlite3, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "prompt = args[args.index('--print') + 1]\n"
+                    "conv = args[args.index('--conversation') + 1] if '--conversation' in args else None\n"
+                    f"open({calls_log!r}, 'a').write(json.dumps({{'argv': args, 'prompt': prompt, 'conversation': conv}}) + chr(10))\n"
+                    f"cfg = json.load(open({cfg_path!r}))\n"
+                    "cid = conv or cfg['created_cid']\n"
+                    "if cfg.get('create_db') and conv is None:\n"
+                    f"    con = sqlite3.connect(os.path.join(cfg['conv_dir'], cid + '.db'))\n"
+                    "    con.execute('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)')\n"
+                    "    con.execute('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?)', (bytes.fromhex(cfg['user_payload']),))\n"
+                    "    con.execute('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 15, 3, ?)', (bytes.fromhex(cfg['assistant_payload']),))\n"
+                    "    con.commit(); con.close()\n"
+                    "print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)\n"
+                    "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': cfg['reply'], 'conversation_id': cid}}), flush=True)\n"
+                )
+            os.chmod(fake, 0o755)
+            server = serve(
+                port=0, password="pw", conv_dir=conv_dir, state_dir=state_dir,
+                agy_command=[fake],
+            )
+            server.connector_state.tui_dir = tui_dir
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def req(path, method="GET", body=None):
+                data = None if body is None else json.dumps(body).encode()
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data)
+                r.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+                if data is not None:
+                    r.add_header("Content-Type", "application/json")
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    raw = resp.read().decode()
+                    return resp.status, (json.loads(raw) if raw else None)
+
+            try:
+                st_create, created = req(
+                    "/api/session", method="POST",
+                    body={"title": "Neue Service-Session", "location": {"directory": workspace}},
+                )
+                self.assertEqual(st_create, 200, created)
+                sid = created["data"]["id"]
+                self.assertTrue(os.path.isdir(tui_dir) and not tui_dir.endswith("sock"))
+
+                st_prompt, _ = req(
+                    f"/api/session/{sid}/prompt", method="POST",
+                    body={"id": "msg_first", "text": "Erste App-Frage"},
+                )
+                self.assertEqual(st_prompt, 200)
+                st_wait, _ = req(f"/api/experimental/session/{sid}/wait", method="POST", body={})
+                self.assertEqual(st_wait, 204)
+
+                with open(calls_log, encoding="utf-8") as fh:
+                    first_call = json.loads(fh.readline())
+                self.assertIsNone(
+                    first_call["conversation"],
+                    f"new App session must not pass a non-existent --conversation to agy: {first_call}",
+                )
+
+                st_get, got = req(f"/api/session/{sid}")
+                self.assertEqual(st_get, 200, got)
+                self.assertEqual(got["data"]["id"], sid,
+                                 "binding an actual conversation must keep the stable App session ID")
+                self.assertEqual(got["data"]["location"]["directory"], workspace)
+
+                st_msgs, msgs = req(f"/api/session/{sid}/message?order=asc&limit=50")
+                self.assertEqual(st_msgs, 200, msgs)
+                joined = json.dumps(msgs["data"], ensure_ascii=False)
+                self.assertIn("Erste App-Frage", joined)
+                self.assertIn("Antwort vom Dienst", joined)
+
+                st_prompt2, _ = req(
+                    f"/api/session/{sid}/prompt", method="POST",
+                    body={"id": "msg_second", "text": "Zweite Frage"},
+                )
+                self.assertEqual(st_prompt2, 200)
+                st_wait2, _ = req(f"/api/experimental/session/{sid}/wait", method="POST", body={})
+                self.assertEqual(st_wait2, 204)
+                with open(calls_log, encoding="utf-8") as fh:
+                    calls = [json.loads(line) for line in fh if line.strip()]
+                self.assertGreaterEqual(len(calls), 2)
+                self.assertEqual(calls[1]["conversation"], created_cid,
+                                 f"second prompt must continue the created agy conversation: {calls}")
+                self.assertEqual(calls[1]["prompt"], "Zweite Frage")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_new_app_session_without_sqlite_db_keeps_fallback_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as state_dir:
+            conv_dir = os.path.join(tmp, "convs")
+            tui_dir = os.path.join(tmp, "no-tui")
+            os.makedirs(conv_dir)
+            os.makedirs(tui_dir)
+            fake = os.path.join(tmp, "fake-agy")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "prompt = args[args.index('--print') + 1]\n"
+                    "print(json.dumps({'event': 'result', 'result': "
+                    "{'status': 'SUCCESS', 'response': 'Fallback ' + prompt}}), flush=True)\n"
+                )
+            os.chmod(fake, 0o755)
+            server = serve(
+                port=0, password="pw", conv_dir=conv_dir, state_dir=state_dir,
+                agy_command=[fake],
+            )
+            server.connector_state.tui_dir = tui_dir
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def req(path, method="GET", body=None):
+                data = None if body is None else json.dumps(body).encode()
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data)
+                r.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+                if data is not None:
+                    r.add_header("Content-Type", "application/json")
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    raw = resp.read().decode()
+                    return resp.status, (json.loads(raw) if raw else None)
+
+            try:
+                st_create, created = req("/api/session", method="POST", body={"title": "Ohne DB"})
+                self.assertEqual(st_create, 200, created)
+                sid = created["data"]["id"]
+                st_prompt, _ = req(
+                    f"/api/session/{sid}/prompt", method="POST",
+                    body={"id": "msg_fb", "text": "Hallo"},
+                )
+                self.assertEqual(st_prompt, 200)
+                st_wait, _ = req(f"/api/experimental/session/{sid}/wait", method="POST", body={})
+                self.assertEqual(st_wait, 204)
+                st_msgs, msgs = req(f"/api/session/{sid}/message?order=asc&limit=50")
+                self.assertEqual(st_msgs, 200, msgs)
+                joined = json.dumps(msgs["data"], ensure_ascii=False)
+                self.assertIn("Hallo", joined)
+                self.assertIn("Fallback Hallo", joined)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class TestPeerPairingAndRemoteContinuation(unittest.TestCase):
+    """Two connector instances pair over LAN and continue each other's conversations."""
+
+    def test_pair_list_read_and_continue_peer_conversation(self):
+        from agy_modules.connector import lan, pairing
+
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as state_a, \
+                tempfile.TemporaryDirectory() as tmp_b, tempfile.TemporaryDirectory() as state_b:
+            cid_a = "d0000001-1111-4000-8000-000000000001"
+            cid_b = "d0000002-1111-4000-8000-000000000002"
+            _steps_db(os.path.join(tmp_a, f"{cid_a}.db"), [
+                (0, 14, _pb_string(1, "Lokale Frage A"), _pb_timestamp(1_797_000_000)),
+                (1, 15, _pb_string(1, "Lokale Antwort A"), _pb_timestamp(1_797_000_001)),
+            ])
+            _steps_db(os.path.join(tmp_b, f"{cid_b}.db"), [
+                (0, 14, _pb_string(1, "Tablet Frage B"), _pb_timestamp(1_797_000_000)),
+                (1, 15, _pb_string(1, "Tablet Antwort B"), _pb_timestamp(1_797_000_001)),
+            ])
+            sum_a = os.path.join(tmp_a, "summaries.db")
+            sum_b = os.path.join(tmp_b, "summaries.db")
+            _summaries_db(sum_a, [
+                (cid_a, "Lokaler Chat", "A", 2, "2026-12-13 09:00:00+00:00",
+                 '["file:///tmp/pcproj"]', "p1"),
+            ])
+            _summaries_db(sum_b, [
+                (cid_b, "Tablet Chat", "B", 2, "2026-12-13 10:00:00+00:00",
+                 '["file:///tmp/tabletproj"]', "p2"),
+            ])
+            # B's fake agy appends the continued turn to the conversation DB.
+            calls_b = os.path.join(tmp_b, "calls.log")
+            payload_file = os.path.join(tmp_b, "payloads.json")
+            with open(payload_file, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "cid_b": cid_b,
+                    "user_payload": (_pb_string(1, cid_b) + _pb_string(5, "Weiter vom PC")).hex(),
+                    "assistant_payload": _pb_string(1, "Antwort vom Tablet").hex(),
+                }, fh)
+            fake_b = os.path.join(tmp_b, "fake-agy")
+            with open(fake_b, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sqlite3, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "prompt = args[args.index('--print') + 1]\n"
+                    "cid = args[args.index('--conversation') + 1]\n"
+                    f"open({calls_b!r}, 'a').write(cid + '|' + prompt + '\\n')\n"
+                    f"cfg = json.load(open({payload_file!r}))\n"
+                    f"con = sqlite3.connect({os.path.join(tmp_b, cid_b + '.db')!r})\n"
+                    "max_idx = con.execute('SELECT COALESCE(MAX(idx), -1) FROM steps').fetchone()[0]\n"
+                    "con.execute('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)',"
+                    " (max_idx + 1, bytes.fromhex(cfg['user_payload'])))\n"
+                    "con.execute('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)',"
+                    " (max_idx + 2, bytes.fromhex(cfg['assistant_payload'])))\n"
+                    "con.commit(); con.close()\n"
+                    "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'Antwort vom Tablet'}}), flush=True)\n"
+                )
+            os.chmod(fake_b, 0o755)
+            fake_a = os.path.join(tmp_a, "fake-agy")
+            with open(fake_a, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}), flush=True)\n"
+                )
+            os.chmod(fake_a, 0o755)
+
+            server_b = serve(
+                port=0, password="pw-b", conv_dir=tmp_b, summaries_db=sum_b,
+                state_dir=state_b, agy_command=[fake_b],
+            )
+            port_b = server_b.server_address[1]
+            url_b = f"http://127.0.0.1:{port_b}"
+            threading.Thread(target=server_b.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            # Reserve an address for A and prepare a local pairing token for B to call back.
+            import http.server as _hs
+            probe = _hs.HTTPServer(("127.0.0.1", 0), _hs.BaseHTTPRequestHandler)
+            port_a = probe.server_address[1]
+            probe.server_close()
+            url_a = f"http://127.0.0.1:{port_a}"
+            token_a = pairing.issue_session("pw-a")
+            token_b_init = pairing.issue_session("pw-b")
+
+            def req(port, path, method="GET", body=None, auth=None):
+                data = None if body is None else json.dumps(body).encode()
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, data=data)
+                if auth is not None:
+                    r.add_header("Authorization", "Basic " + b64encode(("opencode:" + auth).encode()).decode())
+                if data is not None:
+                    r.add_header("Content-Type", "application/json")
+                try:
+                    with urllib.request.urlopen(r, timeout=8) as resp:
+                        raw = resp.read().decode()
+                        return resp.status, (json.loads(raw) if raw else None)
+                except urllib.error.HTTPError as exc:
+                    raw = exc.read().decode()
+                    return exc.code, (json.loads(raw) if raw else None)
+
+            server_a = None
+            try:
+                # Pair B <- A across the LAN APIs: one-time invite code + callback peer record.
+                st_inv, invite = req(port_b, "/api/connector/peer/invite", method="POST",
+                                     body={}, auth="pw-b")
+                self.assertEqual(st_inv, 200, invite)
+                claim_body = {
+                    "code": invite["code"],
+                    "name": "pc",
+                    "url": url_a,
+                    "token": token_a,
+                }
+                st_claim, claimed = req(port_b, "/api/connector/peer/claim", method="POST",
+                                        body=claim_body)
+                self.assertEqual(st_claim, 200, claimed)
+                peer_token_b = claimed["data"]["token"]
+                self.assertTrue(peer_token_b)
+
+                # Persisted peer record is 0600 and contains the token without exposing it elsewhere.
+                store_b = os.path.join(state_b, "peers.json")
+                if os.path.exists(store_b):
+                    self.assertEqual(os.stat(store_b).st_mode & 0o777, 0o600)
+                _, peers_b = req(port_b, "/api/connector/peers", auth="pw-b")
+                peer_names_b = {p["name"] for p in peers_b["data"]}
+                self.assertIn("pc", peer_names_b)
+
+                # Store B in A's peer store file and reload at runtime.
+                store_a_path = os.path.join(state_a, "peers.json")
+                store_a = lan.PeerStore(path=store_a_path)
+                store_a.add(url_b, "tablet", peer_token_b)
+                self.assertEqual(os.stat(store_a_path).st_mode & 0o777, 0o600)
+                self.assertNotIn(peer_token_b, repr(store_a.list()))
+
+                server_a = serve(
+                    port=port_a, password="pw-a", conv_dir=tmp_a, summaries_db=sum_a,
+                    state_dir=state_a, agy_command=[fake_a],
+                )
+                threading.Thread(target=server_a.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+                time.sleep(0.1)
+                st_reload, _ = req(port_a, "/api/connector/peer/reload", method="POST",
+                                   body={}, auth="pw-a")
+                self.assertEqual(st_reload, 204)
+
+                # A lists B's session qualified and tagged as peer.
+                st_list, listed = req(port_a, "/api/session?parentID=null&archived=false&order=desc&limit=50", auth="pw-a")
+                self.assertEqual(st_list, 200)
+                remote_id = f"ses_tablet~{cid_b}"
+                by_id = {s["id"]: s for s in listed["data"]}
+                self.assertIn(remote_id, by_id, f"peer session missing: {listed}")
+                self.assertEqual(by_id[remote_id]["metadata"]["peer"], "tablet")
+
+                # B also sees A's local session because claim stored the callback peer.
+                st_b_list, b_listed = req(port_b, "/api/session?parentID=null&archived=false&order=desc&limit=50", auth="pw-b")
+                self.assertEqual(st_b_list, 200)
+                self.assertIn(f"ses_pc~{cid_a}", {s["id"] for s in b_listed["data"]},
+                              f"bidirectional pairing missing A on B: {b_listed}")
+
+                # Read remote session and messages through A.
+                st_get, got = req(port_a, f"/api/session/{remote_id}", auth="pw-a")
+                self.assertEqual(st_get, 200, got)
+                self.assertEqual(got["data"]["id"], remote_id)
+                self.assertEqual(got["data"]["location"]["directory"], "/tmp/tabletproj")
+                st_msg, msgs = req(port_a, f"/api/session/{remote_id}/message?order=desc&limit=20", auth="pw-a")
+                self.assertEqual(st_msg, 200, msgs)
+                self.assertTrue(any(m.get("text") == "Tablet Antwort B" or
+                                    any(p.get("text") == "Tablet Antwort B" for p in (m.get("content") or [])
+                                        if isinstance(p, dict))
+                                    for m in msgs["data"]))
+
+                # Continue the tablet-owned conversation from the PC through A.
+                st_prompt, _ = req(port_a, f"/api/session/{remote_id}/prompt", method="POST",
+                                   body={"id": "msg_from_pc", "text": "Weiter vom PC"}, auth="pw-a")
+                self.assertEqual(st_prompt, 200)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not os.path.exists(calls_b):
+                    time.sleep(0.05)
+                self.assertTrue(os.path.exists(calls_b))
+                self.assertIn(f"{cid_b}|Weiter vom PC", open(calls_b, encoding="utf-8").read())
+                # Wait on B through the proxy, then read the new turn through A.
+                st_wait, _ = req(port_a, f"/api/experimental/session/{remote_id}/wait", method="POST",
+                                 body={}, auth="pw-a")
+                self.assertEqual(st_wait, 204)
+                _, msgs2 = req(port_a, f"/api/session/{remote_id}/message?order=asc&limit=50", auth="pw-a")
+                joined = json.dumps(msgs2["data"], ensure_ascii=False)
+                self.assertIn("Weiter vom PC", joined)
+                self.assertIn("Antwort vom Tablet", joined)
+
+                # Unknown peer namespace is rejected cleanly.
+                st_unknown, _ = req(port_a, f"/api/session/ses_ghost~{cid_b}", auth="pw-a")
+                self.assertEqual(st_unknown, 404)
+            finally:
+                if server_a is not None:
+                    server_a.shutdown()
+                    server_a.server_close()
+                server_b.shutdown()
+                server_b.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

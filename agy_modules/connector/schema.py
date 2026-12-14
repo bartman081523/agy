@@ -91,16 +91,31 @@ _CURSOR_DIRECTIONS = ("previous", "next")
 _CURSOR_ORDERS = ("asc", "desc")
 
 
-def encode_cursor(message_id: str, order: str, direction: str) -> str:
-    """One opaque page cursor, as the App echoes it back."""
-    payload = json.dumps(
-        {"id": message_id, "order": order, "direction": direction},
-        separators=(",", ":"),
-    )
+def encode_cursor(message_id: str, order: str, direction: str,
+                  *, kind: Optional[str] = None,
+                  created: Optional[int] = None,
+                  ordinal: Optional[int] = None) -> str:
+    """One opaque page cursor, as the App echoes it back.
+
+    Besides the anchor ID, carry optional semantic fallback metadata. A user
+    message can be rebound to a client-supplied ID while the App scrolls; the
+    cursor must still find the same position instead of returning an empty
+    page. Older cursors without these fields stay valid.
+    """
+    payload_dict: Dict[str, Any] = {
+        "id": message_id, "order": order, "direction": direction,
+    }
+    if kind:
+        payload_dict["kind"] = kind
+    if created is not None:
+        payload_dict["created"] = int(created)
+    if ordinal is not None:
+        payload_dict["ordinal"] = int(ordinal)
+    payload = json.dumps(payload_dict, separators=(",", ":"))
     return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
 
 
-def decode_cursor(value: str) -> Optional[Dict[str, str]]:
+def decode_cursor(value: str) -> Optional[Dict[str, Any]]:
     """Reverse `encode_cursor`; `None` for anything malformed.
 
     A bad cursor must not become a 500: the reference server answers an
@@ -123,7 +138,17 @@ def decode_cursor(value: str) -> Optional[Dict[str, str]]:
         return None
     if order not in _CURSOR_ORDERS or direction not in _CURSOR_DIRECTIONS:
         return None
-    return {"id": anchor, "order": order, "direction": direction}
+    out: Dict[str, Any] = {"id": anchor, "order": order, "direction": direction}
+    kind = data.get("kind")
+    if isinstance(kind, str) and kind:
+        out["kind"] = kind
+    created = data.get("created")
+    if isinstance(created, (int, float)):
+        out["created"] = int(created)
+    ordinal = data.get("ordinal")
+    if isinstance(ordinal, (int, float)):
+        out["ordinal"] = int(ordinal)
+    return out
 
 
 def encode_session_cursor(

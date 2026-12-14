@@ -35,12 +35,17 @@ Pairing
 it for a session token, which the App then stores in place of the password.
 Rotating the password revokes every token at once.
 
-Writes
-------
-`POST /api/session/<id>/prompt` is the only endpoint that changes state, and it
-does so by launching `agy --print` as a *new* conversation — it never writes to
-an existing conversation database. Antigravity's own store stays append-only
-from agy's side, which is what makes this safe to run next to a live session.
+Service-First & Writes
+----------------------
+`agy-connector.service` owns the prompt queue, execution, watchers and session
+state without requiring an open TUI; a terminal only attaches through the
+optional local UNIX-socket bridge (`tui_bridge`). Antigravity databases are
+opened read-only. `POST /api/session/<id>/prompt` runs `agy --print` in the
+conversation for existing sessions, omits `--conversation` for a brand-new App
+session and binds the created conversation ID to the stable App session ID;
+if no database appears, a fallback transcript is kept in the metadata store.
+Peer-forwarded session calls support listing, reading, and continuation across
+paired instances (with a hop header to prevent loops).
 """
 from __future__ import annotations
 
@@ -56,6 +61,7 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -67,8 +73,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
+
+def URL_HOST(url: str) -> str:
+    return urlparse(url).hostname or url
+
 from . import accounts_catalog, history_search, schema, tui_bridge
-from .lan import PeerRegistry
+from .lan import PEER_HOP_HEADER, Peer, PeerRegistry, PeerStore
 from .meta_store import (
     DEFAULT_CONV_DIR,
     ConnectorMetaStore,
@@ -76,6 +86,7 @@ from .meta_store import (
     resolve_meta_dir,
 )
 from .pairing import (
+    DEFAULT_STATE_DIR,
     CredentialStore,
     PairingStore,
     SESSION_TTL_SECONDS,
@@ -205,6 +216,37 @@ def _project_id_for(directory: str) -> str:
     return digest[:16]
 
 
+_PLACEHOLDER_PROJECT_IDS = frozenset({
+    "",
+    "antigravity",
+    "default",
+    "default-cli-project",
+    "global",
+    "outside-of-project",
+})
+
+
+def _is_placeholder_project_id(project_id: Any) -> bool:
+    return str(project_id or "").strip().lower() in _PLACEHOLDER_PROJECT_IDS
+
+
+def _canonical_project_id(directory: str, *candidates: Any) -> str:
+    """Choose a real per-folder project ID, never Antigravity's placeholder.
+
+    Every live summary row carries ``default-cli-project`` regardless of the
+    workspace directory, so trusting that column collapses all conversations
+    into one project named after whichever folder was seen last. Prefer an
+    explicit non-placeholder override; otherwise hash the actual directory.
+    """
+    for candidate in candidates:
+        if isinstance(candidate, str) and not _is_placeholder_project_id(candidate):
+            return candidate.strip()
+    cleaned = (directory or "").strip()
+    if cleaned:
+        return _project_id_for(cleaned)
+    return "default"
+
+
 def _query_directory(query: Dict[str, List[str]]) -> Optional[str]:
     """Read ``location[directory]`` (OpenCode App deepObject) or ``directory``."""
     raw = (query.get("location[directory]") or query.get("directory") or [None])[0]
@@ -255,7 +297,8 @@ class ConnectorState:
                  accounts_path: Optional[str] = None,
                  settings_path: Optional[str] = None,
                  enable_live_probes: Optional[bool] = None,
-                 catalog: Optional[accounts_catalog.AccountsCatalog] = None) -> None:
+                 catalog: Optional[accounts_catalog.AccountsCatalog] = None,
+                 peers: Optional[List[Any]] = None) -> None:
         self.source = source
         self.password = password
         self.version = version or default_version()
@@ -263,6 +306,22 @@ class ConnectorState:
         self.agy_command = agy_command or ["agy"]
         self.hostname = hostname or socket.gethostname()
         self.events = EventBus()
+        self._explicit_peers: List[Any] = list(peers or [])
+        # Isolated tests must never reach the real user's configured peers.
+        isolated = Path(str(source.conv_dir)).resolve() != DEFAULT_CONV_DIR.resolve()
+        if state_dir:
+            peer_state_dir = state_dir
+        elif isolated:
+            peer_state_dir = str(Path(str(source.conv_dir)).resolve().parent)
+        else:
+            peer_state_dir = DEFAULT_STATE_DIR
+        self.peer_state_dir = peer_state_dir
+        self.peer_store = PeerStore(
+            path=os.path.join(peer_state_dir, "peers.json")
+        )
+        self.peer_invites = PairingStore(
+            directory=peer_state_dir, filename="peer_invites.json"
+        )
         self.peers: List[Any] = []
         self.pairing = PairingStore(directory=state_dir)
         self.credentials = CredentialStore(directory=state_dir)
@@ -296,7 +355,7 @@ class ConnectorState:
         # `agy-full`, i.e. in another process, so `_watch_loop` detects both
         # rewrites (`session.revert.committed`) and appended turns.
         self._watched: Dict[str, Tuple[int, int, str]] = {}
-        self._watched_turns: Dict[str, List[Tuple[int, str, str, str, int]]] = {}
+        self._watched_turns: Dict[str, List[Tuple[int, str, str, str, int, str]]] = {}
         self._watcher: Optional[threading.Thread] = None
         self._watch_interval = 2.0
         self._tui_poll_interval = 0.25
@@ -306,6 +365,33 @@ class ConnectorState:
         self._pending_inbox: Dict[str, List[Dict[str, Any]]] = {}
         self._user_idx_ids: Dict[Tuple[str, int], str] = {}
         self._claimed_msg_ids: Dict[str, Set[str]] = {}
+        self.reload_peers()
+
+    # -- peers -------------------------------------------------------------
+    def reload_peers(self) -> None:
+        """Rebuild the live peer list from the persisted store + CLI peers."""
+        merged: List[Any] = []
+        seen: Set[str] = set()
+        for peer in self._explicit_peers:
+            key = f"{getattr(peer, 'name', '')}|{getattr(peer, 'url', '')}"
+            if key not in seen:
+                seen.add(key)
+                merged.append(peer)
+        for peer in self.peer_store.peers():
+            key = f"{peer.name}|{peer.url}"
+            if key not in seen:
+                seen.add(key)
+                merged.append(peer)
+        self.peers = merged
+
+    def peer_for_session(self, session_id_value: str) -> Optional[Any]:
+        for peer in self.peers:
+            try:
+                if peer.owns(session_id_value):
+                    return peer
+            except Exception:
+                continue
+        return None
 
     # -- active run tracking ----------------------------------------------
     def conversation_lock(self, conversation: str) -> threading.Lock:
@@ -428,10 +514,27 @@ class ConnectorState:
                 proc = run.proc
             if proc is not None and proc.poll() is None:
                 try:
-                    proc.terminate()
-                except OSError:
-                    pass
-        conv = schema.conversation_id(session_id_value)
+                    # Start the headless runner in its own process group so
+                    # Stop reaches helpers (e.g. a child inheriting stdout).
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except (OSError, ProcessLookupError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                if hasattr(os, "killpg"):
+                    def _force_kill() -> None:
+                        time.sleep(0.5)
+                        try:
+                            if proc.poll() is None:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                        except (OSError, ProcessLookupError):
+                            pass
+                    threading.Thread(target=_force_kill, daemon=True).start()
+        conv = self.conversation_for_session(session_id_value) or schema.conversation_id(session_id_value)
         tui_interrupted = False
         if conv is not None:
             tui_info = tui_bridge.ping_tui(conv, directory=self.tui_dir)
@@ -721,20 +824,22 @@ class ConnectorState:
     # -- change watcher ---------------------------------------------------
     def _turn_fingerprints(self, conversation: str,
                            items: Optional[List[Dict[str, Any]]] = None
-                           ) -> List[Tuple[int, str, str, str, int]]:
+                           ) -> List[Tuple[int, str, str, str, int, Any]]:
         if items is None:
             items = self.source.turns(conversation, include_tools=True)
         self.reconcile_user_turns(conversation, items)
-        out: List[Tuple[int, str, str, str, int]] = []
+        out: List[Tuple[int, str, str, str, int, Any]] = []
         for turn in items:
             created = turn.get("time_ms")
             if created is None:
                 created = turn["idx"]
             role = turn["role"]
             status = int(turn.get("status", 3))
+            extra: Any = None
             if role == "user":
                 msg_id = self.user_message_id(conversation, turn["idx"], created)
                 digest_src = turn["text"]
+                extra = len(turn["text"])
             elif role == "tool":
                 msg_id = schema.message_id(conversation, turn["idx"], "t", created)
                 tool = turn["tool"]
@@ -743,11 +848,14 @@ class ConnectorState:
                      tool["output"], tool["error_message"]],
                     sort_keys=True,
                 )
+                extra = (tool["id"], tool["name"], tool["state_status"])
             else:
                 msg_id = schema.message_id(conversation, turn["idx"], "a", created)
                 digest_src = turn["text"]
+                text = turn["text"] or ""
+                extra = (len(text), text[:256])
             digest = hashlib.sha1(digest_src.encode("utf-8", "replace")).hexdigest()[:16]
-            out.append((turn["idx"], role, digest, msg_id, status))
+            out.append((turn["idx"], role, digest, msg_id, status, extra))
         return out
 
     def watch(self, conversation: str) -> None:
@@ -924,7 +1032,7 @@ class ConnectorState:
             with self._lock:
                 watched = list(self._watched.items())
             for conversation, previous in watched:
-                session_id_value = schema.session_id(conversation)
+                session_id_value = self.session_id_for_conversation(conversation)
                 if self.is_session_running(session_id_value):
                     continue
                 current = self.source.signature(conversation)
@@ -945,7 +1053,8 @@ class ConnectorState:
                 new_by_key = {(fp[0], fp[1]): fp for fp in new_fp}
                 new_item_by_key = {(t["idx"], t["role"]): t for t in new_items}
                 reverted_at: Optional[str] = None
-                updated_in_place: List[Tuple[Tuple[int, str, str, str, int], Dict[str, Any]]] = []
+                updated_in_place: List[Tuple[Tuple[int, str, str, str, int, Any], Dict[str, Any]]] = []
+                benign_completed: List[Dict[str, Any]] = []
                 for ofp in old_fp:
                     key = (ofp[0], ofp[1])
                     nfp = new_by_key.get(key)
@@ -953,8 +1062,38 @@ class ConnectorState:
                         reverted_at = ofp[3]
                         break
                     if nfp[2] != ofp[2] or nfp[3] != ofp[3] or nfp[4] != ofp[4]:
+                        item = new_item_by_key[key]
                         if ofp[4] < 3:
-                            updated_in_place.append((ofp, new_item_by_key[key]))
+                            updated_in_place.append((ofp, item))
+                        elif ofp[1] == "user" and nfp[2] == ofp[2] and nfp[4] == ofp[4]:
+                            # Only the client-supplied message ID changed: a
+                            # prompt was reconciled onto an already completed
+                            # user step. Never a transcript revert.
+                            continue
+                        elif ofp[1] == "assistant" and nfp[4] >= 3 and nfp[2] != ofp[2]:
+                            old_len, old_prefix = ofp[5] or (0, "")
+                            new_text = item.get("text") or ""
+                            if len(new_text) >= old_len and new_text[:len(old_prefix)] == old_prefix:
+                                # Completed text enriched in place (extended
+                                # after its original content) — refresh the App
+                                # without declaring a rewrite.
+                                benign_completed.append(item)
+                                continue
+                            reverted_at = ofp[3]
+                            break
+                        elif ofp[1] == "tool" and nfp[2] != ofp[2]:
+                            old_tool = ofp[5] or ()
+                            new_tool = nfp[5] or ()
+                            # Same tool call whose result filled in after
+                            # completion is enrichment, not a revert.
+                            if old_tool[:2] == new_tool[:2] and ofp[4] >= 3 and nfp[4] >= 3:
+                                benign_completed.append(item)
+                                continue
+                            reverted_at = ofp[3]
+                            break
+                        elif ofp[1] == "user" and nfp[2] != ofp[2]:
+                            reverted_at = ofp[3]
+                            break
                         else:
                             reverted_at = ofp[3]
                             break
@@ -965,6 +1104,21 @@ class ConnectorState:
                         "to": reverted_at,
                     })
                     continue
+
+                for item in benign_completed:
+                    if item["role"] == "assistant":
+                        created = item.get("time_ms") or item["idx"]
+                        asst_id = schema.message_id(conversation, item["idx"], "a", created)
+                        self.events.publish("session.text.ended", {
+                            "sessionID": session_id_value,
+                            "assistantMessageID": asst_id,
+                            "ordinal": 0,
+                            "text": item["text"],
+                        })
+                    elif item["role"] == "tool":
+                        created = item.get("time_ms") or item["idx"]
+                        asst_id = schema.message_id(conversation, item["idx"], "t", created)
+                        self.publish_tool_finished(session_id_value, asst_id, item["tool"])
 
                 for ofp, item in updated_in_place:
                     created = item.get("time_ms") or item["idx"]
@@ -1060,7 +1214,9 @@ class ConnectorState:
         )
         needs_agent_refresh = cur_agent_raw not in (None, "", "antigravity", "auto") and cur_display_agent != cur_agent_raw
         if not ov and not needs_agent and not needs_model and not needs_agent_refresh:
-            return info
+            pid = info.get("projectID")
+            if pid not in ("", "default-cli-project", "outside-of-project", "global", None):
+                return info
         result = copy.deepcopy(info)
         if needs_agent:
             result["agent"] = def_agent
@@ -1068,6 +1224,10 @@ class ConnectorState:
             result["agent"] = cur_display_agent
         if needs_model:
             result["model"] = {"id": def_model, "providerID": def_prov}
+        directory = (result.get("location") or {}).get("directory") or ""
+        result["projectID"] = _canonical_project_id(
+            directory, result.get("projectID") if not _is_placeholder_project_id(result.get("projectID")) else None
+        )
         if not ov:
             return result
         if isinstance(ov.get("title"), str) and ov["title"]:
@@ -1096,9 +1256,16 @@ class ConnectorState:
             }
         if isinstance(ov.get("directory"), str) and ov["directory"]:
             result["location"] = {"directory": ov["directory"]}
-            result["projectID"] = ov.get("project_id") or _project_id_for(ov["directory"])
+            moved = (info.get("location") or {}).get("directory") != ov["directory"]
+            result["projectID"] = _canonical_project_id(
+                ov["directory"],
+                ov.get("project_id"),
+                None if moved else result.get("projectID"),
+            )
         elif isinstance(ov.get("project_id"), str) and ov["project_id"]:
-            result["projectID"] = ov["project_id"]
+            result["projectID"] = _canonical_project_id(
+                directory, ov["project_id"]
+            )
         if isinstance(ov.get("revert"), dict):
             result["revert"] = copy.deepcopy(ov["revert"])
         if isinstance(ov.get("fork_meta"), dict):
@@ -1128,16 +1295,115 @@ class ConnectorState:
             found = self._sessions.get(session_id_value)
             return self._apply_session_overrides(found) if found is not None else None
 
-    def session_from_meta(self, meta: ConversationMeta) -> Dict[str, Any]:
+    def _bound_conversation_id(self, session_id_value: str) -> Optional[str]:
+        """Actual Antigravity conversation UUID an App session is bound to."""
+        ov = self.meta_store.get_session(session_id_value)
+        bound = ov.get("bound_conversation_id")
+        if isinstance(bound, str) and bound.strip():
+            return schema.conversation_id(bound.strip())
+        return None
+
+    def conversation_for_session(self, session_id_value: str) -> Optional[str]:
+        """Conversation UUID to execute/read for a session (real binding wins)."""
+        stripped = schema.conversation_id(session_id_value)
+        if stripped is None:
+            return None
+        bound = self._bound_conversation_id(session_id_value)
+        return bound or stripped
+
+    def session_id_for_conversation(self, conversation: str) -> str:
+        """Stable App session ID owning an actual Antigravity conversation."""
+        cid = schema.conversation_id(conversation) or conversation
+        with self._lock:
+            candidates = list(self._sessions.keys())
+        for sid in candidates:
+            if sid == schema.session_id(cid):
+                continue
+            if self._bound_conversation_id(sid) == cid:
+                return sid
+        for raw_sid, entry in self.meta_store.all_sessions().items():
+            if entry.get("deleted"):
+                continue
+            sid = schema.session_id(raw_sid)
+            if sid == schema.session_id(cid):
+                continue
+            if self._bound_conversation_id(sid) == cid:
+                return sid
+        return schema.session_id(cid)
+
+    def bound_conversation_map(self) -> Dict[str, str]:
+        """Map actual Antigravity conversation UUID -> stable App session ID."""
+        out: Dict[str, str] = {}
+        for raw_sid, entry in self.meta_store.all_sessions().items():
+            if entry.get("deleted"):
+                continue
+            bound = entry.get("bound_conversation_id")
+            if isinstance(bound, str) and bound.strip():
+                cid = schema.conversation_id(bound.strip())
+                if cid:
+                    out[cid] = schema.session_id(raw_sid)
+        return out
+
+    def rebind_conversation(self, session_id_value: str,
+                            old_conversation: str, new_conversation: str) -> None:
+        """Attach a newly created `agy` conversation to a stable App session."""
+        old_cid = schema.conversation_id(old_conversation) or old_conversation
+        new_cid = schema.conversation_id(new_conversation)
+        if not new_cid or new_cid == old_cid:
+            return
+        self.meta_store.set_session_fields(session_id_value, {
+            "bound_conversation_id": new_cid,
+        })
+        # Replace the generic placeholder title with the real conversation title
+        # once Antigravity has created its database.
+        stored = self.meta_store.get_session(session_id_value)
+        current_title = str(stored.get("title") or "").strip()
+        if not current_title or current_title in {"Neue Antigravity-Session", "Konversation"}:
+            meta = self.source.meta(new_cid)
+            derived = ""
+            if meta is not None:
+                derived = (meta.display_title or "").strip()
+                if derived.startswith("Konversation "):
+                    derived = ""
+            if not derived:
+                derived = (self.source.first_user_message(new_cid) or "").strip()
+            if derived:
+                derived = derived[:120]
+                self.meta_store.set_session_fields(session_id_value, {"title": derived})
+                with self._lock:
+                    local = self._sessions.get(session_id_value)
+                    if isinstance(local, dict):
+                        local["title"] = derived
+        with self._lock:
+            for sid, entries in list(self._pending_inbox.items()):
+                if sid != session_id_value:
+                    continue
+                for entry in entries:
+                    if entry.get("conversation") in (old_cid, old_conversation):
+                        entry["conversation"] = new_cid
+            moved = self._claimed_msg_ids.pop(old_conversation, None)
+            if moved:
+                self._claimed_msg_ids.setdefault(new_cid, set()).update(moved)
+            if old_cid != old_conversation:
+                moved = self._claimed_msg_ids.pop(old_cid, None)
+                if moved:
+                    self._claimed_msg_ids.setdefault(new_cid, set()).update(moved)
+
+    def session_from_meta(self, meta: ConversationMeta,
+                          bound_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         directory = _first_directory(meta.workspace) or os.path.expanduser("~")
         created = meta.last_modified_ms or schema.now_ms()
+        if bound_map is not None:
+            stable_sid = bound_map.get(meta.conversation_id) or schema.session_id(meta.conversation_id)
+        else:
+            stable_sid = self.session_id_for_conversation(meta.conversation_id)
         base = schema.session_info(
-            session_id_value=schema.session_id(meta.conversation_id),
+            session_id_value=stable_sid,
             directory=directory,
             created=created,
             updated=meta.last_modified_ms or created,
             title=meta.display_title,
-            project_id=meta.project_id or _project_id_for(directory),
+            project_id=_canonical_project_id(directory, meta.project_id),
             parent_id=(schema.session_id(meta.parent_id) if meta.parent_id else None),
         )
         return self._apply_session_overrides(base)
@@ -1305,6 +1571,20 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         # session routes below would otherwise never see it.
         if path.startswith("/auth/connect/") and method == "GET":
             return self._handle_connect(unquote(path[len("/auth/connect/"):]))
+
+        if path == "/api/connector/peer/invite" and method == "POST":
+            return self._handle_peer_invite()
+        if path == "/api/connector/peer/claim" and method == "POST":
+            return self._handle_peer_claim()
+        if path == "/api/connector/peers" and method == "GET":
+            return self._handle_peers_list()
+        if path == "/api/connector/peer/reload" and method == "POST":
+            return self._handle_peer_reload()
+
+        # Peer-qualified session IDs (`ses_<peer>~<uuid>`) are routed to the
+        # owning connector before any local handler strips the namespace.
+        if self._maybe_proxy_peer_session(method, path, parsed.query):
+            return
 
         if path in ("/api/info", "/api/server/info") and method == "GET":
             return self._handle_info()
@@ -1679,6 +1959,136 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return
         self._json({"token": token})
 
+    def _handle_peers_list(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._json({"data": self.state.peer_store.list()})
+
+    def _handle_peer_invite(self) -> None:
+        """Issue a one-time code another connector can redeem to pair back."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self._json(self.state.peer_invites.issue())
+
+    def _handle_peer_claim(self) -> None:
+        """Redeem a peer invite; authenticated by the one-time code itself."""
+        body = self._read_json()
+        if body is None:
+            return
+        code = str(body.get("code") or "").strip()
+        if not code or not self.state.peer_invites.consume(code):
+            return self._error("UnauthorizedError", "Invalid or expired peer invite", 401)
+        url = str(body.get("url") or "").strip()
+        name = str(body.get("name") or "").strip() or None
+        if not url:
+            return self._error("InvalidRequestError", "url is required", 400)
+        peer_token = body.get("token")
+        self.state.peer_store.add(url, name, peer_token if isinstance(peer_token, str) else None)
+        self.state.reload_peers()
+        password = self.state.password
+        issued = issue_session(password) if password else ""
+        self._json({"data": {
+            "name": name or URL_HOST(url),
+            "url": url,
+            "token": issued,
+        }})
+
+    def _handle_peer_reload(self) -> None:
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        self._drain_body()
+        self.state.reload_peers()
+        self._json({}, 204)
+
+    def _read_raw_body(self) -> Optional[bytes]:
+        try:
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._body_consumed = True
+            return b""
+        if length > 4 * 1024 * 1024:
+            self._body_consumed = True
+            self.close_connection = True
+            self._error("InvalidRequestError", "Body too large", 413)
+            return None
+        raw = self.rfile.read(length)
+        self._body_consumed = True
+        return raw
+
+    def _send_raw_response(self, status: int, payload: bytes,
+                           content_type: str = "") -> None:
+        self.send_response(status)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "authorization,content-type,x-opencode-ticket")
+        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+        if status in (204, 304):
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_header("Content-Type", content_type or "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _maybe_proxy_peer_session(self, method: str, path: str,
+                                  raw_query: str) -> bool:
+        match = re.match(
+            r"^/(api|api/experimental)/session/([^/]+)(/.*)?$", path
+        )
+        if not match:
+            return False
+        sid = unquote(match.group(2))
+        if "~" not in sid:
+            return False
+        if not self._authorized():
+            self._error("UnauthorizedError", "Authentication required", 401)
+            return True
+        # Never bounce a peer-forwarded request into another peer (A<->B loop).
+        if self.headers.get(PEER_HOP_HEADER):
+            self._error("SessionNotFoundError", "Session not found", 404)
+            return True
+        peer = self.state.peer_for_session(sid)
+        if peer is None:
+            self._error("SessionNotFoundError", "Session not found", 404)
+            return True
+        body = self._read_raw_body()
+        if body is None:
+            return True
+        local_id = sid.split("~", 1)[1]
+        prefix = "/api/experimental/session" if match.group(1) == "api/experimental" else "/api/session"
+        rest = match.group(3) or ""
+        remote_path = f"{prefix}/{quote(local_id, safe='')}{rest}"
+        status, raw, content_type = peer.forward(
+            method,
+            remote_path,
+            query_string=raw_query,
+            body=body if method in ("POST", "PUT", "PATCH", "DELETE") else None,
+            content_type=self.headers.get("content-type"),
+        )
+        if status == 0:
+            self._error("BadGatewayError", f"Peer {peer.name} is unreachable", 502)
+            return True
+        if status == 200 and method == "GET" and not rest and raw:
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                    payload["data"]["id"] = peer.qualify(payload["data"].get("id", local_id))
+                    metadata = dict(payload["data"].get("metadata") or {})
+                    metadata["peer"] = peer.name
+                    metadata["peerURL"] = peer.url
+                    payload["data"]["metadata"] = metadata
+                    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        self._send_raw_response(status, raw, content_type)
+        return True
+
     def _default_workspace_dir(self) -> str:
         newest = self.state.source.list_conversations(limit=1)
         return (_first_directory(newest[0].workspace) if newest else "") or os.path.expanduser("~")
@@ -1701,13 +2111,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
     def _all_projects_dict(self) -> Dict[str, Dict[str, Any]]:
         projects: Dict[str, Dict[str, Any]] = {}
         for meta in self.state.source.list_conversations(limit=500):
-            if self.state.meta_store.is_deleted(meta.conversation_id):
+            sid = self.state.session_id_for_conversation(meta.conversation_id)
+            if self.state.meta_store.is_deleted(sid):
                 continue
-            ov = self.state.meta_store.get_session(meta.conversation_id)
+            ov = self.state.meta_store.get_session(sid)
             directory = ov.get("directory") or _first_directory(meta.workspace)
             if not directory:
                 continue
-            project_id = ov.get("project_id") or meta.project_id or _project_id_for(directory)
+            project_id = _canonical_project_id(directory, ov.get("project_id"), meta.project_id)
             if project_id in projects:
                 if meta.last_modified_ms > projects[project_id]["time"]["updated"]:
                     projects[project_id]["time"]["updated"] = meta.last_modified_ms
@@ -1726,7 +2137,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             directory = (local.get("location") or {}).get("directory")
             if not directory:
                 continue
-            pid = local.get("projectID") or _project_id_for(directory)
+            pid = _canonical_project_id(directory, local.get("projectID"))
             t = local.get("time") or {}
             created = int(t.get("created") or schema.now_ms())
             updated = int(t.get("updated") or created)
@@ -1764,7 +2175,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         local = self.state.lookup_session(session_id_value)
         conv = schema.conversation_id(session_id_value)
         if local is not None:
-            return conv, local
+            return self.state.conversation_for_session(session_id_value) or conv, local
         if conv is not None and self.state.source.exists(conv):
             return conv, None
         return None
@@ -1998,13 +2409,13 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("UnauthorizedError", "Authentication required", 401)
         if self._read_json(allow_empty=True) is None:
             return
-        conversation = schema.conversation_id(session_id_value)
-        if conversation is None:
+        conv = self.state.conversation_for_session(session_id_value) or schema.conversation_id(session_id_value)
+        if conv is None:
             if self._from_peer(session_id_value) is not None:
                 return self._json({}, HTTPStatus.NO_CONTENT)
             return self._error("InvalidRequestError", "Malformed session id", 400)
         if (self.state.lookup_session(session_id_value) is None
-                and not self.state.source.exists(conversation)):
+                and not self.state.source.exists(conv)):
             return self._error("SessionNotFoundError", "Session not found", 404)
         self.state.wait_session(session_id_value)
         self._json({}, HTTPStatus.NO_CONTENT)
@@ -2040,7 +2451,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if "title" in body and isinstance(body["title"], str):
             stripped = body["title"].strip()
             if not stripped and conv:
-                stripped = (self.state.source.first_user_message(conv) or "").strip()[:120]
+                stripped = (self.state.source.first_user_message(
+                    self.state.conversation_for_session(session_id_value) or conv
+                ) or "").strip()[:120]
             if stripped:
                 new_title = stripped
                 updates["title"] = stripped
@@ -2108,13 +2521,69 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         """`GET /api/session/<id>/message/<msgID>` — one message by ID."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        conversation = schema.conversation_id(session_id_value)
-        if conversation is None or not self.state.source.exists(conversation):
+        conversation = self.state.conversation_for_session(session_id_value)
+        local = self.state.lookup_session(session_id_value)
+        if conversation is None or (local is None and not self.state.source.exists(conversation)):
             return self._error("SessionNotFoundError", "Session not found", 404)
-        for message in self._conversation_messages(conversation):
+        if self.state.source.exists(conversation):
+            messages = self._conversation_messages(conversation)
+        else:
+            messages = copy.deepcopy(
+                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
+            )
+        for message in messages:
             if message["id"] == message_id:
                 return self._json({"data": message})
         self._error("MessageNotFoundError", "Message not found", 404)
+
+    @staticmethod
+    def _message_cursor_info(message: Dict[str, Any],
+                             messages: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Semantic anchor metadata so cursors survive client-ID rebinding."""
+        kind = str(message.get("type") or "")
+        created = int(((message.get("time") or {}).get("created")) or 0)
+        ordinal = 0
+        for candidate in messages:
+            if candidate is message:
+                break
+            if str(candidate.get("type") or "") == kind and int(
+                ((candidate.get("time") or {}).get("created")) or 0
+            ) == created:
+                ordinal += 1
+        return {"kind": kind, "created": created, "ordinal": ordinal}
+
+    def _resolve_message_anchor(self, messages: List[Dict[str, Any]],
+                                decoded: Dict[str, Any]) -> Optional[int]:
+        for position, message in enumerate(messages):
+            if message["id"] == decoded["id"]:
+                return position
+        if "kind" not in decoded or "created" not in decoded:
+            return None
+        kind = decoded.get("kind")
+        created = int(decoded.get("created", 0))
+        ordinal = int(decoded.get("ordinal", 0))
+        seen = 0
+        for position, message in enumerate(messages):
+            if str(message.get("type") or "") != kind:
+                continue
+            if int(((message.get("time") or {}).get("created")) or 0) != created:
+                continue
+            if seen == ordinal:
+                return position
+            seen += 1
+        # Fall back to the closest same-kind timestamp if exact ordinal shifted.
+        best: Optional[int] = None
+        best_delta = None
+        for position, message in enumerate(messages):
+            if str(message.get("type") or "") != kind:
+                continue
+            delta = abs(int(((message.get("time") or {}).get("created")) or 0) - created)
+            if best_delta is None or delta < best_delta:
+                best_delta = delta
+                best = position
+        if best is not None and best_delta is not None and best_delta <= 2000:
+            return best
+        return None
 
     def _conversation_messages(self, conversation: str) -> List[Dict[str, Any]]:
         """The whole transcript, oldest first, idle marker last.
@@ -2131,6 +2600,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         turns = self.state.source.turns(conversation, include_tools=True)
         self.state.reconcile_user_turns(conversation, turns)
         unbound = self.state.delivered_unbound_prompts(conversation)
+        conv_session_id = self.state.session_id_for_conversation(conversation)
         unbound_pos = 0
         messages: List[Dict[str, Any]] = []
 
@@ -2160,7 +2630,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             elif role == "tool":
                 tool = turn["tool"]
                 completed = created if tool["state_status"] != "running" else None
-                agent_id, model_ref = self.state.session_agent_and_model(schema.session_id(conversation))
+                agent_id, model_ref = self.state.session_agent_and_model(conv_session_id)
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "t", created),
                     created,
@@ -2181,7 +2651,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 ))
             else:
                 completed = created if int(turn.get("status", 3)) >= 3 else None
-                agent_id, model_ref = self.state.session_agent_and_model(schema.session_id(conversation))
+                agent_id, model_ref = self.state.session_agent_and_model(conv_session_id)
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "a", created),
                     created,
@@ -3289,6 +3759,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         explicit_parent: Optional[str],
         order: str,
         limit: int,
+        include_peers: bool = True,
     ) -> List[Dict[str, Any]]:
         """Gather sessions matching filters across summaries, history.db, local runs, and peers."""
         by_id: Dict[str, Dict[str, Any]] = {}
@@ -3296,20 +3767,22 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         if search:
             hits = self.state.source.search_conversations(search, limit=max(limit * 4, 300))
+            bound_map = self.state.bound_conversation_map()
             for meta, hit in hits:
-                sid = schema.session_id(meta.conversation_id)
+                sid = bound_map.get(meta.conversation_id) or schema.session_id(meta.conversation_id)
                 if self.state.meta_store.is_deleted(sid):
                     continue
-                item = self.state.session_from_meta(meta)
+                item = self.state.session_from_meta(meta, bound_map=bound_map)
                 by_id[item["id"]] = item
                 if hit.snippet:
                     snippets[item["id"]] = hit.snippet
         else:
+            bound_map = self.state.bound_conversation_map()
             for meta in self.state.source._summaries():
-                sid = schema.session_id(meta.conversation_id)
+                sid = bound_map.get(meta.conversation_id) or schema.session_id(meta.conversation_id)
                 if self.state.meta_store.is_deleted(sid):
                     continue
-                item = self.state.session_from_meta(meta)
+                item = self.state.session_from_meta(meta, bound_map=bound_map)
                 by_id[item["id"]] = item
 
         with self.state._lock:
@@ -3352,21 +3825,49 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                         item["title"] = enriched_title
             filtered.append(item)
 
-        for peer in self.state.peers:
-            try:
-                peer_items = peer.list_sessions(limit=limit)
-            except Exception:
-                continue
-            for peer_item in peer_items:
-                pid = peer_item.get("id")
-                if not pid or pid in by_id:
+        if include_peers:
+            raw_params: Dict[str, str] = {}
+            if search:
+                raw_params["search"] = search
+            if workspace:
+                raw_params["location[directory]"] = workspace
+            if project_filter:
+                raw_params["projectID"] = project_filter
+            if archived_filter:
+                raw_params["archived"] = archived_filter
+            raw_params["order"] = order
+            if explicit_parent:
+                raw_params["parentID"] = explicit_parent
+            else:
+                raw_params["parentID"] = "null"
+            for peer in self.state.peers:
+                try:
+                    query_fn = getattr(peer, "list_sessions_query", None)
+                    if callable(query_fn) and type(peer).list_sessions_query is not Peer.list_sessions_query:
+                        peer_items = peer.list_sessions_query(raw_params, limit=limit)
+                    else:
+                        peer_items = peer.list_sessions(limit=limit)
+                except Exception:
                     continue
-                if tokens:
-                    p_dir = (peer_item.get("location") or {}).get("directory") or ""
-                    p_hay = f"{peer_item.get('title') or ''} {p_dir} {pid}".lower()
-                    if not all(tok in p_hay for tok in tokens):
+                for peer_item in peer_items:
+                    pid = peer_item.get("id")
+                    if not pid or pid in by_id:
                         continue
-                filtered.append(peer_item)
+                    if not self._session_matches_filters(
+                        peer_item,
+                        top_level_only=top_level_only,
+                        explicit_parent=explicit_parent,
+                        workspace=workspace,
+                        project_filter=project_filter,
+                        archived_filter=archived_filter,
+                    ):
+                        continue
+                    if tokens:
+                        p_dir = (peer_item.get("location") or {}).get("directory") or ""
+                        p_hay = f"{peer_item.get('title') or ''} {p_dir} {pid}".lower()
+                        if not all(tok in p_hay for tok in tokens):
+                            continue
+                    filtered.append(peer_item)
 
         filtered.sort(
             key=lambda s: (self._session_sort_ms(s), s.get("id") or ""),
@@ -3408,6 +3909,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             explicit_parent=explicit_parent,
             order=order,
             limit=max(limit, 1),
+            include_peers=not bool(self.headers.get(PEER_HOP_HEADER)),
         )
         page, prev_cur, next_cur, cursor_err = self._paginate_session_items(
             filtered,
@@ -3445,6 +3947,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             if peer_item is not None:
                 return self._json({"data": peer_item})
             return self._error("InvalidRequestError", "Malformed session id", 400)
+        conversation = self.state.conversation_for_session(session_id_value) or conversation
 
         meta = self.state.source.meta(conversation)
         if meta is None:
@@ -3471,6 +3974,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 return self._json(schema.messages_response(peer_messages))
             if self.state.lookup_session(session_id_value) is None:
                 return self._error("InvalidRequestError", "Malformed session id", 400)
+        else:
+            conversation = self.state.conversation_for_session(session_id_value) or conversation
 
         has_db = conversation is not None and self.state.source.exists(conversation)
         local = self.state.lookup_session(session_id_value)
@@ -3504,17 +4009,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             messages = copy.deepcopy(
                 self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
             )
+        full_messages = messages
 
         effective = order
         if direction == "previous":
             effective = "desc" if order == "asc" else "asc"
 
         if decoded is not None:
-            anchor: Optional[int] = None
-            for position, message in enumerate(messages):
-                if message["id"] == decoded["id"]:
-                    anchor = position
-                    break
+            full_messages = messages
+            anchor = self._resolve_message_anchor(full_messages, decoded)
             if anchor is None:
                 return self._json(schema.messages_response([]))
             messages = (messages[anchor + 1:] if effective == "asc"
@@ -3536,11 +4039,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         first = messages[0] if messages else None
         last = messages[-1] if messages else None
+        first_meta = (self._message_cursor_info(first, full_messages)
+                      if first is not None and 'full_messages' in locals() else {})
+        last_meta = (self._message_cursor_info(last, full_messages)
+                     if last is not None and 'full_messages' in locals() else {})
         self._json(schema.messages_response(
             messages,
-            previous=(schema.encode_cursor(first["id"], order, "previous")
+            previous=(schema.encode_cursor(first["id"], order, "previous", **first_meta)
                       if first else None),
-            nxt=(schema.encode_cursor(last["id"], order, "next")
+            nxt=(schema.encode_cursor(last["id"], order, "next", **last_meta)
                  if last else None),
         ))
 
@@ -3635,6 +4142,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return
         before = body.get("before") or body.get("messageID")
         parent = found[1] or self.state._snapshot(session_id_value, found[0] or "")
+        conv = (self.state.conversation_for_session(session_id_value)
+                or found[0] or conv)
         has_db = bool(conv and self.state.source.exists(conv))
         msg_id_to_step: Dict[str, int] = {}
         if has_db and conv is not None:
@@ -3693,7 +4202,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             self.state.source.fork_conversation_db(conv, new_cid, max_step_idx=cutoff_step_idx)
         now = schema.now_ms()
         directory = (parent.get("location") or {}).get("directory") or self._default_workspace_dir()
-        project_id = parent.get("projectID") or _project_id_for(directory)
+        project_id = _canonical_project_id(directory, parent.get("projectID"))
         title = _fork_title(parent.get("title")) or f"Konversation {new_cid[:8]} (fork #1)"
         fork_block = {"sessionID": session_id_value, "boundary": boundary}
         def_agent, def_model, def_prov = self.state.catalog.default_selection()
@@ -3769,7 +4278,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             "delivery": mode,
         })
         if mode == "steer":
-            conversation = schema.conversation_id(session_id_value)
+            conversation = (self.state.conversation_for_session(session_id_value)
+                            or schema.conversation_id(session_id_value))
             if conversation is not None:
                 self._ensure_queue_worker(session_id_value, conversation)
         self._json({}, 204)
@@ -3898,8 +4408,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             text = f"/{body['command']} {args}".strip()
         if not text:
             return self._error("InvalidRequestError", f"{kind} payload must include text", 400)
-        conv = found[0] or bare_conversation_id(session_id_value)
-        if body.get("resume") is False or not found[0]:
+        conv = (self.state.conversation_for_session(session_id_value)
+                or found[0] or bare_conversation_id(session_id_value))
+        if body.get("resume") is False:
             msg = schema.user_message(schema.message_id(conv, schema.now_ms() % 1000000, "u", schema.now_ms()), schema.now_ms(), text)
             msgs = list(self.state.meta_store.get_session(session_id_value).get("fallback_messages") or [])
             msgs.append(msg)
@@ -3907,7 +4418,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._json({"data": msg})
         msg_id = str(body.get("id") or schema.message_id(conv, int(time.time() * 1000) % 1_000_000, "p", schema.now_ms()))
         queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text, delivery="steer")
-        baseline = self.state.source.step_snapshot(conv)
+        baseline = self.state.source.step_snapshot(conv) if self.state.source.exists(conv) else None
         min_idx = baseline["max_idx"] if baseline else -1
         self.state.admit_inbox_prompt(session_id_value, conv, msg_id, text, queued, min_idx, hide_from_inbox=True)
         threading.Thread(
@@ -3954,7 +4465,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if found is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
         body = self._read_json(allow_empty=True) or {}
-        conv = found[0]
+        conv = self.state.conversation_for_session(session_id_value) or found[0]
         if body.get("kind") == "title" or not body:
             title = (self.state.source.first_user_message(conv) if conv else "") or "Konversation"
             title = title.strip()[:120]
@@ -4021,11 +4532,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         found = self._session_exists(session_id_value)
         if found is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
-        conv = found[0]
+        conv = self.state.conversation_for_session(session_id_value) or found[0]
         info = found[1] or self.state._snapshot(session_id_value, conv or "")
-        msgs = self._conversation_messages(conv) if (conv and self.state.source.exists(conv)) else (
-            self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
-        )
+        if conv and self.state.source.exists(conv):
+            msgs = self._conversation_messages(conv)
+        else:
+            msgs = copy.deepcopy(
+                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
+            )
         self._json({"data": {"info": info, "messages": msgs}})
 
     def _handle_session_import(self, query: Dict[str, List[str]]) -> None:
@@ -4176,6 +4690,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         local = self.state.lookup_session(session_id_value)
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
+        conversation = self.state.conversation_for_session(session_id_value) or conversation
 
         # Persist inline agent/model selection when supplied directly on prompt
         override_fields: Dict[str, Any] = {}
@@ -4428,16 +4943,52 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         return "Timed out waiting for TUI turn", True
 
     def _run_prompt_print(self, session_id_value: str, conversation: str,
-                          text: str, run: _ActiveRun) -> Tuple[str, Optional[str]]:
-        """Run headless `agy --conversation <id> --print --output-format stream-json`."""
+                          text: str, run: _ActiveRun,
+                          msg_id: Optional[str] = None) -> Tuple[str, Optional[str]]:
+        """Run headless `agy --print --output-format stream-json`.
+
+        Existing Antigravity conversations are continued with `--conversation`.
+        A brand-new App session has no Antigravity SQLite database yet; current
+        `agy` rejects an unknown `--conversation` with a non-zero error, so the
+        first turn starts a fresh conversation and binds its real UUID to the
+        stable App session ID afterwards.
+        """
         agent_id, model_ref = self.state.session_agent_and_model(session_id_value)
         settings_dir = os.path.join(str(self.state.meta_store.directory), "go-settings")
         collected: List[str] = []
         error: Optional[str] = None
+        conv_exists_at_start = self.state.source.exists(conversation)
+        has_bound_conversation = bool(self.state._bound_conversation_id(session_id_value))
+        continue_existing = conv_exists_at_start or has_bound_conversation
+        conv_before = set()
+        conv_dir = getattr(self.state.source, "conv_dir", None)
+        if not conv_exists_at_start and conv_dir and os.path.isdir(conv_dir):
+            try:
+                conv_before = {name for name in os.listdir(conv_dir) if name.endswith(".db")}
+            except OSError:
+                conv_before = set()
+        discovered_conversation: Optional[str] = None
         assistant_id = schema.message_id(
             conversation, int(time.time() * 1000) % 1_000_000, "r", schema.now_ms()
         )
         step_open = False
+
+        def _capture_conversation_id(source: Any) -> Optional[str]:
+            nonlocal discovered_conversation
+            if discovered_conversation or not isinstance(source, dict):
+                return discovered_conversation
+            for key in ("conversation_id", "conversationID", "conversationId"):
+                raw = source.get(key)
+                if isinstance(raw, str):
+                    parsed = schema.conversation_id(raw.strip())
+                    if parsed:
+                        discovered_conversation = parsed
+                        return parsed
+            conv = source.get("conversation")
+            if isinstance(conv, dict):
+                return _capture_conversation_id(conv)
+            return None
+
         try:
             snap = self.state._snapshot(session_id_value, conversation)
             cwd = (snap.get("location") or {}).get("directory") or ""
@@ -4453,8 +5004,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 base_env=merged_env,
                 settings_dir=settings_dir,
             )
-            command = list(self.state.agy_command) + list(exec_flags) + [
-                "--conversation", conversation,
+            command = list(self.state.agy_command) + list(exec_flags)
+            if continue_existing:
+                command += ["--conversation", conversation]
+            command += [
                 "--print", text,
                 "--output-format", "stream-json",
             ]
@@ -4466,6 +5019,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
             )
             with run.lock:
                 run.proc = proc
@@ -4492,8 +5046,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 # A finished turn arrives as `{"event":"result","result":{...}}`.
                 # `status` is ERROR even when the exit code is 0, and the error
                 # text is the only signal a quota wall produces.
+                if event.get("event") == "init":
+                    init_payload = event.get("init") if isinstance(event.get("init"), dict) else event
+                    _capture_conversation_id(init_payload)
+                    _capture_conversation_id(event)
+                    continue
+
                 result = event.get("result") if isinstance(event.get("result"), dict) else None
                 if result is not None:
+                    _capture_conversation_id(result)
+                    _capture_conversation_id(event)
                     status = result.get("status")
                     if status == "ERROR":
                         error = (result.get("error") or "agy reported an error")[:2000]
@@ -4503,8 +5065,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                             collected.append(response)
                     continue
 
-                if event.get("event") == "init":
-                    continue
+                _capture_conversation_id(event)
 
                 payload = event.get("step_update") or {}
                 step_type = payload.get("step_type")
@@ -4526,7 +5087,18 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                         })
 
             stderr = proc.stderr.read() if proc.stderr else ""
-            proc.wait(timeout=1)
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
             for pipe in (proc.stdout, proc.stderr):
                 if pipe is not None:
                     pipe.close()
@@ -4543,6 +5115,27 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             error = f"{type(exc).__name__}: {exc}"
 
         reply = "".join(collected).strip()
+        if not conv_exists_at_start and not discovered_conversation and conv_dir and os.path.isdir(conv_dir):
+            try:
+                after = {name for name in os.listdir(conv_dir) if name.endswith(".db")}
+                new_dbs = sorted(after - conv_before)
+                if len(new_dbs) == 1:
+                    discovered_conversation = schema.conversation_id(new_dbs[0][:-3])
+            except OSError:
+                pass
+        if discovered_conversation and discovered_conversation != conversation:
+            self.state.rebind_conversation(session_id_value, conversation, discovered_conversation)
+
+        effective_conv = discovered_conversation or conversation
+        if not self.state.source.exists(effective_conv):
+            # Standalone fallback when `agy` produced no conversation DB (e.g.
+            # fake/older CLI or failed turn): keep the transcript in the App so
+            # the conversation remains visible and forkable.
+            if msg_id is not None:
+                self._append_fallback_turn(
+                    session_id_value, effective_conv, msg_id, text, reply, error
+                )
+
         if run.interrupted:
             if step_open:
                 self._emit_step_finish(session_id_value, assistant_id, reply)
@@ -4569,6 +5162,42 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 })
             self._emit_step_finish(session_id_value, assistant_id, reply)
         return reply, None
+
+    def _append_fallback_turn(self, session_id_value: str, conversation: str,
+                              msg_id: str, text: str, reply: str,
+                              error: Optional[str]) -> None:
+        """Persist a standalone transcript turn when no Antigravity DB exists."""
+        now = schema.now_ms()
+        stored = self.state.meta_store.get_session(session_id_value)
+        msgs = [m for m in (stored.get("fallback_messages") or [])
+                if m.get("type") != "idle"]
+        msgs.append(schema.user_message(msg_id, now, text))
+        if reply:
+            agent_id, model_ref = self.state.session_agent_and_model(session_id_value)
+            msgs.append(schema.assistant_message(
+                schema.message_id(conversation, now % 1_000_000, "a", now + 1),
+                now + 1,
+                [schema.text_part(reply)],
+                completed=now + 1,
+                agent=agent_id,
+                model_id=model_ref["id"],
+                provider_id=model_ref["providerID"],
+            ))
+        if error:
+            msgs.append(schema.idle_message(
+                schema.message_id(conversation, now % 1_000_000, "i", now + 2),
+                now + 2,
+                "failed",
+            ))
+        else:
+            msgs.append(schema.idle_message(
+                schema.message_id(conversation, now % 1_000_000, "i", now + 2),
+                now + 2,
+                "succeeded",
+            ))
+        self.state.meta_store.set_session_fields(session_id_value, {
+            "fallback_messages": msgs,
+        })
 
     def _ensure_queue_worker(self, session_id_value: str, conversation: str) -> None:
         with self.state._lock:
@@ -4612,8 +5241,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         write to the same SQLite WAL concurrently (`TRAJ_STORAGE_V1_INVARIANT`).
         Returns True if the run was interrupted by the user.
         """
+        conversation = self.state.conversation_for_session(session_id_value) or conversation
         conv_lock = self.state.conversation_lock(conversation)
         with conv_lock:
+            conversation = self.state.conversation_for_session(session_id_value) or conversation
             use_tui = tui_bridge.has_live_tui(conversation, directory=self.state.tui_dir)
             run = self.state.begin_run(
                 session_id_value, conversation, msg_id, mode="tui" if use_tui else "print"
@@ -4641,7 +5272,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     )
                 if not handled:
                     reply, error = self._run_prompt_print(
-                        session_id_value, conversation, text, run
+                        session_id_value, conversation, text, run, msg_id=msg_id
                     )
 
                 if os.environ.get("AGY_CONNECTOR_QUIET", "0") != "1":
@@ -4671,7 +5302,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     "sessionID": session_id_value,
                     "status": {"type": "idle"},
                 })
+                current_conv = self.state.conversation_for_session(session_id_value) or conversation
                 self.state.refresh_watched(conversation)
+                if current_conv != conversation:
+                    self.state.refresh_watched(current_conv)
                 return bool(run.interrupted)
             finally:
                 self.state.finish_run(session_id_value, run)
@@ -4835,9 +5469,8 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
         accounts_path=resolved_accounts,
         settings_path=resolved_settings,
         enable_live_probes=resolved_probes,
+        peers=peers,
     )
-    if peers:
-        state.peers = peers
 
     handler = type("BoundConnectorHandler", (ConnectorHandler,), {"state": state})
     server = ThreadingHTTPServer((host, port), handler)
@@ -5024,12 +5657,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         os.environ["AGY_CONNECTOR_QUIET"] = "1"
 
     peers: List[Any] = []
-    if args.peer:
+    if args.peer or args.token:
         tokens: Dict[str, str] = {}
         for entry in args.token:
             url, _, token = entry.partition("=")
             tokens[url.strip().rstrip("/")] = token.strip()
         peers = PeerRegistry.from_specs(args.peer, tokens).peers
+    for env_peer in PeerRegistry.from_environment().peers:
+        if not any(
+            getattr(p, "name", None) == env_peer.name
+            or getattr(p, "url", None) == env_peer.url
+            for p in peers
+        ):
+            peers.append(env_peer)
 
     try:
         server = serve(

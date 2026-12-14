@@ -62,7 +62,8 @@ Options:
 EOF
 }
 
-for arg in "$@"; do
+while [ "$#" -gt 0 ]; do
+    arg="$1"
     case "$arg" in
         --dry-run)
             DRY_RUN=1
@@ -83,8 +84,26 @@ for arg in "$@"; do
             CONNECTOR_HOST="${arg#*=}"
             INSTALL_CONNECTOR=1
             ;;
+        --connector-host)
+            if [ "$#" -lt 2 ]; then
+                echo "${RED}Error: --connector-host requires a value${RESET}" >&2
+                exit 2
+            fi
+            CONNECTOR_HOST="$2"
+            shift
+            INSTALL_CONNECTOR=1
+            ;;
         --connector-port=*)
             CONNECTOR_PORT="${arg#*=}"
+            INSTALL_CONNECTOR=1
+            ;;
+        --connector-port)
+            if [ "$#" -lt 2 ]; then
+                echo "${RED}Error: --connector-port requires a value${RESET}" >&2
+                exit 2
+            fi
+            CONNECTOR_PORT="$2"
+            shift
             INSTALL_CONNECTOR=1
             ;;
         --help|-h)
@@ -95,6 +114,7 @@ for arg in "$@"; do
             echo "${YELLOW}Unknown option: ${arg}${RESET}" >&2
             ;;
     esac
+    shift
 done
 
 cat << 'EOF'
@@ -384,26 +404,28 @@ if [ "$INSTALL_CONNECTOR" = "1" ]; then
     CONNECTOR_HOST="${CONNECTOR_HOST:-0.0.0.0}"
     CONNECTOR_PORT="${CONNECTOR_PORT:-47800}"
     if [ "$DRY_RUN" = "1" ]; then
-        echo "    [dry-run] would run: agy-connector service install"
-        echo "    [dry-run] bind ${CONNECTOR_HOST}:${CONNECTOR_PORT}, systemd user unit if available"
+        echo "    [dry-run] would run: agy-connector service install --host ${CONNECTOR_HOST} --port ${CONNECTOR_PORT}"
+        echo "    [dry-run] service install writes systemd user unit (or pidfile fallback) and starts agy-connector on ${CONNECTOR_HOST}:${CONNECTOR_PORT}"
+        echo "    [dry-run] pairing: 'agy-connector pair' for the App, 'POST /api/connector/peer/invite' to pair another agy connector"
     else
         # The service generates and stores a password on first install, so it
         # is printed exactly once here and never echoed again.
+        CONNECTOR_INSTALL_LOG="$(mktemp /tmp/agy-connector-install.XXXXXX 2>/dev/null || echo "/tmp/agy-connector-install.$$")"
         if "${BIN_DIR}/agy-connector" service install \
-                --host "${CONNECTOR_HOST}" --port "${CONNECTOR_PORT}" 2>&1 | tee /tmp/agy-connector-install.$$; then
+                --host "${CONNECTOR_HOST}" --port "${CONNECTOR_PORT}" 2>&1 | tee "${CONNECTOR_INSTALL_LOG}"; then
             CONNECTOR_OK=1
         else
             CONNECTOR_OK=0
         fi
+        rm -f "${CONNECTOR_INSTALL_LOG}" 2>/dev/null || true
         if [ "$CONNECTOR_OK" = "1" ]; then
-            echo "    ✓ Connector service installed."
+            echo "    ✓ Connector service installed and listening on ${CONNECTOR_HOST}:${CONNECTOR_PORT}."
             echo "    Pair a device with: ${CYAN}agy-connector pair${RESET}"
+            echo "    Pair another connector over LAN via POST /api/connector/peer/invite and /claim."
         else
             echo "${YELLOW}    Notice: the connector service could not be installed.${RESET}"
             echo "    Run 'agy-connector service install' manually to see why."
         fi
-        python3 -c "import os,sys; p='/tmp/agy-connector-install.'+str(os.getppid()); os.path.exists(p) and os.unlink(p)" 2>/dev/null || true
-        rm -f /tmp/agy-connector-install.$$ 2>/dev/null || true
     fi
 fi
 

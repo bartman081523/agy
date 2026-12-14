@@ -74,11 +74,12 @@ class PairingStore:
 
     directory: Optional[str] = None
     ttl: int = PAIRING_TTL_SECONDS
+    filename: str = "pairing.json"
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def path(self) -> str:
-        return os.path.join(_state_dir(self.directory), "pairing.json")
+        return os.path.join(_state_dir(self.directory), self.filename)
 
     def _load(self) -> Dict[str, float]:
         data = _read_json(self.path, {})

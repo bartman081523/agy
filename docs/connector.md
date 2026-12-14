@@ -6,9 +6,11 @@ Bun. Er bedient den Wire-Contract der App direkt aus den Antigravity-Datenbanken
 mit Python-Standardbibliothek.
 
 ```
-OpenCode App  ──HTTP/SSE──►  agy-connector  ──read-only──►  conversation_summaries.db
-   (Handy)                    (Python)                       conversations/<id>.db
+OpenCode App  ──HTTP/SSE──►  agy-connector  ──mode=ro──►  conversation_summaries.db
+   (Handy)                    (Python)                      conversations/<id>.db
                                    │
+                                   ├──► agy --print --output-format stream-json
+                                   │       (service-first, ohne offene TUI)
                                    └──HTTP──►  weitere agy-connector im LAN
 ```
 
@@ -36,12 +38,22 @@ agy-connector --host 0.0.0.0 --password 'mein-geheimnis'
 agy-connector --peer http://192.0.2.x:47800#tablet --token http://192.0.2.x:47800=passwort
 ```
 
+Der Dienst ist die primäre Instanz: er besitzt Queue, Ausführung und
+Session-Zustand und arbeitet **ohne offene `agy-full`-TUI**. Ein Terminal ist
+nur ein optionaler Client (siehe „Als Dienst betreiben“).
+
 ## Als Dienst betreiben (empfohlen)
 
 Ein Connector, der nur so lange lebt wie ein Terminalfenster, ist für ein Handy
 nutzlos: die App verbindet bei jedem Aufwachen neu, und jeder Versuch gegen
 einen toten Port heißt „Server nicht erreichbar". Der Dienst hält einen Prozess
 am Laufen, startet ihn nach einem Absturz neu und beim Login wieder.
+
+`agy-connector.service` ist der eigenständige Besitzer der Konversationen:
+Prompt-Queue, Agent-Ausführung (`agy --print`), Session-Bindung, Watcher und
+Peer-Kontakte laufen im Dienst. Die OpenCode App spricht direkt mit ihm; eine
+laufende `agy-full`-TUI ist **nicht** nötig. Ist eine TUI geöffnet, klinkt sie
+sich nur über den lokalen UNIX-Socket (`tui_bridge`) ein und bleibt optional.
 
 ```bash
 agy-connector service install --host 0.0.0.0 --port 47800
@@ -74,10 +86,13 @@ hier und in `tests/test_pairing.py::test_unit_makes_agy_findable`.
 ```bash
 ./install.sh --with-connector
 ./install.sh --with-connector --connector-host=0.0.0.0 --connector-port=47800
+./install.sh --with-connector --connector-host 0.0.0.0 --connector-port 47800
 ```
 
-Ohne die Option wird nichts am Dienst geändert; `--dry-run` zeigt nur, was
-passieren würde.
+Beide Schreibweisen (`--connector-host=H` und `--connector-host H`) werden
+akzeptiert; fehlt der Wert, bricht das Skript mit Exit 2 ab. Ohne die Option
+wird nichts am Dienst geändert; `--dry-run` zeigt nur, was passieren würde
+(einschließlich Dienst-Installation und Pairing-Hinweis).
 
 ## Koppeln (Pairing)
 
@@ -106,6 +121,24 @@ Ein Passwortwechsel entwertet damit **alle** Tokens auf einmal.
 In der App als Server `http://<host>:47800` eintragen, Benutzername beliebig,
 Passwort wie gesetzt — oder den Pairing-Link nutzen.
 
+### Mehrere Connector-Instanzen im LAN koppeln
+
+Jede Instanz (PC, Tablet) läuft als eigener Dienst. Koppeln ohne Passwort-Kopie:
+
+1. Zielinstanz erzeugt einen Einmal-Code: `POST /api/connector/peer/invite`
+   (authentifiziert) → `{"code": "…", "expires_in": 300}`.
+2. Die andere Instanz löst ihn ein: `POST /api/connector/peer/claim` mit
+   `{"code": "…", "url": "http://192.0.2.x:47800", "name": "tablet"}`.
+   Der Eintrag landet in `~/.gemini/antigravity-cli/connector/peers.json`
+   (0600) und die Antwort enthält ein Session-Token für die Gegenrichtung.
+3. `GET /api/connector/peers` listet Peers **ohne** Tokens/Secrets;
+   `POST /api/connector/peer/reload` lädt `peers.json` neu.
+
+Session-IDs des Peers sind qualifiziert: `ses_<peer>~<uuid>`. Listen, Lesen,
+Prompt, Interrupt, Fork usw. werden für solche IDs transparent an den Peer
+weitergeleitet (`X-Agy-Peer-Hop: 1` verhindert Schleifen). So lässt sich eine
+auf dem PC laufende Konversation auf dem Tablet öffnen und dort fortsetzen.
+
 ## Endpunkte
 
 | Methode | Pfad | Zweck |
@@ -117,16 +150,16 @@ Passwort wie gesetzt — oder den Pairing-Link nutzen.
 | GET | `/api/config` | Leere Dokumentliste (die App nutzt dann ihre Defaults) |
 | GET | `/api/session/active` | `{data:{ses_...: {type:"running"}}}` — live aktive Prompt-/TUI-Ausführungen |
 | POST | `/api/experimental/session/<id>/wait` | Blockiert bis Session idle, antwortet `204 No Content` |
-| GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`) |
-| POST | `/api/session` | Leere Session anlegen |
+| GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`); Suche progressiv 7d → 90d → 365d → alle |
+| POST | `/api/session` | Leere Session anlegen; erste Prompt-Ausführung bindet die neue Konversation |
 | GET | `/api/session/<id>` | Eine Session |
 | PATCH | `/api/session/<id>` | Titel/Archiv (204; Antigravity bleibt append-only) |
 | DELETE | `/api/session/<id>` | Nur lokal erzeugte Sessions |
 | GET | `/api/session/<id>/message` | Turns einer Session |
 | GET | `/api/session/<id>/message/<msg>` | Eine Nachricht |
-| POST | `/api/session/<id>/prompt` | Prompt **an die bestehende** Konversation anhängen (`agy --conversation`) |
-| GET | `/api/session/<id>/inbox` | `{data:[]}` — nichts wartet auf Zustellung |
-| POST | `/api/session/<id>/interrupt` | `{interrupted:false}` — kein Agent im Prozess |
+| POST | `/api/session/<id>/prompt` | Queue + Ausführung im Dienst: bestehende Konversation (`--conversation`) oder bindet neu erzeugte |
+| GET | `/api/session/<id>/inbox` | Wartende Queue-Einträge der Session |
+| POST | `/api/session/<id>/interrupt` | Bricht den aktiven Turn inkl. Prozessgruppe/Sub-Turns ab |
 | GET | `/api/session/<id>/diff` | `{data:[]}` — keine Snapshots pro Turn |
 | GET | `/api/session/<id>/permission` | `{data:[]}` |
 | POST | `/api/session/<id>/revert/stage` | Echo der `messageID`, keine Dateien |
@@ -159,27 +192,44 @@ Passwort wie gesetzt — oder den Pairing-Link nutzen.
 | DELETE | `/api/credential/<id>` | 204 |
 | POST | `/api/pair` | Einmal-Code, 5 Minuten gültig |
 | GET | `/auth/connect/<code>` | Code einlösen → `{token}` bzw. Cookie + Redirect |
+| POST | `/api/connector/peer/invite` | LAN-Peer-Kopplung: Einmal-Code ausstellen |
+| POST | `/api/connector/peer/claim` | Peer-Code einlösen und Peer speichern |
+| GET | `/api/connector/peers` | Gekoppelte Peers (ohne Tokens/Secrets) |
+| POST | `/api/connector/peer/reload` | Peer-Liste neu laden |
 | GET | `/api/event` | SSE-Stream, beginnt mit `server.connected` |
 
 Leere Antworten sind hier **keine Platzhalter**, sondern die Wahrheit: der
-Connector hostet keinen Agent-Loop, also gibt es nichts zu unterbrechen, keine
-Inbox und keine Revert-Snapshots. Eine falsche Form wäre schlimmer als eine
-leere, weil die App jede Antwort gegen ihr Schema prüft.
+Connector führt zwar Prompts und Queue im Dienst aus und unterbricht per
+Prozessgruppe, erzeugt aber keine Revert-Snapshots und keine
+Permission-Rückfragen. Eine falsche Form wäre schlimmer als eine leere, weil
+die App jede Antwort gegen ihr Schema prüft.
 
 Auth: HTTP Basic (beliebiger Benutzername + Passwort), Bearer-Token oder
 Session-Cookie — dieselben drei, die die App ohnehin sendet.
 
-## Prompts laufen in der bestehenden Konversation
+## Prompts laufen im Dienst — bestehend oder neu gebunden
 
-`POST /api/session/<id>/prompt` startet **keine** neue Konversation. Der Worker
-ruft
+`POST /api/session/<id>/prompt` läuft vollständig im `agy-connector`-Dienst;
+eine offene TUI ist dafür nicht erforderlich (eine verbundene TUI wird über
+den UNIX-Socket `tui_bridge` mitgenommen). Der Worker ruft bei **bestehenden**
+Konversationen
 
     agy --conversation <conversation-id> --print <text> --output-format stream-json
 
-damit der Turn dort landet, wo der Nutzer ihn erwartet: in Antigravitys eigener
-History. Der alte Handler benutzte `--print=<text>` ohne `--conversation`; die
-App zeigte die Antwort, die Konversation wuchs aber nie — genau der Fehler, den
-man als „die Nachricht kommt nicht an" wahrnimmt.
+auf, damit der Turn dort landet, wo der Nutzer ihn erwartet: in Antigravitys
+eigener History. Bei einer **neu in der App angelegten** Session
+(`POST /api/session`) existiert noch keine Antigravity-DB; dann bleibt
+`--conversation` beim ersten Prompt weg, `agy` legt eine neue Konversation an,
+und der Connector bindet die zurückgemeldete/erkannte Conversation-ID dauerhaft
+an die stabile App-Session-ID (`ses_…`) — auch Queue-Einträge wandern mit.
+Folge-Prompts gehen wieder mit `--conversation`. Liefert `agy` keine DB (z. B.
+Fehler oder älterer CLI), bleibt der Turn als Fallback-Transkript im
+`connector-meta.json` erhalten, damit die Konversation sichtbar und forkbar
+bleibt.
+
+Folge-Prompts werden bei laufendem Turn in der Session-Inbox gequeued (`steer`
+rückt einen Eintrag nach vorn); `Stop` beendet die gesamte Prozessgruppe des
+Turns, auch über mehrere Sub-Turns hinweg.
 
 Der Erfolg wird **aus der Ausgabe** entschieden, nie aus dem Exit-Code: `agy`
 beendet sich bei einer Quota-Wand mal mit 0, mal mit 3, und meldet den Fehler
@@ -246,9 +296,11 @@ Ein reines Großbuchstaben-Wort (`BANANE`, `OK`, `APPFENSTER-TEST-99`) ist ein
 gültiger Kurztext und wird **nicht** als Label oder Token verworfen.
 
 
-- **Lesend.** Die einzige schreibende Aktion ist `POST .../prompt`, und die
-  startet `agy --print` als **neue** Konversation. Eine bestehende
-  Konversations-DB wird nie beschrieben.
+- **Lesend gelesen, schreibend über `agy`.** Der Connector öffnet
+  Antigravity-DBs nur mit `mode=ro`; neue oder fortgesetzte Turns schreibt
+  ausschließlich `agy --print` selbst. Zusätzlicher App-Zustand (Queue,
+  Rebind, Fallback-Transkript, Titel-/Peer-Metadaten) liegt in
+  `connector-meta.json` bzw. `peers.json` (0600).
 - **`mode=ro`** auf jeder SQLite-Verbindung, `PRAGMA query_only=ON`, Timeout
   1 s. Eine laufende `agy`-Session wird nicht gestört; eine gesperrte DB
   liefert eben nichts und wird beim nächsten Tick erneut gelesen.
@@ -307,6 +359,30 @@ Regeln, die der Handler einhält:
 > Der Idle-Marker ist Teil des Transkripts, nicht eine Verzierung der ersten
 > Seite. Läge er nur dort, verschwände er, sobald der Nutzer zurückblättert.
 
+## Suche: progressiv von neu nach alt
+
+`GET /api/session?search=…` fragt zuerst nur die letzten **7 Tage** ab,
+sortiert neueste zuerst. Pollt die App dieselbe Suche weiter, weitet der
+Connector das Fenster auf **90 Tage**, **1 Jahr** und schließlich die gesamte
+Historie aus — frühere Treffer bleiben erhalten, ältere kommen hinzu. Live
+noch nicht in `history.db` indexierte Konversationen (inkl. Brain-Dokumente
+und aktueller Turns) werden mitgeprüft. Voraussetzung ist eine
+stichwortartige Query; leere Queries liefern die normale Session-Liste.
+
+## Projekte, Titel und Watcher-Stabilität
+
+- **Titel:** Bevorzugt `history.db` (`h_last`), sonst `conversation_summaries`
+  (`title`/`preview`), zuletzt ein lesbarer Fallback — Platzhalter wie
+  „Neue Antigravity-Session“ werden beim Rebind ersetzt.
+- **Projekte:** Jede Konversation hängt über `_canonical_project_id` am echten
+  Workspace-Ordner. Antigravitys Platzhalter (`default-cli-project`,
+  `antigravity`, `global`, …) wird nie geteilt; der Untertitel zeigt den
+  Ordner, nicht `agy`.
+- **Watcher/Cursor:** `_watch_loop` verwechselt benigne Meta-Anreicherungen
+  (Titel-/Projekt-Backfill, Rebind) nicht mehr mit einem `revert`; Cursor
+  tragen neben der ID auch semantische Anker (Art/Zeit/Ordinal), sodass
+  hochscrollendes Nachladen nach Message-ID-Rebinding nicht abbricht.
+
 ## Ein Rücksprung in agy-full erreicht die App
 
 Ein Rücksprung passiert in `agy-full`, also in einem **anderen Prozess**. Der
@@ -357,10 +433,16 @@ Ebene entscheidet die Länge.
 
 ## Sessions zwischen Rechnern
 
-Jede Maschine läuft ihren eigenen Connector. Ein Peer ist nur URL + Passwort.
-Session-IDs werden namensraum-qualifiziert: `ses_<peer>~<uuid>`. Das macht eine
-Session von einem anderen Rechner in der App adressierbar — das Öffnen routet
-zurück zum Peer, der sie besitzt, und schreibt dort nichts.
+Jede Maschine läuft ihren eigenen Connector. Peers werden über Einmal-Codes
+gekoppelt (`POST /api/connector/peer/invite` → `/claim`) und in
+`~/.gemini/antigravity-cli/connector/peers.json` (0600, nie über die API
+ausgegeben) gespeichert; alternativ `--peer http://host#name` oder
+`AGY_CONNECTOR_PEERS`. Session-IDs werden namensraum-qualifiziert:
+`ses_<peer>~<uuid>`. Listen und Lesen werden an den Besitzer-Peer geroutet;
+auch schreibende App-Aufrufe (Prompt, Interrupt, Fork usw.) werden über den
+Peer weitergeleitet, sodass eine auf dem PC laufende Konversation auf dem
+Tablet fortgesetzt werden kann. `X-Agy-Peer-Hop` stoppt Weiterleitungsschleifen;
+Tokens/URLs bleiben in `PeerStore.list()` redigiert.
 
 ### MCP-Tools: eine Session fragt die andere
 
@@ -416,14 +498,22 @@ Dialog, und werden verworfen. Ein Transkript aus Kommandozeilen wäre unlesbar.
 
 ## Grenzen — was der Connector *nicht* kann
 
-- **Nicht die ganze App.** Der Vertrag hat 171 Pfade. Bedient sind die, die
-  Liste, Transkript und Live-Events tragen. Datei-Browser, Terminal, Diffs,
-  Formulare, Plugin-Marketplace und Voice fehlen. Die App zeigt diese Flächen
+- **Nicht die ganze App.** Der Vertrag hat 171 Pfade. Bedient sind die Pfade
+  für Sessions, Transkript, Live-Events, Datei-/VCS-Browser, Suche, Queue,
+  Accounts/Modelle und Peer-Kollaboration. Terminal-PTY, Plugin-Marketplace,
+  Voice und Permission-Rückfragen fehlen weiterhin; die App zeigt diese Flächen
   leer oder gar nicht an.
-- **Prompt-Ausführung & TUI-Bridge.** `POST .../prompt` leitet Nachrichten an eine bereits offene `agy-full`-TUI (per lokalem UNIX-Socket `tui_bridge`) weiter, falls die Konversation gerade im Terminal geöffnet ist, oder startet andernfalls headless `agy --conversation <id> --print --output-format stream-json`. SSE-Frames folgen dem OpenCode-Envelope `{"id","created","type","data"}` mit `session.inbox.*`, `session.execution.*`, `session.step.*`, `session.text.*`, `session.status` und `session.revert.committed`.
-- **Kein Schreiben in Peer-Sessions.** Über das Netz wird nur gelesen.
-- **Titel.** `conversation_summaries.title` ist oft leer; dann greift
-  `preview`, sonst `Konversation <id-prefix>`. Die App zeigt das so an.
+- **TUI-Bridge ist optional.** Ohne offene `agy-full` arbeitet der Dienst
+  eigenständig. Ist eine TUI am selben Socket verbunden, nimmt der Dienst sie
+  für Prompts mit; die Autorität über Session-/Queue-Zustand bleibt beim
+  Dienst. SSE-Frames folgen dem OpenCode-Envelope
+  `{"id","created","type","data"}` mit `session.inbox.*`,
+  `session.execution.*`, `session.step.*`, `session.text.*`, `session.status`
+  und `session.revert.committed`.
+- **Peer-Zugriff nur mit Kopplung.** Ohne Peer-Eintrag/Token bleibt eine fremde
+  Session unerreichbar; die API gibt keine Secrets aus.
+- **Titel-Fallback.** Fehlen `history.db` und Summary-Titel, greift `preview`,
+  sonst `Konversation <id-prefix>`.
 
 ## Tests
 
@@ -433,5 +523,7 @@ PYTHONPATH=. python3 -m unittest tests.test_connector -v
 
 Deckt Schema-Formen, OpenCode-SSE-Envelope, `/wait`/`/active`/`/interrupt`,
 `stream-json`-Antworten (`agent_response`), Protobuf-Extraktion, DB-Watcher
-(`session.revert.committed` und externe TUI-Turns), TUI-PTY-Bridge sowie
-HTTP- und LAN-Peer-Verträge ab.
+(`session.revert.committed` und externe TUI-Turns), progressive Suche,
+kanonische Projekt-IDs, Cursor-Stabilität, eigenständige neue App-Sessions mit
+Konversations-Bindung und Fallback-Transkript, TUI-PTY-Bridge sowie HTTP- und
+LAN-Peer-Verträge inklusive Pairing und Fernfortsetzung ab.

@@ -386,6 +386,11 @@ class HistorySearchIndex:
             if not is_low_signal_title(candidate):
                 return truncate_title(candidate)
 
+        # A meaningful last prompt from history.db is real user intent and
+        # beats a short live turn like "Arbeit an <projekt>".
+        if not is_low_signal_title(h_last):
+            return truncate_title(h_last)
+
         if turns_loader is not None:
             try:
                 turn_candidate = _first_meaningful_turn(turns_loader(conversation_id))
@@ -393,9 +398,6 @@ class HistorySearchIndex:
                     return truncate_title(turn_candidate)
             except Exception:
                 pass
-
-        if not is_low_signal_title(h_last):
-            return truncate_title(h_last)
 
         project = workspace_project_name(workspace) or clean_single_line(h_project)
         if project and project != "outside-of-project":

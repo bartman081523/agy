@@ -259,5 +259,28 @@ class TestServiceUnit(unittest.TestCase):
         self.assertTrue(service.unit_path().endswith(service.UNIT_NAME))
 
 
+class TestInstallScriptServiceSetup(unittest.TestCase):
+    def test_install_script_parses_space_connector_options_and_dry_run_service(self):
+        import subprocess
+        install = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "install.sh")
+        syntax = subprocess.run(["bash", "-n", install], capture_output=True, text=True, timeout=15)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        proc = subprocess.run(
+            [
+                "bash", install, "--dry-run", "--no-skills", "--no-prompts", "--no-mcp",
+                "--with-connector", "--connector-host", "127.0.0.1",
+                "--connector-port", "47999",
+            ],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, "HOME": tempfile.mkdtemp(prefix="agy-install-home-")},
+        )
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertNotIn("Unknown option", out)
+        self.assertIn("service install", out)
+        self.assertIn("127.0.0.1", out)
+        self.assertIn("47999", out)
+
+
 if __name__ == "__main__":
     unittest.main()
