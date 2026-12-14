@@ -88,6 +88,25 @@ _UUID_TOKEN_RE = re.compile(
 )
 _HEX_TOKEN_RE = re.compile(r"\b[0-9a-f]{16,}\b", re.I)
 _BOT_TOKEN_RE = re.compile(r"bot-[0-9a-f-]{8,}", re.I)
+# A base64url-style opaque token (`xKUfa_2wBOmHvdIPgOS0gAw`): mixed case with
+# digits, at least 16 characters, no spaces. It is an id, not speech — but it
+# is longer than a short reply, so it must be excluded by name. The mixed case
+# is what separates it from a real all-caps reply (`APPFENSTER-TEST-99`).
+_OPAQUE_TOKEN_RE = re.compile(
+    r"(?=[A-Za-z0-9_-]{16,}$)"
+    r"(?=.*[a-z])(?=.*[A-Z])"
+    r"[A-Za-z0-9_-]+"
+)
+
+# A protobuf field/enum label: `agent_misalignment_response`, `sessionID`,
+# `text_delta`. A label always contains a separator — an underscore or a
+# lower-to-upper transition. A single all-caps word (`BANANE`, `OK`) is a real
+# short reply and must not be mistaken for one.
+_LABEL_RE = re.compile(
+    r"(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+"            # snake_case
+    r"|[a-z]+(?:[A-Z][a-z0-9]*)+"                  # camelCase
+    r"|[a-z][a-z0-9]*[A-Z][A-Z0-9]*(?:_[A-Za-z0-9]+)*)"  # sessionID, textDelta
+)
 
 
 def _read_varint(data: bytes, pos: int) -> Tuple[int, int]:
@@ -107,17 +126,25 @@ def _read_varint(data: bytes, pos: int) -> Tuple[int, int]:
 
 
 def _looks_like_text(payload: bytes) -> bool:
-    """True when the bytes decode as UTF-8 and are almost entirely printable."""
-    if len(payload) < 12:
+    """True when the bytes decode as UTF-8 and are almost entirely printable.
+
+    The length floor must stay low: a short reply is still a reply. `BANANE`
+    is six bytes, and a floor of 12 dropped it, so the App showed the protobuf
+    field name (`agent_misalignment_response`) instead of the answer. The
+    printability check, not the length, is what separates text from framing.
+    """
+    if len(payload) < 2:
         return False
     try:
         text = payload.decode("utf-8")
     except UnicodeDecodeError:
         return False
+    if not text.strip():
+        return False
     printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
     if printable < len(text) * 0.95:
         return False
-    return bool(re.search(r"[A-Za-z\u00c0-\u024f]{3}", text))
+    return bool(re.search(r"[A-Za-z\u00c0-\u024f]{2}", text))
 
 
 def _protobuf_strings(data: bytes, depth: int = 0) -> List[Tuple[int, str]]:
@@ -196,9 +223,24 @@ def _message_from_protobuf(payload: bytes) -> str:
 
     def is_identifier(text: str) -> bool:
         stripped = text.strip()
-        return bool(_UUID_TOKEN_RE.fullmatch(stripped)
-                    or _HEX_TOKEN_RE.fullmatch(stripped)
-                    or _BOT_TOKEN_RE.fullmatch(stripped))
+        if not stripped:
+            return True
+        if (_UUID_TOKEN_RE.fullmatch(stripped)
+                or _HEX_TOKEN_RE.fullmatch(stripped)
+                or _BOT_TOKEN_RE.fullmatch(stripped)):
+            return True
+        # Protobuf field and enum names look like `agent_misalignment_response`
+        # or `sessionID`. They are labels, never a message. Without this a short
+        # reply (`BANANE`, six bytes) loses the "longest leaf" comparison against
+        # a 27-character label and the App renders the label as the answer.
+        if _LABEL_RE.fullmatch(stripped):
+            return True
+        # A base64url token: `xKUfa_2wBOmHvdIPgOS0gAw`. Mixed case, digits,
+        # `_`/`-`, no vowels pattern — never a message, but longer than a short
+        # reply, so it wins the length comparison unless named as an identifier.
+        if _OPAQUE_TOKEN_RE.fullmatch(stripped):
+            return True
+        return False
 
     def is_prose(text: str) -> bool:
         """Prose has several words; identifiers and mime types have one."""
@@ -263,6 +305,66 @@ _TOOL_JSON_RE = re.compile(
     r'^\s*\{\s*"(CommandLine|Command|Path|Target|Prompt|Action|TaskId|'
     r'SearchPath|Query|ResourceURI|URL|Steps|steps)"\s*:'
 )
+
+
+def step_timestamp_ms(metadata: Optional[bytes], idx: int = 0) -> int:
+    """Milliseconds for a step, from its own metadata.
+
+    `metadata` is a protobuf message whose field 1 is a `Timestamp`
+    (`{seconds, nanos}`). The transcript has no other ordering signal the App
+    can use: without this every message carried the request time, so the whole
+    conversation arrived with one identical `time.created` and the App had no
+    way to put it back in order.
+
+    Falls back to a value derived from `idx`, which is monotonic in the same
+    way the steps are, so ordering survives a metadata blob we cannot read.
+    """
+    seconds, nanos = _metadata_timestamp(metadata)
+    if seconds:
+        return seconds * 1000 + (nanos // 1_000_000 if nanos else 0)
+    return idx
+
+
+def _metadata_timestamp(metadata: Optional[bytes]) -> Tuple[int, int]:
+    """(seconds, nanos) from field 1 of a step's metadata blob."""
+    if not metadata:
+        return 0, 0
+    try:
+        tag, pos = _read_varint(metadata, 0)
+        if tag < 0 or (tag & 0x07) != 2:
+            return 0, 0
+        length, pos = _read_varint(metadata, pos)
+        if length < 0 or pos + length > len(metadata):
+            return 0, 0
+        inner = metadata[pos:pos + length]
+        seconds = nanos = 0
+        pos = 0
+        while pos < len(inner):
+            field, pos = _read_varint(inner, pos)
+            if field < 0:
+                break
+            wire = field & 0x07
+            number = field >> 3
+            if wire == 0:
+                value, pos = _read_varint(inner, pos)
+                if number == 1:
+                    seconds = value
+                elif number == 2:
+                    nanos = value
+            elif wire == 1:
+                pos += 8
+            elif wire == 2:
+                length, pos = _read_varint(inner, pos)
+                if length < 0:
+                    break
+                pos += length
+            elif wire == 5:
+                pos += 4
+            else:
+                break
+        return seconds, nanos
+    except (IndexError, ValueError):
+        return 0, 0
 
 
 def _is_dialogue(text: str) -> bool:
@@ -432,6 +534,16 @@ class AntigravitySource:
 
     def steps(self, conversation_id: str) -> List[Tuple[int, int, int, bytes]]:
         """(idx, step_type, status, payload) for one conversation."""
+        return [(r[0], r[1], r[2], r[3])
+                for r in self._step_rows(conversation_id)]
+
+    def _step_rows(self, conversation_id: str) -> List[Tuple[int, int, int, bytes, bytes]]:
+        """(idx, step_type, status, payload, metadata) in insertion order.
+
+        `metadata` carries the step's own timestamp. Without it every message
+        got `now_ms()` and the App had no way to order the transcript — the
+        whole list arrived with one identical `time.created`.
+        """
         path = self._db_path(conversation_id)
         if not os.path.exists(path):
             return []
@@ -440,14 +552,14 @@ class AntigravitySource:
             try:
                 con.execute("PRAGMA query_only=ON")
                 rows = con.execute(
-                    "SELECT idx, step_type, status, step_payload FROM steps "
+                    "SELECT idx, step_type, status, step_payload, metadata FROM steps "
                     "ORDER BY idx"
                 ).fetchall()
             finally:
                 con.close()
         except sqlite3.Error:
             return []
-        return [(r[0], r[1], r[2], r[3] or b"") for r in rows]
+        return [(r[0], r[1], r[2], r[3] or b"", r[4] or b"") for r in rows]
 
     def turns(self, conversation_id: str) -> List[Dict[str, Any]]:
         """User and agent turns, in order, as plain dicts.
@@ -455,9 +567,13 @@ class AntigravitySource:
         Only the two step types that carry prose become messages: user input
         and agent text. Tool calls and checkpoints are framing, not dialogue —
         surfacing them would make the App's transcript unreadable.
+
+        Each turn carries `time_ms` from the step's own metadata, so the App
+        can order the transcript. Falling back to the request time made every
+        message share one timestamp.
         """
         out: List[Dict[str, Any]] = []
-        for idx, step_type, status, payload in self.steps(conversation_id):
+        for idx, step_type, status, payload, metadata in self._step_rows(conversation_id):
             if step_type not in (STEP_USER_MESSAGE, STEP_AGENT_TEXT):
                 continue
             text = self._message_text(payload)
@@ -471,6 +587,7 @@ class AntigravitySource:
                 "role": "user" if step_type == STEP_USER_MESSAGE else "assistant",
                 "text": text,
                 "error": status == STATUS_ERROR,
+                "time_ms": step_timestamp_ms(metadata, idx),
             })
         return out
 

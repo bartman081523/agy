@@ -149,6 +149,35 @@ class TestProtobufExtraction(unittest.TestCase):
     def test_garbage_does_not_raise(self):
         self.assertEqual(_message_from_protobuf(b"\xff\xff\xff\xff"), "")
 
+    def test_short_reply_survives_a_longer_field_label(self):
+        """`BANANE` must beat `agent_misalignment_response`.
+
+        The reply is six bytes, the enum label is 27. Picking the longest leaf
+        made the App render the label as the answer.
+        """
+        payload = (_pb_string(4, "agent_misalignment_response_generation")
+                   + _pb_string(4, "agent_misalignment_response")
+                   + _pb_string(1, "BANANE"))
+        self.assertEqual(_message_from_protobuf(payload), "BANANE")
+
+    def test_short_reply_is_not_dropped_by_a_length_floor(self):
+        """A six-byte message is a message; a floor of 12 dropped it."""
+        payload = _pb_string(1, "OK")
+        self.assertEqual(_message_from_protobuf(payload), "OK")
+
+    def test_all_caps_word_is_not_a_label(self):
+        from agy_modules.connector.sources import _LABEL_RE
+        for word in ("BANANE", "OK", "SUCCESS", "RESOURCE_EXHAUSTED"):
+            self.assertFalse(_LABEL_RE.fullmatch(word), word)
+        for label in ("agent_misalignment_response", "text_delta", "sessionID"):
+            self.assertTrue(_LABEL_RE.fullmatch(label), label)
+
+    def test_opaque_token_does_not_beat_a_short_reply(self):
+        """A 23-char base64 id is longer than `APPFENSTER-TEST-99` but is not speech."""
+        payload = (_pb_string(1, "xKUfa_2wBOmHvdIPgOS0gAw")
+                   + _pb_string(1, "APPFENSTER-TEST-99"))
+        self.assertEqual(_message_from_protobuf(payload), "APPFENSTER-TEST-99")
+
 
 class TestDialogueFilter(unittest.TestCase):
     def test_prose_is_dialogue(self):
@@ -653,6 +682,7 @@ class TestAppSurface(unittest.TestCase):
         self.assertEqual(self._request(
             f"/api/session/ses_{CID}/message/msg_nope")[0], 404)
 
+
     def test_mcp_is_wrapped_in_location(self):
         status, payload = self._request("/api/mcp")
         self.assertEqual(status, 200)
@@ -847,6 +877,61 @@ class TestAppSurface(unittest.TestCase):
         with open(os.path.join(os.path.dirname(os.path.dirname(
                 os.path.abspath(__file__))), "VERSION"), encoding="utf-8") as handle:
             self.assertEqual(payload["version"], handle.read().strip())
+
+
+class TestMessageOrder(unittest.TestCase):
+    """The App sorts the transcript by message ID, as OpenCode does.
+
+    OpenCode's `ascending()` puts a big-endian time value first, so a plain
+    string sort is chronological. An ID that starts with the kind letter
+    (`…a011046` vs `…u011015`) sorts every assistant message before every user
+    message — the transcript comes out grouped by role, not in time order.
+    """
+
+    def test_ids_sort_chronologically(self):
+        early = schema.message_id(CID, 11015, "u", created_ms=1797185240015)
+        late = schema.message_id(CID, 11046, "a", created_ms=1797185388425)
+        self.assertLess(early, late,
+                        f"{early} must sort before {late}")
+
+    def test_kind_letter_does_not_override_time(self):
+        """A user message is never pushed behind an earlier assistant one."""
+        user = schema.message_id(CID, 1, "u", created_ms=1000)
+        assistant = schema.message_id(CID, 2, "a", created_ms=2000)
+        self.assertLess(user, assistant)
+
+    def test_same_step_is_deterministic(self):
+        first = schema.message_id(CID, 42, "a", created_ms=1700000000000)
+        second = schema.message_id(CID, 42, "a", created_ms=1700000000000)
+        self.assertEqual(first, second)
+
+    def test_id_is_schema_valid(self):
+        value = schema.message_id(CID, 7, "u", created_ms=1700000000000)
+        self.assertTrue(value.startswith("msg_"))
+        self.assertTrue(value.isalnum() or "_" in value)
+
+    def test_step_timestamp_is_read_from_metadata(self):
+        """`turns()` must expose the step's own time, not the request time."""
+        from agy_modules.connector.sources import step_timestamp_ms
+        # A metadata blob whose field 1 is Timestamp{seconds: 1797187667}
+        # (varint, no nanos). Built by hand so the decoder is the thing tested.
+        seconds = 1797187667
+        varint = b""
+        value = seconds
+        while True:
+            byte = value & 0x7F
+            value >>= 7
+            varint += bytes([byte | (0x80 if value else 0)])
+            if not value:
+                break
+        inner = b"\x08" + varint
+        metadata = b"\x0a" + bytes([len(inner)]) + inner
+        self.assertEqual(step_timestamp_ms(metadata), seconds * 1000)
+
+    def test_unreadable_metadata_falls_back_to_the_step_index(self):
+        from agy_modules.connector.sources import step_timestamp_ms
+        self.assertEqual(step_timestamp_ms(b"", 99), 99)
+        self.assertEqual(step_timestamp_ms(None, 123), 123)
 
 
 class TestPromptContinuesTheConversation(unittest.TestCase):
