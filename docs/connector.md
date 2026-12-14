@@ -204,7 +204,46 @@ Fehlerpfad `_drain_body()`, `_read_json()` setzt `_body_consumed`, und 204/304
 gehen mit `Content-Length: 0` und ohne Body raus. Wer eine Route ergänzt, die
 vor dem Parsen ablehnt, muss diesen Pfad einhalten.
 
-## Sicherheit
+## Nachrichten-Reihenfolge und IDs
+
+Die App sortiert den Transkript **nach Message-ID**, nicht nach `time.created` —
+so wie OpenCode es mit `ascending()` macht: ein Big-Endian-Zeitwert vorne, damit
+ein einfacher String-Vergleich chronologisch ist.
+
+Daraus folgen zwei Regeln, die beide gebrochen waren:
+
+**1. Die ID trägt die Zeit vorne.** Vorher stand der Kind-Buchstabe vorn
+(`msg_…a011046`, `msg_…u011015`). Alphabetisch kommt `a` vor `i` vor `u`, also
+landeten alle Assistant-Nachrichten vor allen User-Nachrichten und die Idle-Marker
+ans Ende. Jetzt:
+
+    msg_<created_ms:013d><step_index:07d><kind><conversation:8>
+
+**2. `time.created` kommt aus der Step-Metadaten, nicht aus der Anfragezeit.**
+`turns()` liefert `time_ms` aus dem `Timestamp` in `steps.metadata` (Feld 1).
+Vorher fiel jeder Turn auf `now_ms()` zurück — alle Nachrichten hatten denselben
+Zeitstempel, und die App hatte gar kein Sortierkriterium.
+
+> [!WARNING]
+> `now_ms()` darf hier **nie** als Fallback dienen: die ID wird aus dem Wert
+> gebaut, also bekäme derselbe Turn bei jedem Abruf eine andere ID und
+> `GET /api/session/<id>/message/<msg>` fände ihn nicht mehr. Der Fallback ist
+> der Step-Index — deterministisch und monoton.
+
+## Kurze Antworten und Protobuf-Labels
+
+Der Extraktor nimmt den längsten String-Leaf eines Step-Blobs. Drei Fälle haben
+das kaputtgemacht:
+
+| Fall | Symptom | Regel |
+| :--- | :--- | :--- |
+| Antwort kürzer als 12 Bytes | `BANANE` wurde als Binärdaten verworfen | Längen-Untergrenze ist 2, nicht 12 |
+| Feldname länger als die Antwort | App zeigte `agent_misalignment_response` | `_LABEL_RE` erkennt snake_case/camelCase-Labels |
+| Base64-Token länger als die Antwort | App zeigte `xKUfa_2wBOmHvdIPgOS0gAw` | `_OPAQUE_TOKEN_RE`: ≥16 Zeichen mit gemischter Groß-/Kleinschreibung |
+
+Ein reines Großbuchstaben-Wort (`BANANE`, `OK`, `APPFENSTER-TEST-99`) ist ein
+gültiger Kurztext und wird **nicht** als Label oder Token verworfen.
+
 
 - **Lesend.** Die einzige schreibende Aktion ist `POST .../prompt`, und die
   startet `agy --print` als **neue** Konversation. Eine bestehende

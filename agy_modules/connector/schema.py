@@ -41,10 +41,32 @@ def conversation_id(value: str) -> Optional[str]:
     return raw if _UUID_RE.match(raw) else None
 
 
-def message_id(conversation_id: str, step_index: int, kind: str = "m") -> str:
-    """Stable message ID from (conversation, step, kind), so retries are safe."""
-    short = conversation_id.replace("-", "")[:16]
-    return f"{MESSAGE_ID_PREFIX}{short}{kind}{step_index:06d}"
+# Message IDs must sort in transcript order. OpenCode builds them from
+# `ascending()`: a big-endian time value first, so a plain string sort is a
+# chronological sort. Putting the kind letter first (`…a011046`) breaks that —
+# every assistant ID (`a`) sorts before every user ID (`u`) and before every
+# idle marker (`i`), so the App renders the transcript grouped by role instead
+# of in time order. Hence: time, then step, then kind.
+_MESSAGE_TIME_DIGITS = 13   # milliseconds until the year 2286
+_MESSAGE_STEP_DIGITS = 7    # step indices are already > 11000 in long sessions
+
+
+def message_id(conversation_id: str, step_index: int, kind: str = "m",
+               created_ms: Optional[int] = None) -> str:
+    """Stable, *time-sortable* message ID.
+
+    Layout: `msg_<created_ms:013d><step_index:07d><kind><conversation:8>`.
+
+    Sorting the raw strings yields chronological order, which is what the App
+    relies on. `created_ms` defaults to the step index so the ID stays
+    deterministic for a given turn (retries produce the same ID), but callers
+    that know the real timestamp should pass it.
+    """
+    short = conversation_id.replace("-", "")[:8]
+    stamp = int(created_ms if created_ms is not None else step_index)
+    step = int(step_index) % (10 ** _MESSAGE_STEP_DIGITS)
+    return (f"{MESSAGE_ID_PREFIX}{stamp:0{_MESSAGE_TIME_DIGITS}d}"
+            f"{step:0{_MESSAGE_STEP_DIGITS}d}{kind}{short}")
 
 
 def now_ms() -> int:
