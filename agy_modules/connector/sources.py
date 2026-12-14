@@ -20,6 +20,7 @@ locked database returns what it can rather than raising.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
@@ -547,6 +548,40 @@ class AntigravitySource:
         """(idx, step_type, status, payload) for one conversation."""
         return [(r[0], r[1], r[2], r[3])
                 for r in self._step_rows(conversation_id)]
+
+    def signature(self, conversation_id: str) -> Optional[Tuple[int, int, str]]:
+        """A cheap fingerprint of a conversation's transcript.
+
+        A revert does not only append: `agy-full` rewrites the database, so old
+        steps disappear and new ones take their place. `(COUNT(*), MAX(idx))`
+        alone misses a rewrite that keeps the same shape — replacing one step
+        with another leaves both numbers identical, and the App would keep
+        showing the abandoned path. So the fingerprint also digests the newest
+        few payloads, which is where a revert always shows.
+        """
+        path = self._db_path(conversation_id)
+        if not os.path.exists(path):
+            return None
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                con.execute("PRAGMA query_only=ON")
+                row = con.execute(
+                    "SELECT COUNT(*), COALESCE(MAX(idx), 0) FROM steps"
+                ).fetchone()
+                tail = con.execute(
+                    "SELECT idx, step_type, length(step_payload), "
+                    "substr(step_payload, 1, 96) FROM steps "
+                    "ORDER BY idx DESC LIMIT 8"
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
+        if not row:
+            return None
+        digest = hashlib.sha1(repr(tail).encode("utf-8", "replace")).hexdigest()[:16]
+        return (int(row[0]), int(row[1]), digest)
 
     def _step_rows(self, conversation_id: str) -> List[Tuple[int, int, int, bytes, bytes]]:
         """(idx, step_type, status, payload, metadata) in insertion order.

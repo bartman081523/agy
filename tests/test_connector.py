@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from base64 import b64encode
+from urllib.parse import quote
 
 from agy_modules.connector import schema
 from agy_modules.connector.dialogue import score_turn, query_peer
@@ -328,10 +329,18 @@ class TestHttpContract(unittest.TestCase):
         self.assertEqual(item["location"]["directory"], "/tmp")
 
     def test_messages_shape(self):
-        payload = self._get(f"/api/session/ses_{CID}/message")
+        payload = self._get(f"/api/session/ses_{CID}/message?order=asc")
         types = [m["type"] for m in payload["data"]]
         self.assertEqual(types, ["user", "assistant", "idle"])
         self.assertEqual(payload["data"][0]["text"], "Erste Frage bitte")
+
+    def test_messages_default_order_is_newest_first(self):
+        """No `order` means `desc`, and the page still carries both cursors."""
+        payload = self._get(f"/api/session/ses_{CID}/message")
+        types = [m["type"] for m in payload["data"]]
+        self.assertEqual(types, ["idle", "assistant", "user"])
+        self.assertIsNotNone(payload["cursor"]["next"])
+        self.assertIsNotNone(payload["cursor"]["previous"])
 
     def test_unknown_session_is_404(self):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -1018,10 +1027,15 @@ class TestMessageWindow(unittest.TestCase):
         texts = self._texts(self._get("order=asc&limit=3"))
         self.assertIn("Nachricht 0", " | ".join(texts))
 
-    def test_limit_without_order_returns_the_oldest_page(self):
-        """`asc` is the documented default, so an absent order keeps it."""
+    def test_limit_without_order_returns_the_newest_page(self):
+        """`desc` is the default, exactly as the reference server has it.
+
+        The App asks for a page without an order when it refetches, and the
+        newest turns are what it must get; assuming `asc` answered with the
+        first prompt of the previous day.
+        """
         texts = self._texts(self._get("limit=3"))
-        self.assertIn("Nachricht 0", " | ".join(texts))
+        self.assertIn("Nachricht 5", " | ".join(texts))
 
     def test_every_message_carries_its_own_time(self):
         """Identical timestamps leave the App with nothing to sort by."""
@@ -1327,6 +1341,226 @@ class TestConnectorState(unittest.TestCase):
         info = schema.session_info(f"ses_{CID}", "/tmp", 1, 2)
         state.register_session(info)
         self.assertIs(state.lookup_session(f"ses_{CID}"), info)
+
+
+class TestMessagePagination(unittest.TestCase):
+    """The App walks a long transcript with `cursor`; it must be able to.
+
+    The App asks once with `?order=desc&limit=30` and then follows
+    `cursor.next` for older messages. The handler never set a cursor, so a
+    conversation with 1338 messages showed its newest 30 and the rest was
+    unreachable — which reads exactly like "only the last message arrives".
+    """
+
+    T0 = 1_797_000_000_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        rows = []
+        for index in range(6):
+            stamp = self.T0 + index * 60_000
+            rows.append((index, 14 if index % 2 == 0 else 15,
+                         _pb_string(1, f"Nachricht {index}"),
+                         _pb_timestamp(stamp // 1000)))
+        self.path = os.path.join(self.tmp.name, f"{CID}.db")
+        _steps_db(self.path, rows)
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            state_dir=self.state.name)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _page(self, query):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/message?{query}")
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return json.loads(response.read().decode())
+
+    def _texts(self, messages):
+        out = []
+        for message in messages:
+            text = message.get("text") or ""
+            if not text:
+                text = "".join(part.get("text", "")
+                               for part in (message.get("content") or []))
+            out.append(text)
+        return out
+
+    def test_first_page_carries_both_cursors(self):
+        payload = self._page("order=desc&limit=3")
+        self.assertTrue(payload["cursor"]["next"],
+                        "without cursor.next the App cannot ask for older messages")
+        self.assertTrue(payload["cursor"]["previous"])
+
+    def test_next_walks_towards_older_messages(self):
+        first = self._page("order=desc&limit=3")
+        second = self._page(f"cursor={quote(first['cursor']['next'])}")
+        older = self._texts(second["data"])
+        newest = self._texts(first["data"])
+        self.assertIn("Nachricht 2", " | ".join(older),
+                      f"second page is not older: {older}")
+        overlap = set(newest) & set(older)
+        self.assertEqual(overlap, set(),
+                         f"pages overlap, so the App renders duplicates: {overlap}")
+
+    def test_walking_to_the_end_yields_every_message_once(self):
+        seen = []
+        payload = self._page("order=desc&limit=2")
+        seen.extend(m["id"] for m in payload["data"])
+        while payload["cursor"]["next"]:
+            payload = self._page(f"cursor={quote(payload['cursor']['next'])}")
+            if not payload["data"]:
+                break
+            seen.extend(m["id"] for m in payload["data"])
+        self.assertEqual(len(seen), len(set(seen)),
+                         f"a message was returned twice: {seen}")
+        # Six turns plus the idle marker.
+        self.assertEqual(len(seen), 7,
+                         f"walking the cursor lost messages: {len(seen)}")
+
+    def test_previous_walks_back_to_the_newer_end(self):
+        first = self._page("order=desc&limit=3")
+        older = self._page(f"cursor={quote(first['cursor']['next'])}")
+        back = self._page(f"cursor={quote(older['cursor']['previous'])}")
+        texts = self._texts(back["data"])
+        self.assertIn("Nachricht 5", " | ".join(texts),
+                      f"previous did not return towards the newest turn: {texts}")
+
+    def test_cursor_and_order_together_are_rejected(self):
+        first = self._page("order=desc&limit=3")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._page(f"cursor={quote(first['cursor']['next'])}&order=desc")
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_unknown_cursor_is_an_empty_page(self):
+        """A cursor can outlive its anchor — a revert deletes messages."""
+        stale = schema.encode_cursor("msg_00000000000009999999xdeadbeef",
+                                     "desc", "next")
+        payload = self._page(f"cursor={quote(stale)}")
+        self.assertEqual(payload["data"], [])
+        self.assertIsNone(payload["cursor"]["next"])
+
+    def test_garbage_cursor_is_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._page("cursor=not-a-cursor")
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_last_page_yields_nothing_more(self):
+        """The reference server always issues a cursor; the *page* ends it."""
+        payload = self._page("order=desc&limit=50")
+        if payload["cursor"]["next"]:
+            payload = self._page(f"cursor={quote(payload['cursor']['next'])}")
+        self.assertEqual(payload["data"], [],
+                         "a complete transcript must not offer another page")
+
+    def test_idle_marker_survives_paging(self):
+        """The marker is part of the transcript, not a page-one decoration."""
+        payload = self._page("order=desc&limit=50")
+        types = [m["type"] for m in payload["data"]]
+        self.assertIn("idle", types)
+
+
+class TestRevertIsVisible(unittest.TestCase):
+    """A revert rewrites the database; the next read must show the new path.
+
+    `agy-full` deletes the steps after the branch point and appends the new
+    ones. Nothing caches here — but that is exactly the property worth
+    pinning, because a cache would silently keep serving the abandoned path.
+    """
+
+    T0 = 1_797_000_000_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, f"{CID}.db")
+        _steps_db(self.path, [
+            (0, 14, _pb_string(1, "Alte Frage"), _pb_timestamp(self.T0 // 1000)),
+            (1, 15, _pb_string(1, "Alte Antwort"), _pb_timestamp(self.T0 // 1000 + 1)),
+        ])
+        self.server = serve(port=0, password="pw", conv_dir=self.tmp.name,
+                            state_dir=self.state.name)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever,
+                         kwargs={"poll_interval": 0.1}, daemon=True).start()
+        time.sleep(0.2)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _texts(self):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/session/ses_{CID}/message?order=asc")
+        request.add_header("Authorization",
+                           "Basic " + b64encode(b"opencode:pw").decode())
+        with urllib.request.urlopen(request, timeout=5) as response:
+            data = json.loads(response.read().decode())["data"]
+        out = []
+        for message in data:
+            text = message.get("text") or ""
+            if not text:
+                text = "".join(part.get("text", "")
+                               for part in (message.get("content") or []))
+            out.append(text)
+        return out
+
+    def test_rewritten_conversation_shows_the_new_path(self):
+        self.assertIn("Alte Frage", " | ".join(self._texts()))
+
+        # What a revert does: drop everything after the branch point, append
+        # the replacement.
+        con = sqlite3.connect(self.path)
+        con.execute("DELETE FROM steps WHERE idx >= 1")
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+            "VALUES (?, ?, 3, ?, ?)",
+            (1, 14, _pb_string(1, "Neue Frage"),
+             _pb_timestamp(self.T0 // 1000 + 60)),
+        )
+        con.commit()
+        con.close()
+
+        texts = " | ".join(self._texts())
+        self.assertIn("Neue Frage", texts, f"new path missing: {texts}")
+        self.assertNotIn("Alte Antwort", texts,
+                         f"abandoned reply still served: {texts}")
+
+    def test_watcher_notices_the_rewrite(self):
+        """The App learns about a revert without being reopened."""
+        state = self.server.connector_state
+        # Interval before the loop starts: the loop reads it once per tick.
+        state._watch_interval = 0.1
+        state.watch_quietly(CID)
+        channel = state.events.subscribe(["session.updated"])
+        state.start_watcher()
+        try:
+            con = sqlite3.connect(self.path)
+            con.execute("DELETE FROM steps WHERE idx >= 1")
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, ?, 3, ?, ?)",
+                (1, 14, _pb_string(1, "Neue Frage"),
+                 _pb_timestamp(self.T0 // 1000 + 60)),
+            )
+            con.commit()
+            con.close()
+            frame = channel.get(timeout=10)
+        finally:
+            state.events.unsubscribe(channel)
+        self.assertIn("session.updated", frame)
 
 
 if __name__ == "__main__":
