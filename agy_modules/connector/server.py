@@ -1302,7 +1302,17 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         turns = self.state.source.turns(conversation)
         messages: List[Dict[str, Any]] = self._conversation_messages(conversation)
-        messages = messages[-limit:] if limit < len(messages) else messages
+
+        # `order=desc` means "newest first": the App opens a conversation with
+        # that parameter and expects the newest `limit` messages, newest first.
+        # Slicing from the front gave it the oldest ones (a 03:04 message while
+        # the conversation ran at 09:48), so the latest turn never appeared.
+        order = (query.get("order") or ["asc"])[0]
+        descending = order == "desc"
+        if descending:
+            messages = messages[::-1]
+        if limit < len(messages):
+            messages = messages[:limit]
 
         if messages:
             last = turns[-1]
@@ -1311,11 +1321,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             last_time = last.get("time_ms")
             if last_time is None:
                 last_time = last["idx"]
-            messages.append(schema.idle_message(
+            idle = schema.idle_message(
                 schema.message_id(conversation, last["idx"], "i", last_time),
                 last_time,
                 "failed" if last.get("error") else "succeeded",
-            ))
+            )
+            if descending:
+                messages.insert(0, idle)
+            else:
+                messages.append(idle)
 
         self._json(schema.messages_response(messages))
 
