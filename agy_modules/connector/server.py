@@ -213,6 +213,69 @@ class ConnectorState:
         self.credentials = CredentialStore(directory=state_dir)
         self._sessions: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
+        # Conversations the App is currently looking at, with the fingerprint
+        # each one had when it was last read. A revert happens in `agy-full`,
+        # i.e. in another process, so nothing in this server observes it: the
+        # App would keep showing the old path until it was reopened.
+        self._watched: Dict[str, Tuple[int, int, str]] = {}
+        self._watcher: Optional[threading.Thread] = None
+        self._watch_interval = 2.0
+
+    # -- change watcher ---------------------------------------------------
+    def watch(self, conversation: str) -> None:
+        """Start watching a conversation for rewrites (a revert in `agy-full`)."""
+        with self._lock:
+            if conversation in self._watched:
+                return
+            signature = self.source.signature(conversation)
+            if signature is None:
+                return
+            self._watched[conversation] = signature
+        self.start_watcher()
+
+    def watch_quietly(self, conversation: str) -> None:
+        """Record a conversation without starting the loop (tests)."""
+        with self._lock:
+            signature = self.source.signature(conversation)
+            if signature is not None:
+                self._watched[conversation] = signature
+
+    def start_watcher(self) -> None:
+        with self._lock:
+            if self._watcher is not None and self._watcher.is_alive():
+                return
+            thread = threading.Thread(target=self._watch_loop, daemon=True,
+                                      name="ConnectorWatch")
+            self._watcher = thread
+        thread.start()
+
+    def _watch_loop(self) -> None:
+        """Publish `session.updated` when a watched conversation is rewritten.
+
+        Polling rather than inotify: the store is a SQLite file that `agy`
+        writes in WAL mode, so a filesystem event fires on the journal rather
+        than on the content and says nothing about whether the *transcript*
+        changed. A cheap `COUNT(*), MAX(idx)` plus a digest of the newest
+        payloads answers that exactly.
+        """
+        while True:
+            time.sleep(self._watch_interval)
+            with self._lock:
+                watched = list(self._watched.items())
+            for conversation, previous in watched:
+                current = self.source.signature(conversation)
+                if current is None or current == previous:
+                    continue
+                with self._lock:
+                    # Re-read under the lock: a concurrent read may have
+                    # refreshed it, and then there is nothing to announce.
+                    if self._watched.get(conversation) != previous:
+                        continue
+                    self._watched[conversation] = current
+                session_id_value = schema.session_id(conversation)
+                self.events.publish("session.updated", {
+                    "session": self._snapshot(session_id_value, conversation),
+                })
 
     # -- sessions ---------------------------------------------------------
     def session_ids(self) -> List[str]:
@@ -238,6 +301,21 @@ class ConnectorState:
             title=meta.display_title,
             project_id=meta.project_id or "antigravity",
             parent_id=(schema.session_id(meta.parent_id) if meta.parent_id else None),
+        )
+
+    def _snapshot(self, session_id_value: str, conversation: str) -> Dict[str, Any]:
+        """The session as it is now — used when announcing a change."""
+        meta = self.source.meta(conversation)
+        if meta is not None:
+            return self.session_from_meta(meta)
+        local = self.lookup_session(session_id_value)
+        if local is not None:
+            return local
+        return schema.session_info(
+            session_id_value=session_id_value,
+            directory=os.path.expanduser("~"),
+            created=schema.now_ms(),
+            updated=schema.now_ms(),
         )
 
 
@@ -698,11 +776,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._error("MessageNotFoundError", "Message not found", 404)
 
     def _conversation_messages(self, conversation: str) -> List[Dict[str, Any]]:
-        """The transcript with real timestamps.
+        """The whole transcript, oldest first, idle marker last.
 
         `time_ms` comes from each step's metadata. Using `now_ms()` here gave
         every message the same `time.created` (the request time), which left
         the App unable to order the transcript at all.
+
+        The idle marker is part of this list rather than something the page
+        handler tacks on: the App pages through the transcript by cursor, and a
+        message that only exists on page one would vanish the moment the user
+        scrolled back.
         """
         turns = self.state.source.turns(conversation)
         messages: List[Dict[str, Any]] = []
@@ -727,6 +810,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     created,
                     [schema.text_part(turn["text"])],
                 ))
+        if turns:
+            last = turns[-1]
+            last_time = last.get("time_ms")
+            if last_time is None:
+                last_time = last["idx"]
+            messages.append(schema.idle_message(
+                schema.message_id(conversation, last["idx"], "i", last_time),
+                last_time,
+                "failed" if last.get("error") else "succeeded",
+            ))
         return messages
 
     def _handle_inbox_list(self, session_id_value: str) -> None:
@@ -1286,9 +1379,11 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         try:
-            limit = int((query.get("limit") or ["200"])[0])
+            limit = int((query.get("limit") or ["50"])[0])
         except ValueError:
             return self._error("InvalidRequestError", "limit must be a number", 400)
+        if limit < 1:
+            return self._error("InvalidRequestError", "limit must be positive", 400)
 
         conversation = schema.conversation_id(session_id_value)
         if conversation is None:
@@ -1300,38 +1395,72 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
 
-        turns = self.state.source.turns(conversation)
+        # The App reading a conversation is what makes it worth watching for a
+        # revert elsewhere. Without this the watcher would poll every
+        # conversation on the machine.
+        self.state.watch(conversation)
+
+        raw_cursor = (query.get("cursor") or [None])[0]
+        raw_order = (query.get("order") or [None])[0]
+
+        # A cursor carries the order it was issued with, so combining the two
+        # would let them disagree. The reference server rejects the pair.
+        if raw_cursor and raw_order:
+            return self._error("InvalidCursorError",
+                               "Cursor cannot be combined with order", 400)
+
+        decoded = None
+        if raw_cursor:
+            decoded = schema.decode_cursor(raw_cursor)
+            if decoded is None:
+                return self._error("InvalidCursorError", "Invalid cursor", 400)
+
+        # `desc` is the default: the App opens a conversation with
+        # `?order=desc&limit=30` and expects the *newest* messages. Assuming
+        # `asc` answered with the first prompt of the previous day, so the turn
+        # the user had just written was never in the response.
+        order = decoded["order"] if decoded else (raw_order or "desc")
+        if order not in ("asc", "desc"):
+            return self._error("InvalidRequestError", "order must be asc or desc", 400)
+        direction = decoded["direction"] if decoded else "next"
+
         messages: List[Dict[str, Any]] = self._conversation_messages(conversation)
 
-        # `order=desc` means "newest first": the App opens a conversation with
-        # that parameter and expects the newest `limit` messages, newest first.
-        # Slicing from the front gave it the oldest ones (a 03:04 message while
-        # the conversation ran at 09:48), so the latest turn never appeared.
-        order = (query.get("order") or ["asc"])[0]
-        descending = order == "desc"
-        if descending:
+        # `direction=previous` walks towards the newer end, i.e. against the
+        # requested order; the page is flipped back before it is returned so it
+        # always reads in the order the request asked for.
+        effective = order
+        if direction == "previous":
+            effective = "desc" if order == "asc" else "asc"
+
+        if decoded is not None:
+            anchor: Optional[int] = None
+            for position, message in enumerate(messages):
+                if message["id"] == decoded["id"]:
+                    anchor = position
+                    break
+            if anchor is None:
+                # An anchor this conversation no longer has — after a revert it
+                # can be exactly that. An empty page, not an error.
+                return self._json(schema.messages_response([]))
+            messages = (messages[anchor + 1:] if effective == "asc"
+                        else messages[:anchor])
+
+        if effective == "desc":
             messages = messages[::-1]
-        if limit < len(messages):
-            messages = messages[:limit]
+        messages = messages[:limit]
+        if direction == "previous":
+            messages = messages[::-1]
 
-        if messages:
-            last = turns[-1]
-            # The idle marker follows the last real turn, so it takes that
-            # turn's time and cannot jump ahead of the transcript.
-            last_time = last.get("time_ms")
-            if last_time is None:
-                last_time = last["idx"]
-            idle = schema.idle_message(
-                schema.message_id(conversation, last["idx"], "i", last_time),
-                last_time,
-                "failed" if last.get("error") else "succeeded",
-            )
-            if descending:
-                messages.insert(0, idle)
-            else:
-                messages.append(idle)
-
-        self._json(schema.messages_response(messages))
+        first = messages[0] if messages else None
+        last = messages[-1] if messages else None
+        self._json(schema.messages_response(
+            messages,
+            previous=(schema.encode_cursor(first["id"], order, "previous")
+                      if first else None),
+            nxt=(schema.encode_cursor(last["id"], order, "next")
+                 if last else None),
+        ))
 
     def _handle_session_create(self) -> None:
         if not self._authorized():
@@ -1522,14 +1651,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     def _session_snapshot(self, session_id_value: str, conversation: str) -> Dict[str, Any]:
         """The session as it is now, after the conversation grew."""
-        meta = self.state.source.meta(conversation)
-        if meta is not None:
-            return self.state.session_from_meta(meta)
-        local = self.state.lookup_session(session_id_value)
-        return local or schema.session_info(
-            session_id_value=session_id_value,
-            directory=os.path.expanduser("~"),
-            created=schema.now_ms(), updated=schema.now_ms())
+        return self.state._snapshot(session_id_value, conversation)
 
     def _handle_events(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():

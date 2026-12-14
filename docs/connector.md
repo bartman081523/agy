@@ -258,9 +258,9 @@ gültiger Kurztext und wird **nicht** als Label oder Token verworfen.
 
 ## Das Fenster, das die App anfordert
 
-`GET /api/session/<id>/message` kennt `order` (`asc` | `desc`, Default `asc`) und
-`limit` (1–200). Die App öffnet eine Unterhaltung mit `order=desc&limit=30` und
-rendert, was sie bekommt.
+`GET /api/session/<id>/message` kennt `order` (`asc` | `desc`, Default `desc`),
+`limit` (1–200, Default 50) und `cursor`. Die App öffnet eine Unterhaltung mit
+`order=desc&limit=30` und rendert, was sie bekommt.
 
 `desc` heißt **neueste zuerst**: die neuesten `limit` Nachrichten, absteigend.
 Vorher wurde immer von vorne geschnitten — bei einer 4100-Step-Konversation
@@ -268,10 +268,64 @@ antwortete der Connector mit dem ersten Prompt vom Vortag, und die Nachricht,
 die der Nutzer gerade geschrieben hatte, war nicht im Fenster. Genau das sieht
 wie „die letzte Nachricht fehlt" aus.
 
+Der Default ist `desc`, nicht `asc`: die Referenz
+(`packages/server/src/handlers/message.ts`) macht es genauso, und die App
+verlässt sich darauf, wenn sie ohne `order` neu lädt.
+
+## Blättern: der Cursor
+
+Eine Seite allein genügt nicht. Die App fragt **einmal** mit `limit=30` und
+blättert dann über `cursor.next`. Fehlte der Cursor, blieb es bei den neuesten
+30 einer Unterhaltung mit 1338 Nachrichten — der Rest war unerreichbar, was
+sich wie „nur die letzte Nachricht kommt an" liest.
+
+Die Antwort trägt zwei opake Cursor:
+
+```json
+{"data": [...], "cursor": {"previous": "eyJpZCI6...", "next": "eyJpZCI6..."}}
+```
+
+Sie sind base64url-kodiertes JSON mit `id` (Anker-Nachricht), `order` und
+`direction` (`next` | `previous`) — dieselbe Form wie im Referenzserver. Der
+Client reicht sie nur zurück, er interpretiert sie nicht.
+
+Regeln, die der Handler einhält:
+
+- `cursor` **und** `order` zusammen → `400 InvalidCursorError` (die Referenz
+  lehnt das Paar ab, weil der Cursor die Order schon trägt).
+- Unbekannter Anker → leere Seite, kein Fehler. Nach einem Rücksprung kann ein
+  Cursor genau darauf zeigen.
+- Unlesbarer Cursor → `400`, nicht `500`.
+- `direction=previous` läuft gegen die angefragte Order und wird vor der
+  Antwort zurückgedreht, damit die Seite immer in der angefragten Richtung
+  liest.
+- Die Cursor werden immer gesetzt, solange die Seite Nachrichten enthält; das
+  Ende der Unterhaltung erkennt der Client an einer leeren Folgeseite.
+
 > [!IMPORTANT]
-> Der Idle-Marker gehört an den Anfang eines `desc`-Fensters und an das Ende
-> eines `asc`-Fensters. Er trägt den Zeitstempel des letzten echten Turns, damit
-> er nicht vor das Transkript springt.
+> Der Idle-Marker ist Teil des Transkripts, nicht eine Verzierung der ersten
+> Seite. Läge er nur dort, verschwände er, sobald der Nutzer zurückblättert.
+
+## Ein Rücksprung in agy-full erreicht die App
+
+Ein Rücksprung passiert in `agy-full`, also in einem **anderen Prozess**. Der
+Connector schreibt nie in eine Konversations-DB; er kann die Änderung deshalb
+nicht beim Schreiben bemerken.
+
+`ConnectorState` beobachtet daher jede Konversation, die die App gerade liest
+(`watch`), und vergleicht alle zwei Sekunden eine Signatur aus
+`COUNT(*)`, `MAX(idx)` und einem Digest der letzten acht Payloads. Ändert sie
+sich, geht ein `session.updated` über `/api/event` an die App, die daraufhin
+Sessions und Nachrichten neu lädt.
+
+Warum nicht inotify: `agy` schreibt im WAL-Modus, ein Dateisystem-Event feuert
+also auf das Journal und sagt nichts darüber, ob sich das *Transkript* geändert
+hat. Warum nicht nur `MAX(idx)`: ein Rücksprung, der einen Step durch einen
+anderen ersetzt, lässt Anzahl und Maximum gleich — die Signatur muss den Inhalt
+mitnehmen.
+
+Belegt an `d9836842-…`: sieben Seiten à 200, **1339 Nachrichten, 0 Duplikate**,
+bis zur ersten Nachricht der Unterhaltung.
 
 ## Eine App-Nachricht ist ein echter User-Turn
 
