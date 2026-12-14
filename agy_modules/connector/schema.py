@@ -10,6 +10,8 @@ Antigravity's data is mapped onto these shapes in `sources`.
 """
 from __future__ import annotations
 
+import base64
+import json
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -71,6 +73,57 @@ def message_id(conversation_id: str, step_index: int, kind: str = "m",
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+# ---------------------------------------------------------------------------
+# Message cursors
+# ---------------------------------------------------------------------------
+# OpenCode's `session.messages` answers one page plus two opaque cursors, and
+# the App needs them to walk a long transcript. Without a cursor the App asks
+# once (`?order=desc&limit=30`) and stops: it can never see past the newest 30
+# messages of a conversation with 1338 of them, which reads as "only the last
+# message arrives".
+#
+# The encoding mirrors `packages/server/src/handlers/message.ts`: base64url of
+# a JSON object carrying the anchor message ID, the requested order and the
+# direction to walk. It is opaque to the client — it only hands it back.
+_CURSOR_DIRECTIONS = ("previous", "next")
+_CURSOR_ORDERS = ("asc", "desc")
+
+
+def encode_cursor(message_id: str, order: str, direction: str) -> str:
+    """One opaque page cursor, as the App echoes it back."""
+    payload = json.dumps(
+        {"id": message_id, "order": order, "direction": direction},
+        separators=(",", ":"),
+    )
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(value: str) -> Optional[Dict[str, str]]:
+    """Reverse `encode_cursor`; `None` for anything malformed.
+
+    A bad cursor must not become a 500: the reference server answers an
+    unreadable cursor with `[]`, and so do we.
+    """
+    if not value:
+        return None
+    padding = "=" * (-len(value) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(value + padding)
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    anchor = data.get("id")
+    order = data.get("order")
+    direction = data.get("direction")
+    if not isinstance(anchor, str) or not anchor:
+        return None
+    if order not in _CURSOR_ORDERS or direction not in _CURSOR_DIRECTIONS:
+        return None
+    return {"id": anchor, "order": order, "direction": direction}
 
 
 def tokens() -> Dict[str, Any]:
