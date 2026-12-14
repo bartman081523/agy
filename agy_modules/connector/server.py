@@ -698,19 +698,33 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._error("MessageNotFoundError", "Message not found", 404)
 
     def _conversation_messages(self, conversation: str) -> List[Dict[str, Any]]:
+        """The transcript with real timestamps.
+
+        `time_ms` comes from each step's metadata. Using `now_ms()` here gave
+        every message the same `time.created` (the request time), which left
+        the App unable to order the transcript at all.
+        """
         turns = self.state.source.turns(conversation)
         messages: List[Dict[str, Any]] = []
         for turn in turns:
+            # `turns()` always supplies `time_ms`; when the metadata carried no
+            # readable timestamp it falls back to the step index. Never use
+            # `now_ms()` here: the ID is derived from this value, so a
+            # per-request time gives the same turn a different ID on every call
+            # and `GET /message/<id>` stops finding it.
+            created = turn.get("time_ms")
+            if created is None:
+                created = turn["idx"]
             if turn["role"] == "user":
                 messages.append(schema.user_message(
-                    schema.message_id(conversation, turn["idx"], "u"),
-                    turn["time_ms"] if "time_ms" in turn else schema.now_ms(),
+                    schema.message_id(conversation, turn["idx"], "u", created),
+                    created,
                     turn["text"],
                 ))
             else:
                 messages.append(schema.assistant_message(
-                    schema.message_id(conversation, turn["idx"], "a"),
-                    turn["time_ms"] if "time_ms" in turn else schema.now_ms(),
+                    schema.message_id(conversation, turn["idx"], "a", created),
+                    created,
                     [schema.text_part(turn["text"])],
                 ))
         return messages
@@ -1292,9 +1306,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         if messages:
             last = turns[-1]
+            # The idle marker follows the last real turn, so it takes that
+            # turn's time and cannot jump ahead of the transcript.
+            last_time = last.get("time_ms")
+            if last_time is None:
+                last_time = last["idx"]
             messages.append(schema.idle_message(
-                schema.message_id(conversation, last["idx"], "i"),
-                schema.now_ms(),
+                schema.message_id(conversation, last["idx"], "i", last_time),
+                last_time,
                 "failed" if last.get("error") else "succeeded",
             ))
 
@@ -1346,7 +1365,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
 
-        msg_id = schema.message_id(conversation, int(time.time() * 1000) % 1_000_000, "p")
+        msg_id = schema.message_id(conversation, int(time.time() * 1000) % 1_000_000, "p",
+                                   schema.now_ms())
         queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text)
 
         # `resume: false` means "queue it, do not run" — honoured by not
@@ -1470,7 +1490,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             self.state.events.publish("session.message", {
                 "sessionID": session_id_value,
                 "message": schema.assistant_message(
-                    schema.message_id(conversation, int(time.time() * 1000) % 1_000_000, "r"),
+                    schema.message_id(conversation,
+                                      int(time.time() * 1000) % 1_000_000, "r",
+                                      schema.now_ms()),
                     schema.now_ms(), [schema.text_part(reply)]),
             })
 
