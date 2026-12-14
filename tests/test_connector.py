@@ -3190,5 +3190,679 @@ class TestSessionInboxQueueCancelAndSteer(unittest.TestCase):
         self.assertEqual(executed, ["Parked"])
 
 
+def _history_db(path: str, sessions: list, events: list, plans: list = (), tasks: list = ()):
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY,
+            workspace TEXT,
+            project TEXT,
+            title TEXT,
+            preview TEXT,
+            start_time TEXT,
+            end_time TEXT,
+            step_count INTEGER DEFAULT 0,
+            patch_count INTEGER DEFAULT 0,
+            task_count INTEGER DEFAULT 0,
+            subagent_count INTEGER DEFAULT 0,
+            last_prompt TEXT,
+            status TEXT
+        );
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            step_index INTEGER,
+            timestamp TEXT,
+            source TEXT,
+            type TEXT,
+            content TEXT,
+            thinking TEXT,
+            tool_calls TEXT,
+            search_text TEXT
+        );
+        CREATE TABLE plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            plan_type TEXT,
+            file_path TEXT,
+            title TEXT,
+            content TEXT,
+            mtime REAL,
+            size INTEGER,
+            indexed_at TEXT
+        );
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            task_id TEXT,
+            subject TEXT,
+            status TEXT,
+            depth INTEGER DEFAULT 0
+        );
+        CREATE TABLE artifacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            filename TEXT,
+            file_path TEXT,
+            summary TEXT,
+            user_facing INTEGER DEFAULT 1,
+            content TEXT,
+            size INTEGER,
+            mtime REAL,
+            indexed_at TEXT
+        );
+        """
+    )
+    con.executemany(
+        "INSERT INTO sessions (session_id, workspace, project, title, preview, start_time, end_time, last_prompt) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        sessions,
+    )
+    con.executemany(
+        "INSERT INTO events (session_id, step_index, timestamp, source, type, content, search_text) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        events,
+    )
+    if plans:
+        con.executemany(
+            "INSERT INTO plans (session_id, plan_type, file_path, title, content, mtime) VALUES (?, ?, ?, ?, ?, ?)",
+            plans,
+        )
+    if tasks:
+        con.executemany(
+            "INSERT INTO tasks (session_id, task_id, subject, status, depth) VALUES (?, ?, ?, ?, ?)",
+            tasks,
+        )
+    con.commit()
+    con.close()
+
+
+class TestHistorySearchTitlesPaginationAndStreaming(unittest.TestCase):
+    """Meaningful titles, history.db keyword search, viewport pagination, and streaming."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.brain = os.path.join(self.tmp.name, "brain")
+        os.makedirs(self.brain, exist_ok=True)
+        self.summaries = os.path.join(self.tmp.name, "conversation_summaries.db")
+        self.history_db = os.path.join(self.tmp.name, "history.db")
+
+        self.cids = [f"0000000{i}-1111-4000-8000-00000000000{i}" for i in range(1, 8)]
+        # c1: empty title/preview, substantive brain task.md heading & Alpha keyword
+        c1 = self.cids[0]
+        os.makedirs(os.path.join(self.brain, c1), exist_ok=True)
+        with open(os.path.join(self.brain, c1, "task.md"), "w", encoding="utf-8") as fh:
+            fh.write("# Task — Mobile Lock & Auto-Release Pipeline\n- [x] Fix gate\n")
+        _steps_db(os.path.join(self.tmp.name, f"{c1}.db"), [
+            (0, 14, _pb_string(1, c1) + _pb_string(5, "nächste Runde")),
+        ])
+
+        # c2: resume boilerplate preview in summaries, substantive second user turn in .db
+        c2 = self.cids[1]
+        _steps_db(os.path.join(self.tmp.name, f"{c2}.db"), [
+            (0, 14, _pb_string(1, c2) + _pb_string(5, "setze Claude session 904aa300 fort")),
+            (1, 14, _pb_string(1, c2) + _pb_string(5, "Optimize FlashAttention kernel for OpenChrome")),
+        ])
+
+        # c3: smoke-test boilerplate only -> workspace JSON fallback without brackets
+        c3 = self.cids[2]
+        _steps_db(os.path.join(self.tmp.name, f"{c3}.db"), [
+            (0, 14, _pb_string(1, c3) + _pb_string(5, "Antworte nur mit: OK")),
+        ])
+
+        # c4..c7: normal titles + some shared Alpha keyword for pagination & streaming tests
+        for idx, title in [
+            (3, "Alpha GPU Scheduler"),
+            (4, "Bravo Kernel Tuning"),
+            (5, "Alpha Audio Latency"),
+            (6, "Delta Fresh Unindexed LiveTurn"),
+        ]:
+            cid = self.cids[idx]
+            turns = [(0, 14, _pb_string(1, cid) + _pb_string(5, f"Prompt for {title}"))]
+            if idx == 6:
+                turns.append((1, 14, _pb_string(1, cid) + _pb_string(5, "Alpha LiveTailToken unindexed keyword")))
+            _steps_db(os.path.join(self.tmp.name, f"{cid}.db"), turns)
+
+        _summaries_db(self.summaries, [
+            (c1, "", "", 1, "2026-12-10 10:00:00+00:00", '["file:///tmp/mobiledex"]', "p1"),
+            (c2, "", "setze Claude session 904aa300 fort", 2, "2026-12-11 10:00:00+00:00", "file:///tmp/openchrome", "p2"),
+            (c3, "", "Antworte nur mit: OK", 1, "2026-12-12 10:00:00+00:00", '["file:///tmp/myproj"]', "p3"),
+            (self.cids[3], "Alpha GPU Scheduler", "gpu", 1, "2026-12-13 10:00:00+00:00", "/tmp/w1", "p4"),
+            (self.cids[4], "Bravo Kernel Tuning", "kernel", 1, "2026-12-13 12:00:00+00:00", "/tmp/w2", "p5"),
+            (self.cids[5], "Alpha Audio Latency", "audio", 1, "2026-12-13 14:00:00+00:00", "/tmp/w3", "p6"),
+            (self.cids[6], "Delta Fresh Unindexed", "live", 2, "2026-12-14 16:00:00+00:00", "/tmp/w4", "p7"),
+        ])
+
+        _history_db(
+            self.history_db,
+            sessions=[
+                (c1, "/tmp/mobiledex", "mobiledex", "", "", "2026-12-10T09:00:00Z", "2026-12-10T10:00:00Z", ""),
+                (c2, "/tmp/openchrome", "openchrome", "", "", "2026-12-11T09:00:00Z", "2026-12-11T10:00:00Z", ""),
+                (self.cids[3], "/tmp/w1", "w1", "Alpha GPU Scheduler", "", "2026-12-13T09:00:00Z", "2026-12-13T10:00:00Z", ""),
+                (self.cids[4], "/tmp/w2", "w2", "Bravo Kernel Tuning", "", "2026-12-13T11:00:00Z", "2026-12-13T12:00:00Z", ""),
+                (self.cids[5], "/tmp/w3", "w3", "Alpha Audio Latency", "", "2026-12-13T13:00:00Z", "2026-12-13T14:00:00Z", ""),
+            ],
+            events=[
+                (c1, 0, "2026-12-10T10:00:00Z", "transcript", "user", "Let us test Alpha FlashAttention and E5010 driver", "Let us test Alpha FlashAttention and E5010 driver"),
+                (c2, 1, "2026-12-11T10:00:00Z", "transcript", "assistant", "Measured OpenChrome FlashAttention speedup", "Measured OpenChrome FlashAttention speedup"),
+                (self.cids[4], 0, "2026-12-13T12:00:00Z", "transcript", "user", "Compare E5010 DMA with Mesa", "Compare E5010 DMA with Mesa"),
+            ],
+            plans=[
+                (self.cids[4], "implementation_plan", "/tmp/p", "Bravo Plan", "Detailed FlashAttention fallback design", 100.0),
+            ],
+            tasks=[
+                (c1, "t1", "Verify FlashAttention alignment", "in_progress", 0),
+            ],
+        )
+
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.tmp.name,
+            summaries_db=self.summaries,
+            state_dir=self.state.name,
+            history_db_path=self.history_db,
+            brain_dirs=[self.brain],
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        time.sleep(0.1)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _get_raw(self, path, headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8")
+
+    def _get_json(self, path):
+        _, _, raw = self._get_raw(path)
+        return json.loads(raw)
+
+    def test_meaningful_titles_replace_blank_and_boilerplate(self):
+        pl = self._get_json("/api/session?limit=20")
+        by_id = {item["id"]: item["title"] for item in pl["data"]}
+        self.assertEqual(by_id[f"ses_{self.cids[0]}"], "Mobile Lock & Auto-Release Pipeline")
+        self.assertEqual(by_id[f"ses_{self.cids[1]}"], "Optimize FlashAttention kernel for OpenChrome")
+        c3_title = by_id[f"ses_{self.cids[2]}"]
+        self.assertIn("myproj", c3_title)
+        self.assertNotIn('"', c3_title)
+        self.assertNotIn("]", c3_title)
+
+    def test_history_db_keyword_and_live_tail_search(self):
+        # Multi-keyword query across events.search_text + plans.content
+        pl = self._get_json("/api/session?search=FlashAttention+E5010&limit=10")
+        ids = [item["id"] for item in pl["data"]]
+        self.assertEqual(ids, [f"ses_{self.cids[4]}", f"ses_{self.cids[0]}"])
+        # c1's title does not contain FlashAttention/E5010, so search adds compact match context...
+        self.assertIn("FlashAttention", pl["data"][1]["title"])
+        # ...while opening the session itself preserves the clean canonical title.
+        canonical = self._get_json(f"/api/session/ses_{self.cids[0]}")["data"]["title"]
+        self.assertEqual(canonical, "Mobile Lock & Auto-Release Pipeline")
+
+        # Unindexed newest session turn is also searchable via live tail scan.
+        live_pl = self._get_json("/api/session?search=LiveTailToken&limit=10")
+        self.assertEqual([item["id"] for item in live_pl["data"]], [f"ses_{self.cids[6]}"])
+
+    def test_session_cursor_pagination_walks_all_pages_without_gaps(self):
+        p1 = self._get_json("/api/session?limit=3&order=desc")
+        self.assertEqual(len(p1["data"]), 3)
+        self.assertIsNone(p1["cursor"]["previous"])
+        self.assertIsNotNone(p1["cursor"]["next"])
+
+        p2 = self._get_json(f"/api/session?limit=3&cursor={quote(p1['cursor']['next'])}")
+        self.assertEqual(len(p2["data"]), 3)
+        self.assertIsNotNone(p2["cursor"]["previous"])
+        self.assertIsNotNone(p2["cursor"]["next"])
+
+        p3 = self._get_json(f"/api/session?limit=3&cursor={quote(p2['cursor']['next'])}")
+        self.assertEqual(len(p3["data"]), 1)
+        self.assertIsNotNone(p3["cursor"]["previous"])
+        self.assertIsNone(p3["cursor"]["next"])
+
+        seen = [item["id"] for page in (p1, p2, p3) for item in page["data"]]
+        self.assertEqual(len(seen), 7)
+        self.assertEqual(len(set(seen)), 7)
+
+        # Walking backwards with cursor.previous recovers page 2 cleanly.
+        back2 = self._get_json(f"/api/session?limit=3&cursor={quote(p3['cursor']['previous'])}")
+        self.assertEqual([item["id"] for item in back2["data"]], [item["id"] for item in p2["data"]])
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get_json("/api/session?cursor=not-valid")
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_streaming_search_ndjson_and_sse_bounded_pages(self):
+        # 4 conversations match "Alpha" (c7 live, c6, c4, c1 history event)
+        st, ct, ndjson_body = self._get_raw("/api/session?search=Alpha&limit=2&stream=1")
+        self.assertEqual(st, 200)
+        self.assertIn("application/x-ndjson", ct)
+        lines = [json.loads(line) for line in ndjson_body.splitlines() if line.strip()]
+        streamed = [line["data"]["id"] for line in lines if line["type"] == "session"]
+        cursor_evt = next(line["cursor"] for line in lines if line["type"] == "cursor")
+        self.assertEqual(len(streamed), 2)
+        self.assertIsNotNone(cursor_evt["next"])
+
+        # Follow cursor.next for the remaining Alpha hits
+        rest = self._get_json(f"/api/session?search=Alpha&limit=10&cursor={quote(cursor_evt['next'])}")
+        rest_ids = [item["id"] for item in rest["data"]]
+        self.assertEqual(len(rest_ids), 2)
+        self.assertEqual(len(set(streamed) | set(rest_ids)), 4)
+
+        # SSE streaming search via Accept: text/event-stream
+        st_sse, ct_sse, sse_body = self._get_raw(
+            "/api/session?search=Alpha&limit=2",
+            headers={"Accept": "text/event-stream"},
+        )
+        self.assertEqual(st_sse, 200)
+        self.assertIn("text/event-stream", ct_sse)
+        self.assertEqual(sse_body.count("event: session\n"), 2)
+        self.assertIn("event: end\n", sse_body)
+
+
+class TestQuotaBadgesMultiSubturnStopAndDeepFork(unittest.TestCase):
+    """Account quota badges, multi-subturn Stop/Interrupt continuity, and deep user-turn forks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.tui_dir = tempfile.TemporaryDirectory()
+        self.cid = "c1111111-1111-4000-8000-000000000001"
+        self.db_path = os.path.join(self.tmp.name, f"{self.cid}.db")
+        _steps_db(self.db_path, [
+            (0, 14, _pb_string(1, self.cid) + _pb_string(5, "Erste Nutzerfrage")),
+            (1, 15, _pb_string(1, "Erste Antwort")),
+            (2, 132, _pb_step132_tool("call_1", "read_file", '{"Path":"/tmp/a"}', status=3, output_text="ok")),
+            (3, 15, _pb_string(1, "Erste Antwort Abschluss")),
+            (4, 14, _pb_string(1, self.cid) + _pb_string(5, "Zweite Nutzerfrage")),
+            (5, 15, _pb_string(1, "Zweite Antwort")),
+            (6, 14, _pb_string(1, self.cid) + _pb_string(5, "Dritte Nutzerfrage")),
+            (7, 15, _pb_string(1, "Dritte Antwort")),
+            (8, 14, _pb_string(1, self.cid) + _pb_string(5, "Vierte Nutzerfrage")),
+            (9, 15, _pb_string(1, "Vierte Antwort")),
+        ])
+        con = sqlite3.connect(self.db_path)
+        con.execute("CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT)")
+        con.execute("INSERT INTO trajectory_meta VALUES (?, ?)", ("aaaaaaaa-bbbb-4000-8000-000000000001", self.cid))
+        con.execute("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)")
+        con.execute(
+            "INSERT INTO trajectory_metadata_blob VALUES (?, ?)",
+            ("main", _pb_string(1, self.cid) + _pb_string(2, "default-cli-project")),
+        )
+        con.commit()
+        con.close()
+
+        self.summaries = os.path.join(self.tmp.name, "conversation_summaries.db")
+        _summaries_db(self.summaries, [
+            (self.cid, "Multi-Turn Thread", "Erste", 10, "2026-12-14 10:00:00+00:00", "/tmp/proj", "p1"),
+        ])
+
+        self.accounts_path = os.path.join(self.tmp.name, "accounts.json")
+        with open(self.accounts_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "_active": 1,
+                "0": {"index": 0, "name": "verify@example.com", "provider": "google"},
+                "1": {"index": 1, "name": "active@example.com", "provider": "google"},
+                "2": {"index": 2, "name": "limited@example.com", "provider": "google"},
+                "3": {"index": 3, "name": "nolicense@example.com", "provider": "google"},
+                "4": {"index": 4, "name": "opencode-go", "provider": "custom", "base_url": "http://127.0.0.1:8849", "model": "kimi-k3"},
+            }, fh)
+
+        self.quotas_path = os.path.join(self.tmp.name, "account_quotas.json")
+        with open(self.quotas_path, "w", encoding="utf-8") as fh:
+            json.dump({
+                "_active": 1,
+                "0": {
+                    "index": 0, "name": "verify@example.com", "provider": "google", "exhausted_until": 0.0,
+                    "rt_quota": {"is_licensed": False, "error": "subscription_required", "details": "VALIDATION_REQUIRED", "buckets": []},
+                },
+                "1": {
+                    "index": 1, "name": "active@example.com", "provider": "google", "exhausted_until": 0.0,
+                    "rt_quota": {"is_licensed": True, "pct": 61.2, "buckets": [{"window": "weekly", "pct": 89.6}, {"window": "5h", "pct": 61.2}]},
+                },
+                "2": {
+                    "index": 2, "name": "limited@example.com", "provider": "google", "exhausted_until": time.time() + 3600.0,
+                    "rt_quota": {"is_licensed": True, "pct": 5.4, "buckets": [{"window": "weekly", "pct": 57.3}, {"window": "5h", "pct": 5.4}]},
+                },
+                "3": {
+                    "index": 3, "name": "nolicense@example.com", "provider": "google", "exhausted_until": 0.0,
+                    "rt_quota": {"is_licensed": False, "error": "subscription_required", "details": "SUBSCRIPTION_REQUIRED", "buckets": []},
+                },
+                "4": {
+                    "index": 4, "name": "opencode-go", "provider": "custom", "exhausted_until": 0.0,
+                    "rt_quota": {"is_licensed": True, "pct": 82.0, "buckets": [{"window": "rolling", "pct": 100.0}, {"window": "weekly", "pct": 99.0}, {"window": "monthly", "pct": 82.0}]},
+                },
+            }, fh)
+
+        self.server = serve(
+            port=0,
+            password="pw",
+            conv_dir=self.tmp.name,
+            summaries_db=self.summaries,
+            state_dir=self.state_dir.name,
+            accounts_path=self.accounts_path,
+            enable_live_probes=False,
+        )
+        self.server.connector_state.tui_dir = self.tui_dir.name
+        self.server.connector_state._watch_interval = 0.05
+        self.server.connector_state._tui_poll_interval = 0.05
+        self.server.connector_state._tui_settle_seconds = 0.2
+        self.server.connector_state._tui_followup_seconds = 1.0
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        time.sleep(0.08)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state_dir.cleanup()
+        self.tui_dir.cleanup()
+
+    def _req(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method, data=data)
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else None)
+
+    def test_account_quota_badges_and_canonical_selection(self):
+        _, agents = self._req("/api/agent")
+        ids = [a["id"] for a in agents["data"]]
+        self.assertEqual(ids[0], "auto (active · 5h 61%)")
+        self.assertIn("verify@example.com (verify)", ids)
+        self.assertIn("active@example.com (5h 61% · W 90%)", ids)
+        self.assertIn("limited@example.com (5h 5% · W 57% · limit)", ids)
+        self.assertIn("nolicense@example.com (no license)", ids)
+        self.assertIn("opencode-go (5h 100% · W 99% · M 82%)", ids)
+
+        # Selecting agent with formatted quota badge pins canonically; updating quotas updates session display.
+        self.assertEqual(
+            self._req(f"/api/session/ses_{self.cid}/agent", method="POST", body={"agent": "active@example.com (5h 61% · W 90%)"})[0],
+            204,
+        )
+        with open(self.quotas_path, "r", encoding="utf-8") as fh:
+            qdata = json.load(fh)
+        qdata["1"]["rt_quota"]["buckets"][1]["pct"] = 48.0
+        with open(self.quotas_path, "w", encoding="utf-8") as fh:
+            json.dump(qdata, fh)
+
+        _, ses_info = self._req(f"/api/session/ses_{self.cid}")
+        self.assertEqual(ses_info["data"]["agent"], "active@example.com (5h 48% · W 90%)")
+
+        flags, env = self.server.connector_state.catalog.resolve_execution(
+            agent_id="active@example.com (5h 48% · W 90%)",
+            model_id="gemini-4-hydrogen-medium",
+            provider_id="google",
+            base_env={},
+        )
+        self.assertIsInstance(flags, list)
+        self.assertIsInstance(env, dict)
+
+    def test_multi_subturn_keeps_busy_and_interrupt_sends_tui_escape(self):
+        written = []
+        tui = tui_bridge.TuiControlServer(
+            master_fd=0,
+            cid=self.cid,
+            directory=self.tui_dir.name,
+            writer=lambda _fd, data: (written.append(data) or len(data)),
+        )
+        try:
+            # Start watching via GET /message
+            self._req(f"/api/session/ses_{self.cid}/message?limit=20")
+
+            # Insert user turn 10 -> subturn 1 (assistant calling `call_9876543` tool) + completed tool 12
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)",
+                (10, _pb_string(1, self.cid) + _pb_string(5, "Multi-turn check")),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.18)
+            _, active1 = self._req("/api/session/active")
+            self.assertIn(f"ses_{self.cid}", active1["data"])
+
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)",
+                (11, _pb_string(1, "Subturn 1") + _pb_string(2, "call_987654321")),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 132, 3, ?)",
+                (12, _pb_step132_tool("call_987654321", "run_command", '{"CommandLine":"pwd"}', status=3, output_text="/tmp")),
+            )
+            con.commit()
+            con.close()
+            # Wait longer than settle_seconds (0.2s) -> session MUST remain busy awaiting subturn 2
+            time.sleep(0.35)
+            _, active2 = self._req("/api/session/active")
+            self.assertIn(f"ses_{self.cid}", active2["data"])
+
+            # Clicking Stop in App interrupts live TUI via Escape (`\x1b`) and clears active status
+            st_int, int_pl = self._req(f"/api/session/ses_{self.cid}/interrupt", method="POST", body={})
+            self.assertEqual(st_int, 200)
+            self.assertEqual(int_pl, {"interrupted": True})
+            self.assertIn(b"\x1b", written)
+            _, active3 = self._req("/api/session/active")
+            self.assertEqual(active3["data"], {})
+
+            # Final subturn without call_<id> transitions cleanly to idle once it arrives
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)",
+                (13, _pb_string(1, self.cid) + _pb_string(5, "Run two subturns")),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)",
+                (14, _pb_string(1, "Thinking") + _pb_string(2, "call_11223344")),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.32)
+            self.assertIn(f"ses_{self.cid}", self._req("/api/session/active")[1]["data"])
+
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)",
+                (15, _pb_string(1, "Final clean response without pending tool call.")),
+            )
+            con.commit()
+            con.close()
+            time.sleep(0.25)
+            self.assertEqual(self._req("/api/session/active")[1]["data"], {})
+        finally:
+            tui.close()
+
+    def test_fork_from_any_earlier_user_turn_in_multi_turn_history(self):
+        _, orig_msgs = self._req(f"/api/session/ses_{self.cid}/message?order=asc&limit=50")
+        user_msgs = [m for m in orig_msgs["data"] if m["type"] == "user"]
+        self.assertEqual([m["text"] for m in user_msgs], [
+            "Erste Nutzerfrage",
+            "Zweite Nutzerfrage",
+            "Dritte Nutzerfrage",
+            "Vierte Nutzerfrage",
+        ])
+
+        # Pin active account before forking to check inheritance
+        self._req(f"/api/session/ses_{self.cid}/agent", method="POST", body={"agent": "active@example.com (5h 61% · W 90%)"})
+
+        # Fork from earlier user turn #2 via `before`
+        st2, pl2 = self._req(f"/api/session/ses_{self.cid}/fork", method="POST", body={"before": user_msgs[1]["id"]})
+        self.assertEqual(st2, 200)
+        fork2_id = pl2["data"]["id"]
+        self.assertEqual(pl2["data"]["agent"], "active@example.com (5h 61% · W 90%)")
+        _, f2_msgs = self._req(f"/api/session/{fork2_id}/message?order=asc&limit=50")
+        f2_users = [m["text"] for m in f2_msgs["data"] if m["type"] == "user"]
+        self.assertEqual(f2_users, ["Erste Nutzerfrage"])
+        self.assertEqual(len([m for m in f2_msgs["data"] if m["type"] != "idle"]), 4)
+
+        fork2_cid = fork2_id[4:]
+        con = sqlite3.connect(os.path.join(self.tmp.name, f"{fork2_cid}.db"))
+        blob = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()[0]
+        con.close()
+        self.assertIn(fork2_cid.encode("ascii"), blob)
+        self.assertNotIn(self.cid.encode("ascii"), blob)
+
+        # Fork from user turn #3 via `messageID` alias
+        st3, pl3 = self._req(f"/api/session/ses_{self.cid}/fork", method="POST", body={"messageID": user_msgs[2]["id"]})
+        self.assertEqual(st3, 200)
+        _, f3_msgs = self._req(f"/api/session/{pl3['data']['id']}/message?order=asc&limit=50")
+        f3_users = [m["text"] for m in f3_msgs["data"] if m["type"] == "user"]
+        self.assertEqual(f3_users, ["Erste Nutzerfrage", "Zweite Nutzerfrage"])
+
+    def test_prompt_enqueued_before_delivered_and_visible_before_sqlite_flush(self):
+        written = []
+        tui = tui_bridge.TuiControlServer(
+            master_fd=0,
+            cid=self.cid,
+            directory=self.tui_dir.name,
+            writer=lambda _fd, data: (written.append(data) or len(data)),
+        )
+        sub_q = self.server.connector_state.events.subscribe()
+        try:
+            cid_msg = "msg_app_delay_01"
+            prompt_text = "Delay before SQLite flush"
+            st, pl = self._req(
+                f"/api/session/ses_{self.cid}/prompt",
+                method="POST",
+                body={"id": cid_msg, "text": prompt_text},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(pl["data"]["id"], cid_msg)
+
+            # Retry with the same client message ID must be idempotent (no duplicate enqueue).
+            st_dup, pl_dup = self._req(
+                f"/api/session/ses_{self.cid}/prompt",
+                method="POST",
+                body={"id": cid_msg, "text": prompt_text},
+            )
+            self.assertEqual(st_dup, 200)
+            self.assertEqual(pl_dup["data"]["id"], cid_msg)
+
+            def _extract_event(frame_text: str) -> str:
+                for line in frame_text.splitlines():
+                    if line.startswith("data:"):
+                        try:
+                            return str(json.loads(line[5:].strip()).get("type") or "")
+                        except Exception:
+                            return ""
+                return ""
+
+            inbox_events = []
+            deadline = time.time() + 1.5
+            while time.time() < deadline:
+                try:
+                    frame = sub_q.get(timeout=0.05)
+                except Exception:
+                    if len(inbox_events) >= 2:
+                        break
+                    continue
+                ev_name = _extract_event(frame)
+                if ev_name in ("session.inbox.enqueued", "session.inbox.delivered") and cid_msg in frame:
+                    inbox_events.append(ev_name)
+                if len(inbox_events) >= 2:
+                    time.sleep(0.05)
+                    while not sub_q.empty():
+                        extra = sub_q.get_nowait()
+                        ex_name = _extract_event(extra)
+                        if ex_name in ("session.inbox.enqueued", "session.inbox.delivered") and cid_msg in extra:
+                            inbox_events.append(ex_name)
+                    break
+
+            self.assertEqual(inbox_events, ["session.inbox.enqueued", "session.inbox.delivered"])
+            self.assertTrue(any(prompt_text.encode("utf-8") in chunk for chunk in written))
+
+            # Before SQLite has step_type=14, GET /message MUST already return the delivered prompt.
+            _, m1 = self._req(f"/api/session/ses_{self.cid}/message?order=desc&limit=30")
+            self.assertEqual(m1["data"][0]["id"], cid_msg)
+            self.assertEqual(m1["data"][0]["type"], "user")
+            self.assertEqual(m1["data"][0]["text"], prompt_text)
+
+            # Even if an assistant reply lands in SQLite before step_type=14, the user turn stays before it.
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)",
+                (10, _pb_string(1, "Working on your delayed prompt.")),
+            )
+            con.commit()
+            con.close()
+            _, m2 = self._req(f"/api/session/ses_{self.cid}/message?order=asc&limit=50")
+            ids_m2 = [m["id"] for m in m2["data"]]
+            asst10_id = [m["id"] for m in m2["data"] if m["type"] == "assistant" and "Working on your delayed prompt." in json.dumps(m)][0]
+            self.assertIn(cid_msg, ids_m2)
+            self.assertLess(ids_m2.index(cid_msg), ids_m2.index(asst10_id))
+            self.assertEqual(ids_m2.count(cid_msg), 1)
+
+            # Once SQLite finally flushes step_type=14, reconcile keeps the exact same msg_id without duplicates.
+            con = sqlite3.connect(self.db_path)
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)",
+                (11, _pb_string(1, self.cid) + _pb_string(5, prompt_text)),
+            )
+            con.commit()
+            con.close()
+            _, m3 = self._req(f"/api/session/ses_{self.cid}/message?order=asc&limit=50")
+            matched = [m for m in m3["data"] if m["id"] == cid_msg]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0]["text"], prompt_text)
+        finally:
+            self.server.connector_state.events.unsubscribe(sub_q)
+            tui.close()
+
+    def test_desc_page_extends_to_include_user_turn_past_many_tool_steps(self):
+        con = sqlite3.connect(self.db_path)
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)",
+            (10, _pb_string(1, self.cid) + _pb_string(5, "Massive multi-tool request")),
+        )
+        for i in range(45):
+            idx = 11 + i
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 132, 3, ?)",
+                (idx, _pb_step132_tool(f"call_{idx}", "read_file", '{"Path":"/tmp/x"}', status=3, output_text="ok")),
+            )
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)",
+            (56, _pb_string(1, "All 45 reads finished.")),
+        )
+        con.commit()
+        con.close()
+
+        # App initial/sync fetches use limit=20..40; page 1 must extend to include the triggering user turn.
+        st, p1 = self._req(f"/api/session/ses_{self.cid}/message?order=desc&limit=30")
+        self.assertEqual(st, 200)
+        p1_users = [m["text"] for m in p1["data"] if m["type"] == "user"]
+        self.assertEqual(p1_users, ["Massive multi-tool request"])
+        self.assertEqual(p1["data"][-1]["type"], "user")
+        self.assertGreater(len(p1["data"]), 30)
+
+        # Scrolling further back with `cursor.next` continues seamlessly at "Vierte Antwort" without duplicates.
+        nxt = p1["cursor"]["next"]
+        self.assertTrue(nxt)
+        st2, p2 = self._req(f"/api/session/ses_{self.cid}/message?cursor={urllib.parse.quote(nxt)}&limit=30")
+        self.assertEqual(st2, 200)
+        p1_ids = {m["id"] for m in p1["data"]}
+        p2_ids = {m["id"] for m in p2["data"]}
+        self.assertEqual(p1_ids & p2_ids, set())
+        self.assertIn("Vierte Nutzerfrage", [m["text"] for m in p2["data"] if m["type"] == "user"])
+
+        # Explicit small limits (< 15) must remain exact-sized.
+        _, small = self._req(f"/api/session/ses_{self.cid}/message?order=desc&limit=3")
+        self.assertEqual(len(small["data"]), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

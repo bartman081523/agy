@@ -4149,6 +4149,8 @@ def run_supervised(
                     try:
                         data = os.read(master_fd, 4096)
                         if data:
+                            if tui_bridge_server is not None:
+                                tui_bridge_server.note_pty_output()
                             try:
                                 sys.stdout.buffer.write(data)
                                 sys.stdout.buffer.flush()

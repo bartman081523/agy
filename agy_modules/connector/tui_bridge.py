@@ -323,14 +323,43 @@ def _request(
             pass
 
 
+def ping_tui(
+    conversation_id: str,
+    directory: Optional[str] = None,
+    timeout: float = 0.35,
+) -> Optional[Dict[str, Any]]:
+    """Return status dict from a live `agy-full` TUI socket, or None."""
+    resp, _ = _request(socket_path(conversation_id, directory), {"op": "ping"}, timeout=timeout)
+    if resp and resp.get("ok"):
+        return resp
+    return None
+
+
 def has_live_tui(
     conversation_id: str,
     directory: Optional[str] = None,
     timeout: float = 0.35,
 ) -> bool:
     """Return True if an active `agy-full` TUI responds on the conversation socket."""
-    resp, _ = _request(socket_path(conversation_id, directory), {"op": "ping"}, timeout=timeout)
-    return bool(resp and resp.get("ok"))
+    return ping_tui(conversation_id, directory=directory, timeout=timeout) is not None
+
+
+def interrupt_tui(
+    conversation_id: str,
+    directory: Optional[str] = None,
+    timeout: float = 1.0,
+) -> Tuple[bool, Optional[str]]:
+    """Send Escape (`\\x1b`) to a live `agy-full` TUI to cancel an active turn."""
+    resp, err = _request(
+        socket_path(conversation_id, directory),
+        {"op": "interrupt"},
+        timeout=timeout,
+    )
+    if err is not None:
+        return False, err
+    if not resp or not resp.get("ok"):
+        return False, (resp or {}).get("error") or "tui_rejected"
+    return True, None
 
 
 def send_tui_prompt(
@@ -381,8 +410,13 @@ class TuiControlServer:
         self._sock: Optional[socket.socket] = None
         self._sock_path: Optional[str] = None
         self._thread: Optional[threading.Thread] = None
+        self._last_pty_output_ts: float = 0.0
         if cid:
             self.set_cid(cid)
+
+    def note_pty_output(self) -> None:
+        """Record timestamp of recent PTY output from the hosted `agy` child process."""
+        self._last_pty_output_ts = time.monotonic()
 
     def write_user_bytes(self, data: bytes) -> None:
         """Forward user terminal stdin bytes to PTY while tracking unsent draft state."""
@@ -480,11 +514,31 @@ class TuiControlServer:
             req = {}
         op = req.get("op")
         if op == "ping":
+            last_ts = self._last_pty_output_ts
+            age_ms = int((time.monotonic() - last_ts) * 1000) if last_ts > 0 else None
             resp: Dict[str, Any] = {
                 "ok": bool(self._process_alive()),
                 "cid": self._cid,
                 "pid": os.getpid(),
+                "last_pty_output_ms": age_ms,
+                "pty_busy": age_ms is not None and age_ms < 2500,
             }
+        elif op == "interrupt":
+            if not self._process_alive():
+                resp = {"ok": False, "error": "process_exited"}
+            else:
+                write_fn = self._writer or os.write
+                try:
+                    with self._write_lock:
+                        write_fn(self._master_fd, b"\x1b")
+                    resp = {
+                        "ok": True,
+                        "cid": self._cid,
+                        "pid": os.getpid(),
+                        "signal": "escape",
+                    }
+                except OSError as exc:
+                    resp = {"ok": False, "error": f"pty_write_failed: {exc}"}
         elif op == "prompt":
             text = (req.get("text") or "").strip()
             if not text:

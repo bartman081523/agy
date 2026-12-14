@@ -126,6 +126,71 @@ def decode_cursor(value: str) -> Optional[Dict[str, str]]:
     return {"id": anchor, "order": order, "direction": direction}
 
 
+def encode_session_cursor(
+    session_id: str,
+    sort_time: int,
+    order: str,
+    direction: str,
+    *,
+    offset: Optional[int] = None,
+) -> str:
+    """Encode an opaque session-list page cursor compatible with OpenCode `ListCursor`."""
+    payload: Dict[str, Any] = {
+        "anchor": {
+            "id": session_id,
+            "time": int(sort_time),
+            "direction": direction,
+        },
+        "order": order,
+    }
+    if offset is not None:
+        payload["offset"] = int(offset)
+    encoded = json.dumps(payload, separators=(",", ":"))
+    return base64.urlsafe_b64encode(encoded.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_session_cursor(value: str) -> Optional[Dict[str, Any]]:
+    """Decode `encode_session_cursor` or OpenCode `ListCursor`; `None` if malformed."""
+    if not value:
+        return None
+    padding = "=" * (-len(value) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(value + padding)
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    order = data.get("order") or "desc"
+    if order not in _CURSOR_ORDERS:
+        return None
+    anchor = data.get("anchor")
+    if isinstance(anchor, dict):
+        anchor_id = anchor.get("id")
+        anchor_time = anchor.get("time")
+        direction = anchor.get("direction")
+    else:
+        anchor_id = data.get("id")
+        anchor_time = data.get("time")
+        direction = data.get("direction")
+    if not isinstance(anchor_id, str) or not anchor_id:
+        return None
+    if direction not in _CURSOR_DIRECTIONS:
+        return None
+    parsed_time: Optional[int] = None
+    if isinstance(anchor_time, (int, float)):
+        parsed_time = int(anchor_time)
+    offset = data.get("offset")
+    parsed_offset = int(offset) if isinstance(offset, (int, float)) else None
+    return {
+        "id": anchor_id,
+        "time": parsed_time,
+        "direction": direction,
+        "order": order,
+        "offset": parsed_offset,
+    }
+
+
 def tokens() -> Dict[str, Any]:
     """TokenUsage.Info — all fields required, cache has read/write."""
     return {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}

@@ -27,9 +27,13 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from . import history_search
 
 DEFAULT_CONV_DIR = os.path.expanduser("~/.gemini/antigravity-cli/conversations")
 DEFAULT_SUMMARIES_DB = os.path.expanduser(
@@ -871,11 +875,12 @@ class ConversationMeta:
     workspace: str
     project_id: str
     parent_id: str
+    resolved_title: str = ""
 
     @property
     def display_title(self) -> str:
         """A title worth showing: never empty, never a bare UUID."""
-        for candidate in (self.title, self.preview):
+        for candidate in (self.resolved_title, self.title, self.preview):
             candidate = (candidate or "").strip()
             if candidate:
                 return candidate[:120]
@@ -911,12 +916,49 @@ class AntigravitySource:
     """List conversations and read their turns. Never writes."""
 
     def __init__(self, conv_dir: Optional[str] = None,
-                 summaries_db: Optional[str] = None):
+                 summaries_db: Optional[str] = None,
+                 history_db_path: Optional[str] = None,
+                 brain_dirs: Optional[Sequence[str]] = None):
         self.conv_dir = conv_dir or DEFAULT_CONV_DIR
         self.summaries_db = summaries_db or DEFAULT_SUMMARIES_DB
+        is_isolated = (
+            conv_dir is not None
+            and Path(conv_dir).resolve() != Path(DEFAULT_CONV_DIR).resolve()
+        )
+        resolved_history = (
+            history_db_path
+            if history_db_path is not None
+            else ("" if is_isolated else None)
+        )
+        resolved_brain = (
+            brain_dirs
+            if brain_dirs is not None
+            else (() if is_isolated else None)
+        )
+        self.history_index = history_search.HistorySearchIndex(
+            history_db_path=resolved_history,
+            brain_dirs=resolved_brain,
+        )
+        self._cache_lock = threading.Lock()
+        self._snapshot_cache: Dict[str, Tuple[Tuple[int, int, str], Dict[str, Any]]] = {}
+        self._snapshot_order: List[str] = []
+
+    def _with_resolved_title(self, meta: ConversationMeta) -> ConversationMeta:
+        """Populate ``resolved_title`` lazily without mutating databases."""
+        if meta.resolved_title:
+            return meta
+        meta.resolved_title = self.history_index.resolve_title(
+            meta.conversation_id,
+            raw_title=meta.title,
+            raw_preview=meta.preview,
+            workspace=meta.workspace,
+            last_modified_ms=meta.last_modified_ms,
+            turns_loader=self.early_turns,
+        )
+        return meta
 
     # -- listing ----------------------------------------------------------
-    def _summaries(self) -> List[ConversationMeta]:
+    def _raw_summaries(self) -> List[ConversationMeta]:
         if not os.path.exists(self.summaries_db):
             return self._from_files()
         out: List[ConversationMeta] = []
@@ -951,6 +993,10 @@ class AntigravitySource:
             ))
         return out or self._from_files()
 
+    def _summaries(self) -> List[ConversationMeta]:
+        items = self._raw_summaries()
+        return [self._with_resolved_title(item) for item in items]
+
     def _from_files(self) -> List[ConversationMeta]:
         """Fallback when the summaries DB is missing: use file mtimes."""
         out: List[ConversationMeta] = []
@@ -965,32 +1011,149 @@ class AntigravitySource:
                 mtime = int(os.path.getmtime(path) * 1000)
             except OSError:
                 continue
-            out.append(ConversationMeta(cid, "", "", 0, mtime, "", "", ""))
+            out.append(self._with_resolved_title(
+                ConversationMeta(cid, "", "", 0, mtime, "", "", "")
+            ))
         return out
 
     def list_conversations(self, limit: int = 50, offset: int = 0,
                            search: Optional[str] = None,
                            workspace: Optional[str] = None) -> List[ConversationMeta]:
-        items = self._summaries()
         if search:
-            needle = search.lower()
-            items = [c for c in items
-                     if needle in c.display_title.lower()
-                     or needle in c.preview.lower()]
+            hits = self.search_conversations(search, limit=max(offset + max(0, limit), 200))
+            items = [meta for meta, _ in hits]
+        else:
+            items = self._summaries()
         if workspace:
             items = [c for c in items if c.workspace == workspace]
-        items.sort(key=lambda c: c.last_modified_ms, reverse=True)
+        if not search:
+            items.sort(key=lambda c: c.last_modified_ms, reverse=True)
         return items[offset: offset + max(0, limit)]
 
+    def search_conversations(
+        self,
+        query: str,
+        limit: int = 500,
+    ) -> List[Tuple[ConversationMeta, history_search.HistoryHit]]:
+        """Search history.db plus recent unindexed conversations, newest-first."""
+        tokens = history_search.tokenize_query(query)
+        if not tokens:
+            return []
+
+        summaries = self._summaries()
+        by_cid: Dict[str, ConversationMeta] = {m.conversation_id: m for m in summaries}
+        hits_by_cid: Dict[str, history_search.HistoryHit] = {}
+
+        for hit in self.history_index.search_history(query, limit=max(int(limit), 200)):
+            if hit.conversation_id in by_cid or self.exists(hit.conversation_id):
+                hits_by_cid[hit.conversation_id] = hit
+
+        horizon_ms = self.history_index.indexed_horizon_ms()
+        sorted_metas = sorted(summaries, key=lambda c: c.last_modified_ms, reverse=True)
+        live_checked = 0
+        for meta in sorted_metas:
+            cid = meta.conversation_id
+            meta_haystack = " ".join((
+                meta.display_title,
+                meta.title,
+                meta.preview,
+                meta.workspace,
+                cid,
+            ))
+            if all(tok in meta_haystack.lower() for tok in tokens):
+                existing = hits_by_cid.get(cid)
+                if existing is None or existing.last_activity_ms < meta.last_modified_ms:
+                    hits_by_cid[cid] = history_search.HistoryHit(
+                        conversation_id=cid,
+                        last_activity_ms=meta.last_modified_ms,
+                        matched_in="meta",
+                        snippet=history_search.extract_snippet(meta_haystack, tokens),
+                    )
+                continue
+
+            if cid in hits_by_cid:
+                continue
+            # Check live turns and brain docs for sessions newer than history.db
+            # or among the top 5 most recent conversations.
+            if meta.last_modified_ms <= horizon_ms and live_checked >= 5:
+                continue
+            live_checked += 1
+            live_hit = self._search_live_conversation(meta, tokens)
+            if live_hit is not None:
+                hits_by_cid[cid] = live_hit
+
+        results: List[Tuple[ConversationMeta, history_search.HistoryHit]] = []
+        for cid, hit in hits_by_cid.items():
+            meta = by_cid.get(cid) or self.meta(cid)
+            if meta is None:
+                continue
+            results.append((meta, hit))
+
+        results.sort(
+            key=lambda pair: (
+                max(pair[0].last_modified_ms, pair[1].last_activity_ms),
+                pair[0].conversation_id,
+            ),
+            reverse=True,
+        )
+        return results
+
+    def _search_live_conversation(
+        self,
+        meta: ConversationMeta,
+        tokens: Sequence[str],
+    ) -> Optional[history_search.HistoryHit]:
+        """Match tokens across brain docs and live `<cid>.db` turns."""
+        cid = meta.conversation_id
+        chunks: List[str] = [meta.display_title, meta.title, meta.preview, meta.workspace]
+        for root in self.history_index.brain_dirs:
+            if not root:
+                continue
+            for fname in ("task.md", "implementation_plan.md", "walkthrough.md"):
+                fpath = os.path.join(root, cid, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as handle:
+                        chunks.append(handle.read(32768))
+                except OSError:
+                    continue
+
+        turns = self.turns(cid)
+        for turn in turns:
+            text = turn.get("text") or ""
+            if text:
+                chunks.append(text)
+
+        joined_low = "\n".join(chunks).lower()
+        if not all(tok in joined_low for tok in tokens):
+            return None
+
+        best_snippet = ""
+        for chunk in chunks:
+            low = chunk.lower()
+            if all(tok in low for tok in tokens) or tokens[0] in low:
+                best_snippet = history_search.extract_snippet(chunk, tokens)
+                if best_snippet:
+                    break
+        return history_search.HistoryHit(
+            conversation_id=cid,
+            last_activity_ms=meta.last_modified_ms,
+            matched_in="live",
+            snippet=best_snippet,
+        )
+
     def count(self) -> int:
-        return len(self._summaries())
+        return len(self._raw_summaries())
 
     def meta(self, conversation_id: str) -> Optional[ConversationMeta]:
-        for item in self._summaries():
+        for item in self._raw_summaries():
             if item.conversation_id == conversation_id:
-                return item
+                return self._with_resolved_title(item)
         if os.path.exists(self._db_path(conversation_id)):
-            return ConversationMeta(conversation_id, "", "", 0, 0, "", "", "")
+            return self._with_resolved_title(
+                ConversationMeta(conversation_id, "", "", 0, 0, "", "", "")
+            )
         return None
 
     # -- turns ------------------------------------------------------------
@@ -1039,7 +1202,8 @@ class AntigravitySource:
         digest = hashlib.sha1(repr(tail).encode("utf-8", "replace")).hexdigest()[:16]
         return (int(row[0]), int(row[1]), digest)
 
-    def _step_rows(self, conversation_id: str) -> List[Tuple[int, int, int, bytes, bytes, bytes]]:
+    def _step_rows(self, conversation_id: str,
+                   dialogue_limit: Optional[int] = None) -> List[Tuple[int, int, int, bytes, bytes, bytes]]:
         """(idx, step_type, status, payload, metadata, error_details) in insertion order.
 
         `metadata` carries the step's own timestamp. Without it every message
@@ -1053,15 +1217,29 @@ class AntigravitySource:
             con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
             try:
                 con.execute("PRAGMA query_only=ON")
-                rows = con.execute(
-                    "SELECT idx, step_type, status, step_payload, metadata, error_details "
-                    "FROM steps ORDER BY idx"
-                ).fetchall()
+                if dialogue_limit is not None:
+                    rows = con.execute(
+                        "SELECT idx, step_type, status, step_payload, metadata, error_details "
+                        "FROM steps WHERE step_type IN (?, ?) ORDER BY idx LIMIT ?",
+                        (STEP_USER_MESSAGE, STEP_AGENT_TEXT, int(dialogue_limit)),
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        "SELECT idx, step_type, status, step_payload, metadata, error_details "
+                        "FROM steps ORDER BY idx"
+                    ).fetchall()
             finally:
                 con.close()
         except sqlite3.Error:
             return []
         return [(r[0], r[1], r[2], r[3] or b"", r[4] or b"", r[5] or b"") for r in rows]
+
+    def early_turns(self, conversation_id: str, max_rows: int = 32) -> List[Dict[str, Any]]:
+        """Fast bounded turn slice for meaningful-title extraction."""
+        return self._turns_from_rows(
+            self._step_rows(conversation_id, dialogue_limit=max_rows),
+            include_tools=False,
+        )
 
     def _turns_from_rows(
         self,
@@ -1113,28 +1291,93 @@ class AntigravitySource:
             })
         return out
 
+    @staticmethod
+    def _step_requests_tool_call(payload: bytes) -> bool:
+        """Return True if a `STEP_AGENT_TEXT` protobuf payload embeds `call_<digits>`."""
+        if not payload:
+            return False
+        for _, text in _protobuf_strings(payload):
+            if re.search(r"\bcall_\d{6,}\b", text):
+                return True
+        return False
+
     def step_snapshot(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         """Return step metrics and extracted turns from one read-only snapshot."""
         if not self.exists(conversation_id):
             return None
-        rows = self._step_rows(conversation_id)
         sig = self.signature(conversation_id)
+        if sig is not None:
+            with self._cache_lock:
+                cached = self._snapshot_cache.get(conversation_id)
+                if cached is not None and cached[0] == sig:
+                    c = cached[1]
+                    return {
+                        "signature": c["signature"],
+                        "max_idx": c["max_idx"],
+                        "row_count": c["row_count"],
+                        "last_step_type": c["last_step_type"],
+                        "active_steps": c["active_steps"],
+                        "expects_followup": c["expects_followup"],
+                        "turns": [dict(t) for t in c["turns"]],
+                        "items": [dict(t) for t in c["items"]],
+                    }
+        rows = self._step_rows(conversation_id)
         max_idx = rows[-1][0] if rows else -1
         last_step_type = rows[-1][1] if rows else None
         active_steps = sum(1 for row in rows if row[2] in _STEP_ACTIVE_STATUSES)
+        expects_followup = active_steps > 0
+        if not expects_followup and rows:
+            for row in reversed(rows):
+                _, r_type, r_status, r_payload, _, r_err = row
+                if r_type not in (STEP_USER_MESSAGE, STEP_AGENT_TEXT, STEP_TOOL_CALL):
+                    continue
+                if r_err:
+                    expects_followup = False
+                elif r_status in _STEP_ACTIVE_STATUSES:
+                    expects_followup = True
+                elif r_type in (STEP_USER_MESSAGE, STEP_TOOL_CALL):
+                    expects_followup = True
+                elif r_type == STEP_AGENT_TEXT and self._step_requests_tool_call(r_payload):
+                    expects_followup = True
+                break
+        snap_turns = self._turns_from_rows(rows, include_tools=False)
+        snap_items = self._turns_from_rows(rows, include_tools=True)
+        result = {
+            "signature": sig,
+            "max_idx": max_idx,
+            "row_count": len(rows),
+            "last_step_type": last_step_type,
+            "active_steps": active_steps,
+            "expects_followup": expects_followup,
+            "turns": snap_turns,
+            "items": snap_items,
+        }
+        if sig is not None:
+            with self._cache_lock:
+                self._snapshot_cache[conversation_id] = (sig, result)
+                if conversation_id in self._snapshot_order:
+                    self._snapshot_order.remove(conversation_id)
+                self._snapshot_order.append(conversation_id)
+                while len(self._snapshot_order) > 24:
+                    evict_cid = self._snapshot_order.pop(0)
+                    self._snapshot_cache.pop(evict_cid, None)
         return {
             "signature": sig,
             "max_idx": max_idx,
             "row_count": len(rows),
             "last_step_type": last_step_type,
             "active_steps": active_steps,
-            "turns": self._turns_from_rows(rows, include_tools=False),
-            "items": self._turns_from_rows(rows, include_tools=True),
+            "expects_followup": expects_followup,
+            "turns": [dict(t) for t in snap_turns],
+            "items": [dict(t) for t in snap_items],
         }
 
     def turns(self, conversation_id: str, include_tools: bool = False) -> List[Dict[str, Any]]:
         """User and agent turns (and optionally tool calls), in order, as plain dicts."""
-        return self._turns_from_rows(self._step_rows(conversation_id), include_tools=include_tools)
+        snap = self.step_snapshot(conversation_id)
+        if snap is None:
+            return []
+        return snap["items"] if include_tools else snap["turns"]
 
     @staticmethod
     def _message_text(payload: bytes) -> str:
@@ -1213,6 +1456,19 @@ class AntigravitySource:
                         "UPDATE trajectory_meta SET cascade_id = ?",
                         (dst_conversation_id,),
                     )
+            if len(src_conversation_id) == len(dst_conversation_id) == 36:
+                try:
+                    blob_rows = dst_con.execute("SELECT id, data FROM trajectory_metadata_blob").fetchall()
+                    src_b = src_conversation_id.encode("ascii")
+                    dst_b = dst_conversation_id.encode("ascii")
+                    for bid, bdata in blob_rows:
+                        if isinstance(bdata, (bytes, bytearray)) and src_b in bdata:
+                            dst_con.execute(
+                                "UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?",
+                                (bytes(bdata).replace(src_b, dst_b), bid),
+                            )
+                except sqlite3.Error:
+                    pass
             dst_con.commit()
             dst_con.close()
             dst_con = None
