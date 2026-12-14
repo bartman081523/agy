@@ -5,7 +5,7 @@
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-An advanced agentic AI augmentation suite built on top of the native **Google Antigravity CLI** (`agy`). It extends upstream Antigravity with epistemic rigor, cognitive symbolic tracking, Socratic dialogue, autonomous context compaction, proactive multi-account quota rotation, and an integrated, sanitized skills and prompts ecosystem.
+An advanced agentic AI augmentation suite built on top of the native **Google Antigravity CLI** (`agy`). It extends upstream Antigravity with epistemic rigor, cognitive symbolic tracking, Socratic dialogue, SymComp context compaction & decision-path rehydration, proactive multi-account Google & OpenCode Go quota/model routing, and an OpenCode-compatible HTTP/SSE mobile/desktop App connector (`agy-connector`) with isolated live TUI bridging, unified diffs, task/todo sync, prompt queueing, and LAN peer collaboration.
 
 ---
 
@@ -77,7 +77,15 @@ flowchart TD
    - Bundles 68+ pre-audited, sanitized agent skills from [`bartman081523/skills`](https://github.com/bartman081523/skills) (including `devmind`, `adr-mermaid-docs`, `agentsmd-bootstrap`, `frontend-craft-mind`, `scientific-review-mixmind`, `metaorchestratormind`).
    - Integrates 14+ universal cognitive Prompt Minds from [`bartman081523/prompts`](https://github.com/bartman081523/prompts).
 
-5. **Self-Healing & CI/CD**
+5. **OpenCode App Connector & Live TUI Bridge (`agy-connector`)**
+   - Implements the OpenCode App HTTP/SSE protocol directly against Antigravity's conversation store — no OpenCode server or Node runtime required.
+   - **Terminal/App Draft Isolation**: Synchronizes submitted turns in both directions while keeping unsent draft input in `agy-full` TUI isolated and restored across App-injected prompts.
+   - **Rich Diffs, Todos & Subagents**: Translates file edits into colored unified diffs (`edit`/`write`), `update_steps` and `task_boundary` into `todowrite` checklists, and subagent runs into native task cards.
+   - **Per-Account & Model Selection (Google + OpenCode Go)**: Exposes `auto` quota-rotation, individual Google OAuth accounts, and OpenCode Go gateway models directly in the App's bottom selectors and routes execution cleanly per session.
+   - **FIFO Queue & Send-Now (`steer`)**: Supports queuing follow-up prompts while busy, cancelling queued items cleanly, and promoting items to run next via `steer` / `PATCH /inbox/:id`.
+   - **LAN Peer Collaboration**: Exposes MCP peer tools (`--mcp`) so sessions can discover and query peer instances across a local network.
+
+6. **Self-Healing & CI/CD**
    - Automated release pipeline with GitHub Actions builds and validates release bundles on every tagged release.
    - Built-in one-command self-updater (`agy-update`).
 

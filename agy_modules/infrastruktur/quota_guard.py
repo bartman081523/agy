@@ -628,25 +628,55 @@ def get_keyring_oauth_data() -> Optional[Dict[str, Any]]:
 
 
 def set_keyring_oauth_data(payload: Dict[str, Any]) -> bool:
-    """Store Antigravity OAuth tokens in Linux secret-service."""
+    """Store Antigravity OAuth tokens in Linux secret-service.
+
+    secret-tool store can leave multiple items with identical attributes
+    behind (e.g. when agy itself also writes the same schema). A lookup then
+    returns one item while agy reads another stale one, so account rotation
+    writes credentials that never reach the child. Remove all matching items
+    first and store exactly one item in the collection agy actually reads
+    (the login collection, not the default keyring); restore the previous
+    payload if storing fails after the clear.
+    """
     import subprocess
+    attrs = ["service", "gemini", "username", "antigravity"]
     try:
+        previous = get_keyring_oauth_data()
+        try:
+            subprocess.run(
+                ["secret-tool", "clear", *attrs],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except Exception:
+            pass
         payload_str = json.dumps(payload)
+        store_cmd = [
+            "secret-tool",
+            "store",
+            "--collection=/org/freedesktop/secrets/collection/login",
+            "--label=Password for 'antigravity' on 'gemini'",
+            *attrs,
+        ]
         proc = subprocess.run(
-            [
-                "secret-tool",
-                "store",
-                "--label=Password for 'antigravity' on 'gemini'",
-                "service",
-                "gemini",
-                "username",
-                "antigravity",
-            ],
+            store_cmd,
             input=payload_str,
             text=True,
             capture_output=True,
             timeout=5,
         )
+        if proc.returncode != 0 and previous is not None:
+            try:
+                subprocess.run(
+                    store_cmd,
+                    input=json.dumps(previous),
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+            except Exception:
+                pass
         return proc.returncode == 0
     except Exception:
         return False
@@ -4178,6 +4208,8 @@ def run_supervised(
 
                             if intercept_login:
                                 # Clear /login from child prompt
+                                if tui_bridge_server is not None:
+                                    tui_bridge_server.clear_draft()
                                 os.write(master_fd, b"\x15")
                                 sub_act, sub_idx = run_tui_login_submenu(mgr, old_term_settings, master_fd=master_fd)
                                 if sub_act == "switched" and sub_idx is not None:
@@ -4192,7 +4224,10 @@ def run_supervised(
                                     os.write(master_fd, b"\x0c")
                                     continue
 
-                            os.write(master_fd, user_data)
+                            if tui_bridge_server is not None:
+                                tui_bridge_server.write_user_bytes(user_data)
+                            else:
+                                os.write(master_fd, user_data)
                         else:
                             # EOF on stdin
                             break

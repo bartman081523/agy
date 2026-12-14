@@ -146,8 +146,8 @@ def server_info(version: str, urls: List[str], tmp: str,
 
 def session_info(session_id_value: str, directory: str, created: int, updated: int,
                  title: Optional[str] = None, project_id: str = "antigravity",
-                 agent: str = "antigravity", model_id: str = "antigravity",
-                 provider_id: str = "antigravity",
+                 agent: str = "auto", model_id: str = "gemini-4-hydrogen-medium",
+                 provider_id: str = "google",
                  cost: float = 0.0, outcome: Optional[str] = None,
                  parent_id: Optional[str] = None,
                  archived: Optional[int] = None,
@@ -210,8 +210,9 @@ def user_message(msg_id: str, created: int, text: str,
 
 
 def assistant_message(msg_id: str, created: int, parts: List[Dict[str, Any]],
-                      agent: str = "antigravity",
-                      model_id: str = "antigravity",
+                      agent: str = "auto",
+                      model_id: str = "gemini-4-hydrogen-medium",
+                      provider_id: str = "google",
                       completed: Optional[int] = None) -> Dict[str, Any]:
     """Session.Message.Assistant — `content` holds text/reasoning/tool parts."""
     time_block: Dict[str, Any] = {"created": created}
@@ -222,7 +223,7 @@ def assistant_message(msg_id: str, created: int, parts: List[Dict[str, Any]],
         "time": time_block,
         "type": "assistant",
         "agent": agent,
-        "model": {"id": model_id, "providerID": "antigravity"},
+        "model": {"id": model_id, "providerID": provider_id},
         "content": parts,
     }
 
@@ -237,13 +238,16 @@ def reasoning_part(text: str) -> Dict[str, Any]:
 
 def tool_part(call_id: str, name: str, input_args: Dict[str, Any],
               state_status: str, created: int,
-              output: str = "", error_message: str = "") -> Dict[str, Any]:
+              output: str = "", error_message: str = "",
+              metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Session.Message.Assistant.Tool — tool call & state for GET /message."""
+    meta = dict(metadata) if metadata else {}
     if state_status == "error":
         state: Dict[str, Any] = {
             "status": "error",
             "input": input_args,
             "error": session_error(error_message or "Tool execution failed"),
+            "metadata": meta,
         }
         if output:
             state["content"] = [{"type": "text", "text": output}]
@@ -256,7 +260,7 @@ def tool_part(call_id: str, name: str, input_args: Dict[str, Any],
         state = {
             "status": "running",
             "input": input_args,
-            "metadata": {},
+            "metadata": meta,
         }
         time_block = {"created": created, "ran": created}
     else:
@@ -264,7 +268,7 @@ def tool_part(call_id: str, name: str, input_args: Dict[str, Any],
             "status": "completed",
             "input": input_args,
             "content": [{"type": "text", "text": output or "(ok)"}],
-            "metadata": {},
+            "metadata": meta,
         }
         time_block = {"created": created, "ran": created, "completed": created}
     return {
@@ -341,24 +345,28 @@ def location_info(directory: str, project_id: str,
     }
 
 
-def agent_info(agent_id: str = "antigravity", name: Optional[str] = None,
-               model_id: str = "antigravity") -> Dict[str, Any]:
-    """Agent.Info — required: id, name, request, mode, hidden, permissions.
-
-    `request` is a Provider.Request; the App only needs it to be an object with
-    the shape it renders, so an empty one is honest: this agent takes no
-    provider-specific options.
-    """
-    return {
+def agent_info(agent_id: str = "auto", name: Optional[str] = None,
+               model_id: str = "gemini-4-hydrogen-medium",
+               provider_id: str = "google",
+               description: Optional[str] = None,
+               color: Optional[str] = None) -> Dict[str, Any]:
+    """Agent.Info — required: id, name, request, mode, hidden, permissions."""
+    entry: Dict[str, Any] = {
         "id": agent_id,
-        "name": name or "Antigravity",
-        "model": {"id": model_id, "providerID": "antigravity"},
-        "request": {},
-        "description": "Antigravity session agent",
+        "name": name or agent_id,
+        "model": {"id": model_id, "providerID": provider_id},
+        "request": {"settings": {}, "headers": {}, "body": {}},
+        "description": description or "Antigravity session agent",
         "mode": "primary",
         "hidden": False,
-        "permissions": {},
+        "native": False,
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "allow"},
+        ],
     }
+    if color:
+        entry["color"] = color
+    return entry
 
 
 def active_sessions(session_ids: List[str]) -> Dict[str, Any]:
@@ -366,26 +374,31 @@ def active_sessions(session_ids: List[str]) -> Dict[str, Any]:
     return {"data": {sid: {"type": "running"} for sid in session_ids}}
 
 
-def model_info(model_id: str = "antigravity", provider: str = "antigravity",
-               name: Optional[str] = None) -> Dict[str, Any]:
-    """Model.Info — the App's model picker reads `id`, `name`, `capabilities`.
+DEFAULT_MODEL_RELEASE_MS = 1_780_272_000_000  # 2026-06-01T00:00:00Z
 
-    The full shape carries cost tables, variants and limits. Those are required
-    fields in the schema, so they are present with honest zeroes: the
-    connector has no pricing information for the underlying model.
-    """
+
+def model_info(model_id: str = "gemini-4-hydrogen-medium", provider: str = "google",
+               name: Optional[str] = None,
+               released_ms: Optional[int] = None,
+               context_limit: int = 1_000_000,
+               output_limit: int = 65_536,
+               supports_images: bool = True,
+               variants: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Model.Info — the App's model picker reads `id`, `name`, `capabilities`, `time.released`."""
+    input_caps = ["text", "image"] if supports_images else ["text"]
     return {
         "id": model_id,
         "modelID": model_id,
         "providerID": provider,
+        "package": provider,
         "name": name or model_id,
-        "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-        "variants": [],
-        "time": {"released": 0},
+        "capabilities": {"tools": True, "input": input_caps, "output": ["text"]},
+        "variants": list(variants) if variants else [],
+        "time": {"released": DEFAULT_MODEL_RELEASE_MS if released_ms is None else released_ms},
         "cost": [],
         "status": "active",
         "enabled": True,
-        "limit": {"context": 1_000_000, "output": 65_536},
+        "limit": {"context": context_limit, "output": output_limit},
     }
 
 
@@ -398,19 +411,18 @@ def command_info(name: str, description: Optional[str] = None) -> Dict[str, Any]
 
 
 def inbox_user(message_id: str, session_id_value: str, created: int,
-               text: str, delivery: str = "queue") -> Dict[str, Any]:
-    """Session.Inbox.User — what `session.prompt` returns and the inbox lists.
-
-    Required: id, sessionID, time.created, type, payload, delivery. The App
-    renders the queued message from `payload.text` before the agent answers,
-    so getting this shape right is what makes a sent message appear at once.
-    """
+               text: str, delivery: str = "queue",
+               metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Session.Inbox.User — what `session.prompt` returns and the inbox lists."""
+    payload: Dict[str, Any] = {"text": text}
+    if metadata:
+        payload["metadata"] = metadata
     return {
         "id": message_id,
         "sessionID": session_id_value,
         "time": {"created": created},
         "type": "user",
-        "payload": {"text": text},
+        "payload": payload,
         "delivery": delivery,
     }
 

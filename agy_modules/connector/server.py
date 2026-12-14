@@ -67,7 +67,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import schema, tui_bridge
+from . import accounts_catalog, schema, tui_bridge
 from .lan import PeerRegistry
 from .meta_store import (
     DEFAULT_CONV_DIR,
@@ -251,7 +251,11 @@ class ConnectorState:
                  state_dir: Optional[str] = None,
                  meta_dir: Optional[str] = None,
                  mcp_config_path: Optional[str] = None,
-                 skill_dirs: Optional[List[str]] = None) -> None:
+                 skill_dirs: Optional[List[str]] = None,
+                 accounts_path: Optional[str] = None,
+                 settings_path: Optional[str] = None,
+                 enable_live_probes: Optional[bool] = None,
+                 catalog: Optional[accounts_catalog.AccountsCatalog] = None) -> None:
         self.source = source
         self.password = password
         self.version = version or default_version()
@@ -267,6 +271,12 @@ class ConnectorState:
         self.shells = ShellManager(tmp_dir=self.tmp_dir)
         self.mcp_config_path = mcp_config_path
         self.skill_dirs = list(skill_dirs) if skill_dirs is not None else []
+        self.catalog = catalog or accounts_catalog.AccountsCatalog(
+            accounts_path=accounts_path,
+            settings_path=settings_path,
+            agy_command=self.agy_command,
+            enable_live_probes=enable_live_probes,
+        )
         self.runtime_mcp: Dict[str, Dict[str, Any]] = {}
         self.plugins_reloaded_at: int = schema.now_ms()
         self.watches: Dict[str, Dict[str, Any]] = {}
@@ -278,6 +288,8 @@ class ConnectorState:
         self._lock = threading.Lock()
         self._conv_locks: Dict[str, threading.Lock] = {}
         self._active_runs: Dict[str, _ActiveRun] = {}
+        self._queue_workers: Dict[str, threading.Thread] = {}
+        self._pending_inbox_seq = 0
         # Conversations the App is currently looking at, with the fingerprint
         # each one had when it was last read. A revert or TUI turn happens in
         # `agy-full`, i.e. in another process, so `_watch_loop` detects both
@@ -329,12 +341,49 @@ class ConnectorState:
         with self._lock:
             return session_id_value in self._active_runs
 
-    def wait_session(self, session_id_value: str, timeout: Optional[float] = None) -> bool:
+    def session_agent_and_model(self, session_id_value: Optional[str] = None) -> Tuple[str, Dict[str, str]]:
+        """Return `(agent_id, {"id": ..., "providerID": ...})` active for a session."""
+        def_agent, def_model, def_prov = self.catalog.default_selection()
+        ov = self.meta_store.get_session(session_id_value) if session_id_value else {}
+        raw_agent = str(ov.get("agent") or "").strip()
+        agent_id = raw_agent if (raw_agent and raw_agent != "antigravity") else def_agent
+        raw_model = ov.get("model") if isinstance(ov.get("model"), dict) else {}
+        mid = str(raw_model.get("id") or "").strip()
+        pid = str(raw_model.get("providerID") or "").strip()
+        if mid and mid != "antigravity":
+            return agent_id, {
+                "id": mid,
+                "providerID": (pid or def_prov),
+            }
+        matched = next((a for a in self.catalog.list_agents() if a["id"] == agent_id), None)
+        if matched and isinstance(matched.get("model"), dict):
+            return agent_id, dict(matched["model"])
+        return agent_id, {"id": def_model, "providerID": def_prov}
+
+    def is_session_busy(self, session_id_value: str) -> bool:
         with self._lock:
-            run = self._active_runs.get(session_id_value)
-        if run is None:
+            worker = self._queue_workers.get(session_id_value)
+            has_worker = worker is not None and worker.is_alive()
+            return session_id_value in self._active_runs or has_worker
+
+    def wait_session(self, session_id_value: str, timeout: Optional[float] = None) -> bool:
+        deadline = (time.monotonic() + timeout) if timeout is not None else None
+        while True:
+            with self._lock:
+                run = self._active_runs.get(session_id_value)
+                worker = self._queue_workers.get(session_id_value)
+            if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+                rem = max(0.01, deadline - time.monotonic()) if deadline is not None else None
+                worker.join(timeout=rem)
+                if worker.is_alive():
+                    return False
+                continue
+            if run is not None:
+                rem = max(0.01, deadline - time.monotonic()) if deadline is not None else None
+                if not run.done.wait(timeout=rem):
+                    return False
+                continue
             return True
-        return run.done.wait(timeout=timeout)
 
     def interrupt_session(self, session_id_value: str) -> bool:
         with self._lock:
@@ -354,15 +403,20 @@ class ConnectorState:
     # -- inbox / user-turn reconciliation ---------------------------------
     def admit_inbox_prompt(self, session_id_value: str, conversation: str,
                            msg_id: str, text: str, queued_item: Dict[str, Any],
-                           min_idx: int, hide_from_inbox: bool = False) -> None:
+                           min_idx: int, hide_from_inbox: bool = False,
+                           auto_run: bool = True) -> None:
         """Record a prompt submitted by the App so its SQLite step keeps `msg_id`."""
         with self._lock:
+            self._pending_inbox_seq += 1
             self._pending_inbox.setdefault(session_id_value, []).append({
+                "seq": self._pending_inbox_seq,
                 "item": queued_item,
                 "conversation": conversation,
                 "text": text,
                 "min_idx": min_idx,
                 "delivered": False,
+                "cancelled": False,
+                "auto_run": bool(auto_run),
                 "hide_from_inbox": bool(hide_from_inbox),
                 "bound_idx": None,
             })
@@ -376,19 +430,69 @@ class ConnectorState:
                     entry["delivered"] = True
             self._prune_pending_locked(session_id_value)
 
+    def cancel_inbox_prompt(self, session_id_value: str, msg_id: str) -> bool:
+        found = False
+        with self._lock:
+            entries = self._pending_inbox.get(session_id_value) or []
+            for entry in entries:
+                if entry["item"]["id"] == msg_id and not entry.get("cancelled"):
+                    entry["cancelled"] = True
+                    entry["delivered"] = True
+                    entry["hide_from_inbox"] = True
+                    found = True
+            self._prune_pending_locked(session_id_value)
+        return found
+
+    def update_inbox_delivery(self, session_id_value: str, msg_id: str, mode: str) -> bool:
+        updated = False
+        with self._lock:
+            entries = self._pending_inbox.get(session_id_value) or []
+            for entry in entries:
+                if entry["item"]["id"] == msg_id and not entry["delivered"] and not entry.get("cancelled"):
+                    entry["item"]["delivery"] = mode
+                    if mode == "steer":
+                        entry["auto_run"] = True
+                    updated = True
+                    break
+        return updated
+
+    def pop_next_inbox_prompt(self, session_id_value: str) -> Optional[Dict[str, Any]]:
+        """Pop the next runnable queued prompt (`steer` priority, then `queue` FIFO)."""
+        with self._lock:
+            entries = self._pending_inbox.get(session_id_value) or []
+            candidates = [
+                e for e in entries
+                if not e["delivered"] and not e.get("cancelled") and e.get("auto_run", True)
+            ]
+            if not candidates:
+                return None
+            steer = [e for e in candidates if e["item"].get("delivery") == "steer"]
+            chosen = steer[0] if steer else candidates[0]
+            chosen["delivered"] = True
+            chosen["hide_from_inbox"] = True
+            snap_conv = chosen["conversation"]
+        snap = self.source.step_snapshot(snap_conv)
+        if snap is not None:
+            with self._lock:
+                chosen["min_idx"] = max(int(chosen.get("min_idx", -1)), int(snap["max_idx"]))
+        return chosen
+
     def pending_inbox(self, session_id_value: str) -> List[Dict[str, Any]]:
         with self._lock:
             return [
                 entry["item"]
                 for entry in self._pending_inbox.get(session_id_value, [])
-                if not entry["delivered"] and not entry.get("hide_from_inbox")
+                if not entry["delivered"] and not entry.get("cancelled") and not entry.get("hide_from_inbox")
             ]
 
     def _prune_pending_locked(self, session_id_value: str) -> None:
         entries = self._pending_inbox.get(session_id_value)
         if not entries:
             return
-        remaining = [e for e in entries if not (e["delivered"] and e["bound_idx"] is not None)]
+        remaining = [
+            e for e in entries
+            if not e.get("cancelled") and not (e["delivered"] and e["bound_idx"] is not None)
+        ]
         if remaining:
             self._pending_inbox[session_id_value] = remaining
         else:
@@ -461,11 +565,12 @@ class ConnectorState:
 
     def publish_tool_started(self, session_id_value: str, asst_id: str,
                              tool: Dict[str, Any]) -> None:
+        agent_id, model_ref = self.session_agent_and_model(session_id_value)
         self.events.publish("session.step.started", {
             "sessionID": session_id_value,
             "assistantMessageID": asst_id,
-            "agent": "antigravity",
-            "model": {"id": "antigravity", "providerID": "antigravity"},
+            "agent": agent_id,
+            "model": model_ref,
             "started": schema.now_ms(),
         })
         self.events.publish("session.tool.input.started", {
@@ -484,13 +589,14 @@ class ConnectorState:
 
     def publish_tool_finished(self, session_id_value: str, asst_id: str,
                               tool: Dict[str, Any]) -> None:
+        meta = copy.deepcopy(tool.get("metadata") or {})
         if tool["state_status"] == "error":
             payload: Dict[str, Any] = {
                 "sessionID": session_id_value,
                 "assistantMessageID": asst_id,
                 "id": tool["id"],
                 "error": schema.session_error(tool["error_message"] or "Tool execution failed"),
-                "metadata": {},
+                "metadata": meta,
                 "executed": True,
             }
             if tool["output"]:
@@ -501,7 +607,7 @@ class ConnectorState:
                 "sessionID": session_id_value,
                 "assistantMessageID": asst_id,
                 "id": tool["id"],
-                "metadata": {},
+                "metadata": meta,
                 "content": [{"type": "text", "text": tool["output"] or "(ok)"}],
                 "executed": True,
             })
@@ -636,11 +742,12 @@ class ConnectorState:
             else:
                 saw_assistant = True
                 asst_id = schema.message_id(conversation, turn["idx"], "a", created)
+                agent_id, model_ref = self.session_agent_and_model(session_id_value)
                 self.events.publish("session.step.started", {
                     "sessionID": session_id_value,
                     "assistantMessageID": asst_id,
-                    "agent": "antigravity",
-                    "model": {"id": "antigravity", "providerID": "antigravity"},
+                    "agent": agent_id,
+                    "model": model_ref,
                     "started": created if created > 1_000_000_000_000 else schema.now_ms(),
                 })
                 self.events.publish("session.text.started", {
@@ -796,9 +903,19 @@ class ConnectorState:
     def _apply_session_overrides(self, info: Dict[str, Any]) -> Dict[str, Any]:
         """Merge persistent connector metadata overrides onto a Session.Info dict."""
         ov = self.meta_store.get_session(info["id"])
-        if not ov:
+        def_agent, def_model, def_prov = self.catalog.default_selection()
+        cur_model = info.get("model")
+        needs_agent = info.get("agent") in (None, "", "antigravity")
+        needs_model = not isinstance(cur_model, dict) or cur_model.get("id") in (None, "", "antigravity")
+        if not ov and not needs_agent and not needs_model:
             return info
         result = copy.deepcopy(info)
+        if needs_agent:
+            result["agent"] = def_agent
+        if needs_model:
+            result["model"] = {"id": def_model, "providerID": def_prov}
+        if not ov:
+            return result
         if isinstance(ov.get("title"), str) and ov["title"]:
             result["title"] = ov["title"]
         time_block = dict(result.get("time") or {})
@@ -816,12 +933,12 @@ class ConnectorState:
             result["metadata"] = copy.deepcopy(ov["metadata"])
         if "permissions" in ov and ov["permissions"] is not None:
             result["permissions"] = copy.deepcopy(ov["permissions"])
-        if isinstance(ov.get("agent"), str) and ov["agent"]:
+        if isinstance(ov.get("agent"), str) and ov["agent"] and ov["agent"] != "antigravity":
             result["agent"] = ov["agent"]
-        if isinstance(ov.get("model"), dict) and ov["model"].get("id"):
+        if isinstance(ov.get("model"), dict) and ov["model"].get("id") and ov["model"]["id"] != "antigravity":
             result["model"] = {
                 "id": str(ov["model"]["id"]),
-                "providerID": str(ov["model"].get("providerID") or "antigravity"),
+                "providerID": str(ov["model"].get("providerID") or def_prov),
             }
         if isinstance(ov.get("directory"), str) and ov["directory"]:
             result["location"] = {"directory": ov["directory"]}
@@ -1287,6 +1404,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     return self._handle_inbox_cancel(session_id_value, extra)
                 if method == "POST" and extra and sub_action in ("steer", "queue"):
                     return self._handle_inbox_delivery(session_id_value, extra, sub_action)
+                if method == "PATCH" and extra and not sub_action:
+                    body = self._read_json(allow_empty=True) or {}
+                    mode = body.get("delivery") if body.get("delivery") in ("steer", "queue") else "steer"
+                    return self._handle_inbox_delivery(session_id_value, extra, mode)
             if tail == "interrupt" and method == "POST":
                 return self._handle_interrupt(session_id_value)
             if tail == "background" and method == "POST":
@@ -1527,24 +1648,30 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     def _handle_agents(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/agent` — wrapped as `{location, data}` per Location.response."""
-        self._location_wrapped(query, [schema.agent_info()])
+        self._location_wrapped(query, self.state.catalog.list_agents())
 
     def _handle_agent_get(self, agent_id: str, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        agent = schema.agent_info()
-        if agent_id != agent["name"]:
+        agents = self.state.catalog.list_agents()
+        agent = next((a for a in agents if a["id"] == agent_id or a["name"] == agent_id), None)
+        if agent is None and agent_id == "antigravity" and agents:
+            agent = agents[0]
+        if agent is None:
             return self._error("AgentNotFoundError", f"Agent not found: {agent_id}", 404)
         self._json({"location": {"directory": self._location_dir(query)}, "data": agent})
 
     def _handle_providers(self, query: Dict[str, List[str]]) -> None:
-        self._location_wrapped(query, [schema.provider_info()])
+        self._location_wrapped(query, self.state.catalog.list_providers())
 
     def _handle_provider_get(self, provider_id: str, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        provider = schema.provider_info()
-        if provider_id != provider["id"]:
+        providers = self.state.catalog.list_providers()
+        provider = next((p for p in providers if p["id"] == provider_id), None)
+        if provider is None and provider_id == "antigravity":
+            provider = schema.provider_info("antigravity", "Antigravity")
+        if provider is None:
             return self._error("ProviderNotFoundError", f"Provider not found: {provider_id}", 404)
         self._json({"location": {"directory": self._location_dir(query)}, "data": provider})
 
@@ -1854,6 +1981,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             elif role == "tool":
                 tool = turn["tool"]
                 completed = created if tool["state_status"] != "running" else None
+                agent_id, model_ref = self.state.session_agent_and_model(schema.session_id(conversation))
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "t", created),
                     created,
@@ -1865,16 +1993,24 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                         created,
                         output=tool["output"],
                         error_message=tool["error_message"],
+                        metadata=tool.get("metadata"),
                     )],
                     completed=completed,
+                    agent=agent_id,
+                    model_id=model_ref["id"],
+                    provider_id=model_ref["providerID"],
                 ))
             else:
                 completed = created if int(turn.get("status", 3)) >= 3 else None
+                agent_id, model_ref = self.state.session_agent_and_model(schema.session_id(conversation))
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "a", created),
                     created,
                     [schema.text_part(turn["text"])],
                     completed=completed,
+                    agent=agent_id,
+                    model_id=model_ref["id"],
+                    provider_id=model_ref["providerID"],
                 ))
         if turns:
             last = turns[-1]
@@ -2121,12 +2257,17 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._location_wrapped(query, self.state.meta_store.list_forms())
 
     def _handle_models(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/model` — the model the App may pick for a prompt."""
-        self._location_wrapped(query, [schema.model_info()])
+        """`GET /api/model` — models across all configured Google & OpenCode Go accounts."""
+        self._location_wrapped(query, self.state.catalog.list_models())
 
     def _handle_default_model(self, query: Dict[str, List[str]]) -> None:
-        """`GET /api/model/default` — the same single model."""
-        self._location_wrapped(query, schema.model_info())
+        """`GET /api/model/default` — default model for new sessions."""
+        _, def_mid, def_pid = self.state.catalog.default_selection()
+        models = self.state.catalog.list_models()
+        match = next((m for m in models if m["id"] == def_mid and m["providerID"] == def_pid), None)
+        if match is None:
+            match = schema.model_info(def_mid, provider=def_pid)
+        self._location_wrapped(query, match)
 
     def _handle_commands(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/command` — slash commands the App offers."""
@@ -3136,7 +3277,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("UnauthorizedError", "Authentication required", 401)
         if self._session_exists(session_id_value) is None and schema.conversation_id(session_id_value) is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
-        self.state.mark_inbox_delivered(session_id_value, inbox_id)
+        self.state.cancel_inbox_prompt(session_id_value, inbox_id)
         self.state.events.publish("session.inbox.cancelled", {
             "sessionID": session_id_value,
             "inboxID": inbox_id,
@@ -3148,11 +3289,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("UnauthorizedError", "Authentication required", 401)
         if self._session_exists(session_id_value) is None:
             return self._error("SessionNotFoundError", "Session not found", 404)
+        self.state.update_inbox_delivery(session_id_value, inbox_id, mode)
         self.state.events.publish("session.inbox.delivery.changed", {
             "sessionID": session_id_value,
             "inboxID": inbox_id,
             "delivery": mode,
         })
+        if mode == "steer":
+            conversation = schema.conversation_id(session_id_value)
+            if conversation is not None:
+                self._ensure_queue_worker(session_id_value, conversation)
         self._json({}, 204)
 
     def _handle_session_view(self, session_id_value: str) -> None:
@@ -3174,14 +3320,37 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if body is None:
             return
-        agent = str(body.get("agent") or "antigravity")
-        prev = self.state.meta_store.get_session(session_id_value).get("agent") or "antigravity"
-        self.state.meta_store.set_session_fields(session_id_value, {"agent": agent})
+        def_agent, def_model, def_prov = self.state.catalog.default_selection()
+        agent = str(body.get("agent") or def_agent).strip() or def_agent
+        prev_ov = self.state.meta_store.get_session(session_id_value)
+        prev = prev_ov.get("agent") or def_agent
+        fields: Dict[str, Any] = {"agent": agent}
+
+        matched = next(
+            (a for a in self.state.catalog.list_agents() if a["id"] == agent or a["name"] == agent),
+            None,
+        )
+        new_model_ref: Optional[Dict[str, str]] = None
+        if matched and isinstance(matched.get("model"), dict):
+            target_model = dict(matched["model"])
+            cur_model = prev_ov.get("model") if isinstance(prev_ov.get("model"), dict) else None
+            cur_pid = (cur_model or {}).get("providerID") or def_prov
+            if cur_model is None or cur_pid != target_model["providerID"]:
+                fields["model"] = target_model
+                new_model_ref = target_model
+
+        self.state.meta_store.set_session_fields(session_id_value, fields)
         self.state.events.publish("session.agent.selected", {
             "sessionID": session_id_value,
             "agent": agent,
             "previous": prev,
         })
+        if new_model_ref is not None:
+            self.state.events.publish("session.model.selected", {
+                "sessionID": session_id_value,
+                "model": new_model_ref,
+                **({"previous": prev_ov["model"]} if isinstance(prev_ov.get("model"), dict) else {}),
+            })
         self._json({}, 204)
 
     def _handle_session_model(self, session_id_value: str) -> None:
@@ -3191,9 +3360,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("SessionNotFoundError", "Session not found", 404)
         body = self._read_json(allow_empty=True) or {}
         model = body.get("model") if isinstance(body.get("model"), dict) else body
+        _, def_model, def_prov = self.state.catalog.default_selection()
         model_ref = {
-            "id": str(model.get("id") or model.get("modelID") or "antigravity"),
-            "providerID": str(model.get("providerID") or "antigravity"),
+            "id": str(model.get("id") or model.get("modelID") or def_model),
+            "providerID": str(model.get("providerID") or def_prov),
         }
         prev = self.state.meta_store.get_session(session_id_value).get("model")
         self.state.meta_store.set_session_fields(session_id_value, {"model": model_ref})
@@ -3526,6 +3696,20 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
 
+        # Persist inline agent/model selection when supplied directly on prompt
+        override_fields: Dict[str, Any] = {}
+        if isinstance(body.get("agent"), str) and body["agent"].strip():
+            override_fields["agent"] = body["agent"].strip()
+        raw_model = body.get("model")
+        if isinstance(raw_model, dict) and (raw_model.get("id") or raw_model.get("modelID")):
+            _, def_model, def_prov = self.state.catalog.default_selection()
+            override_fields["model"] = {
+                "id": str(raw_model.get("id") or raw_model.get("modelID") or def_model),
+                "providerID": str(raw_model.get("providerID") or def_prov),
+            }
+        if override_fields:
+            self.state.meta_store.set_session_fields(session_id_value, override_fields)
+
         raw_id = body.get("id")
         msg_id = (
             raw_id.strip()
@@ -3539,13 +3723,17 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         # `resume: false` means "queue it, do not run" — honoured by not
         # starting the worker, so the item really does wait.
         resume = body.get("resume", True) is not False
-        hide_from_inbox = resume and not self.state.is_session_running(session_id_value)
+        busy = self.state.is_session_busy(session_id_value) or bool(self.state.pending_inbox(session_id_value))
+        hide_from_inbox = resume and not busy
         baseline = self.state.source.step_snapshot(conversation)
         min_idx = baseline["max_idx"] if baseline else -1
         self.state.admit_inbox_prompt(
             session_id_value, conversation, msg_id, text, queued, min_idx,
             hide_from_inbox=hide_from_inbox,
+            auto_run=resume,
         )
+        if resume:
+            self._ensure_queue_worker(session_id_value, conversation)
         self._json({"data": queued})
         self.state.events.publish("session.inbox.enqueued", {
             "sessionID": session_id_value,
@@ -3556,24 +3744,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 "payload": {"text": text},
             },
         })
-        if not resume:
-            return
-
-        worker = threading.Thread(
-            target=self._run_prompt,
-            args=(session_id_value, conversation, text, msg_id),
-            daemon=True,
-            name="ConnectorPrompt",
-        )
-        worker.start()
 
     def _emit_step_start(self, session_id_value: str, assistant_id: str,
                          with_text: bool = True) -> None:
+        agent_id, model_ref = self.state.session_agent_and_model(session_id_value)
         self.state.events.publish("session.step.started", {
             "sessionID": session_id_value,
             "assistantMessageID": assistant_id,
-            "agent": "antigravity",
-            "model": {"id": "antigravity", "providerID": "antigravity"},
+            "agent": agent_id,
+            "model": model_ref,
             "started": schema.now_ms(),
         })
         if with_text:
@@ -3750,11 +3929,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
     def _run_prompt_print(self, session_id_value: str, conversation: str,
                           text: str, run: _ActiveRun) -> Tuple[str, Optional[str]]:
         """Run headless `agy --conversation <id> --print --output-format stream-json`."""
-        command = list(self.state.agy_command) + [
-            "--conversation", conversation,
-            "--print", text,
-            "--output-format", "stream-json",
-        ]
+        agent_id, model_ref = self.state.session_agent_and_model(session_id_value)
+        settings_dir = os.path.join(str(self.state.meta_store.directory), "go-settings")
         collected: List[str] = []
         error: Optional[str] = None
         assistant_id = schema.message_id(
@@ -3769,6 +3945,18 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             merged_env = dict(os.environ)
             merged_env.update(self.state.meta_store.resolved_secrets_env(project_id=pid))
             merged_env.update(self.state.meta_store.session_environment(session_id_value))
+            exec_flags, merged_env = self.state.catalog.resolve_execution(
+                agent_id=agent_id,
+                model_id=model_ref["id"],
+                provider_id=model_ref["providerID"],
+                base_env=merged_env,
+                settings_dir=settings_dir,
+            )
+            command = list(self.state.agy_command) + list(exec_flags) + [
+                "--conversation", conversation,
+                "--print", text,
+                "--output-format", "stream-json",
+            ]
             proc = subprocess.Popen(
                 command,
                 cwd=popen_cwd,
@@ -3881,12 +4069,47 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             self._emit_step_finish(session_id_value, assistant_id, reply)
         return reply, None
 
+    def _ensure_queue_worker(self, session_id_value: str, conversation: str) -> None:
+        with self.state._lock:
+            existing = self.state._queue_workers.get(session_id_value)
+            if existing is not None and existing.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._drain_session_queue,
+                args=(session_id_value, conversation),
+                daemon=True,
+                name=f"ConnectorQueue-{session_id_value[-8:]}",
+            )
+            self.state._queue_workers[session_id_value] = worker
+            worker.start()
+
+    def _drain_session_queue(self, session_id_value: str, conversation: str) -> None:
+        me = threading.current_thread()
+        try:
+            while True:
+                entry = self.state.pop_next_inbox_prompt(session_id_value)
+                if entry is None:
+                    break
+                interrupted = self._run_prompt(
+                    session_id_value,
+                    conversation,
+                    entry["text"],
+                    entry["item"]["id"],
+                )
+                if interrupted:
+                    break
+        finally:
+            with self.state._lock:
+                if self.state._queue_workers.get(session_id_value) is me:
+                    del self.state._queue_workers[session_id_value]
+
     def _run_prompt(self, session_id_value: str, conversation: str,
-                    text: str, msg_id: str) -> None:
+                    text: str, msg_id: str) -> bool:
         """Execute a prompt against either the live `agy-full` TUI or `agy --print`.
 
         Serialized per conversation so a live TUI and a headless subprocess never
         write to the same SQLite WAL concurrently (`TRAJ_STORAGE_V1_INVARIANT`).
+        Returns True if the run was interrupted by the user.
         """
         conv_lock = self.state.conversation_lock(conversation)
         with conv_lock:
@@ -3948,6 +4171,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     "status": {"type": "idle"},
                 })
                 self.state.refresh_watched(conversation)
+                return bool(run.interrupted)
             finally:
                 self.state.finish_run(session_id_value, run)
 
@@ -4061,7 +4285,10 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
           peers: Optional[List[Any]] = None,
           state_dir: Optional[str] = None,
           mcp_config_path: Optional[str] = None,
-          skill_dirs: Optional[List[str]] = None) -> ThreadingHTTPServer:
+          skill_dirs: Optional[List[str]] = None,
+          accounts_path: Optional[str] = None,
+          settings_path: Optional[str] = None,
+          enable_live_probes: Optional[bool] = None) -> ThreadingHTTPServer:
     """Build (but do not start) the connector server."""
     if not password and not is_loopback(host):
         raise ValueError(
@@ -4085,6 +4312,9 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
             os.path.expanduser("~/.gemini/antigravity-cli/skills"),
         ])
     )
+    resolved_accounts = accounts_path if accounts_path is not None else ("" if is_isolated_test else None)
+    resolved_settings = settings_path if settings_path is not None else ("" if is_isolated_test else None)
+    resolved_probes = enable_live_probes if enable_live_probes is not None else (False if is_isolated_test else None)
     source = AntigravitySource(conv_dir=conv_dir, summaries_db=summaries_db)
     state = ConnectorState(
         source,
@@ -4094,6 +4324,9 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
         state_dir=state_dir,
         mcp_config_path=resolved_mcp,
         skill_dirs=resolved_skills,
+        accounts_path=resolved_accounts,
+        settings_path=resolved_settings,
+        enable_live_probes=resolved_probes,
     )
     if peers:
         state.peers = peers

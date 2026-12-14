@@ -99,6 +99,189 @@ def write_pty_prompt(
     write_fn(master_fd, b"\r")
 
 
+def _strip_escape_sequences(raw: bytes) -> List[bytes]:
+    """Split a PTY stdin chunk into logical tokens, dropping CSI/SS3/OSC control sequences."""
+    tokens: List[bytes] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x1B:
+            if raw[i:i + 6] == b"\x1b[200~":
+                tokens.append(b"\x1b[200~")
+                i += 6
+                continue
+            if raw[i:i + 6] == b"\x1b[201~":
+                tokens.append(b"\x1b[201~")
+                i += 6
+                continue
+            if i + 1 < n and raw[i + 1] == ord("["):
+                # CSI sequence: consume until final byte 0x40..0x7E
+                j = i + 2
+                while j < n and not (0x40 <= raw[j] <= 0x7E):
+                    j += 1
+                seq = raw[i:min(j + 1, n)]
+                if seq in (b"\x1b[13;2u", b"\x1b[13;5u", b"\x1b[13;3u"):
+                    tokens.append(b"\n")
+                i = min(j + 1, n)
+                continue
+            if i + 1 < n and raw[i + 1] == ord("O"):
+                i = min(i + 3, n)
+                continue
+            if i + 1 < n and raw[i + 1] in (13, 10):
+                # Alt+Enter inserts a newline without submitting.
+                tokens.append(b"\n")
+                i += 2
+                continue
+            if i + 1 < n:
+                i += 2
+                continue
+            i += 1
+            continue
+        # Preserve contiguous non-escape spans or individual control bytes.
+        if b < 0x20 or b == 0x7F:
+            tokens.append(raw[i:i + 1])
+            i += 1
+            continue
+        j = i + 1
+        while j < n and raw[j] != 0x1B and raw[j] >= 0x20 and raw[j] != 0x7F:
+            j += 1
+        tokens.append(raw[i:j])
+        i = j
+    return tokens
+
+
+class TuiDraftBuffer:
+    """Tracks the user's unsent terminal input draft across PTY stdin chunks."""
+
+    def __init__(self, max_chars: int = 8192) -> None:
+        self._chars: List[str] = []
+        self._utf8_pending = bytearray()
+        self._in_paste = False
+        self._max_chars = max_chars
+
+    def clear(self) -> None:
+        self._chars.clear()
+        self._utf8_pending.clear()
+        self._in_paste = False
+
+    def text(self) -> str:
+        return "".join(self._chars)
+
+    def feed(self, data: bytes) -> None:
+        if not data:
+            return
+        for tok in _strip_escape_sequences(data):
+            if tok == b"\x1b[200~":
+                self._in_paste = True
+                continue
+            if tok == b"\x1b[201~":
+                self._in_paste = False
+                continue
+            if len(tok) == 1 and not self._in_paste:
+                b = tok[0]
+                if b == 13:  # \r submits the TUI prompt
+                    self.clear()
+                    continue
+                if b == 10:  # Ctrl+J / LF inserts newline
+                    if len(self._chars) < self._max_chars:
+                        self._chars.append("\n")
+                    continue
+                if b in (127, 8):  # Backspace
+                    self._utf8_pending.clear()
+                    if self._chars:
+                        self._chars.pop()
+                    continue
+                if b in (21, 3, 24):  # Ctrl+U (kill line) or Ctrl+C / Ctrl+X
+                    self._utf8_pending.clear()
+                    if b == 21 and "\n" in self._chars:
+                        # Kill back to start of current line only.
+                        raw_str = "".join(self._chars)
+                        prefix, _, _ = raw_str.rpartition("\n")
+                        self._chars = list(prefix + "\n")
+                    else:
+                        self._chars.clear()
+                    continue
+                if b == 23:  # Ctrl+W (delete word backward)
+                    self._utf8_pending.clear()
+                    while self._chars and self._chars[-1] in (" ", "\t"):
+                        self._chars.pop()
+                    while self._chars and self._chars[-1] not in (" ", "\t", "\n"):
+                        self._chars.pop()
+                    continue
+                if b < 0x20:
+                    continue
+            # Printable UTF-8 text (or pasted newlines)
+            self._utf8_pending.extend(tok)
+            decoded = self._decode_complete_utf8()
+            for ch in decoded:
+                if ch == "\r":
+                    if self._in_paste and len(self._chars) < self._max_chars:
+                        self._chars.append("\n")
+                    else:
+                        self.clear()
+                        break
+                elif ch == "\n" or ch == "\t" or ord(ch) >= 0x20:
+                    if len(self._chars) < self._max_chars:
+                        self._chars.append(ch)
+
+    def _decode_complete_utf8(self) -> str:
+        raw = bytes(self._utf8_pending)
+        if not raw:
+            return ""
+        # Check trailing incomplete multi-byte UTF-8 sequence (at most 3 bytes).
+        cut = len(raw)
+        for back in range(1, min(4, len(raw)) + 1):
+            lead = raw[-back]
+            if (lead & 0xC0) == 0xC0:
+                expected = 2 if (lead & 0xE0) == 0xC0 else (3 if (lead & 0xF0) == 0xE0 else 4)
+                if back < expected:
+                    cut = len(raw) - back
+                break
+            elif (lead & 0x80) == 0:
+                break
+        complete = raw[:cut]
+        self._utf8_pending = bytearray(raw[cut:])
+        return complete.decode("utf-8", errors="replace")
+
+
+def inject_isolated_prompt(
+    master_fd: int,
+    text: str,
+    draft: Optional[TuiDraftBuffer] = None,
+    writer: Optional[Callable[[int, bytes], int]] = None,
+    submit_delay: float = 0.05,
+    clear_delay: float = 0.02,
+    restore_delay: float = 0.08,
+) -> str:
+    """Clear any active terminal draft, submit *text*, then restore the saved draft.
+
+    Returns the saved terminal draft that was isolated and restored.
+    """
+    write_fn = writer or os.write
+    saved = draft.text() if draft is not None else ""
+    if saved:
+        line_count = saved.count("\n") + 1
+        clear_seq = b"\x05\x15\x0b" + (b"\x7f\x05\x15\x0b" * max(0, line_count - 1))
+        write_fn(master_fd, clear_seq)
+        if clear_delay > 0:
+            time.sleep(clear_delay)
+    write_pty_prompt(master_fd, text, writer=write_fn, submit_delay=submit_delay)
+    if saved:
+        if restore_delay > 0:
+            time.sleep(restore_delay)
+        cleaned_saved = (
+            saved.replace("\x00", "")
+            .replace("\x1b[200~", "")
+            .replace("\x1b[201~", "")
+        )
+        write_fn(
+            master_fd,
+            b"\x1b[200~" + cleaned_saved.encode("utf-8", errors="replace") + b"\x1b[201~",
+        )
+    return saved
+
+
 def _request(
     sock_path: str,
     payload: Dict[str, Any],
@@ -180,14 +363,19 @@ class TuiControlServer:
         process_alive: Optional[Callable[[], bool]] = None,
         writer: Optional[Callable[[int, bytes], int]] = None,
         submit_delay: float = 0.05,
+        clear_delay: float = 0.02,
+        restore_delay: float = 0.08,
     ) -> None:
         self._master_fd = master_fd
         self._directory = directory
         self._process_alive = process_alive or (lambda: True)
         self._writer = writer
         self._submit_delay = submit_delay
+        self._clear_delay = clear_delay
+        self._restore_delay = restore_delay
         self._lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._draft = TuiDraftBuffer()
         self._stop = threading.Event()
         self._cid: Optional[str] = None
         self._sock: Optional[socket.socket] = None
@@ -195,6 +383,22 @@ class TuiControlServer:
         self._thread: Optional[threading.Thread] = None
         if cid:
             self.set_cid(cid)
+
+    def write_user_bytes(self, data: bytes) -> None:
+        """Forward user terminal stdin bytes to PTY while tracking unsent draft state."""
+        write_fn = self._writer or os.write
+        with self._write_lock:
+            self._draft.feed(data)
+            write_fn(self._master_fd, data)
+
+    def clear_draft(self) -> None:
+        """Reset tracked terminal draft (e.g. after intercepting `/login`)."""
+        with self._write_lock:
+            self._draft.clear()
+
+    def draft_text(self) -> str:
+        with self._write_lock:
+            return self._draft.text()
 
     @property
     def cid(self) -> Optional[str]:
@@ -290,13 +494,21 @@ class TuiControlServer:
             else:
                 try:
                     with self._write_lock:
-                        write_pty_prompt(
+                        restored = inject_isolated_prompt(
                             self._master_fd,
                             text,
+                            draft=self._draft,
                             writer=self._writer,
                             submit_delay=self._submit_delay,
+                            clear_delay=self._clear_delay,
+                            restore_delay=self._restore_delay,
                         )
-                    resp = {"ok": True, "cid": self._cid, "pid": os.getpid()}
+                    resp = {
+                        "ok": True,
+                        "cid": self._cid,
+                        "pid": os.getpid(),
+                        "draft_isolated": bool(restored),
+                    }
                 except OSError as exc:
                     resp = {"ok": False, "error": f"pty_write_failed: {exc}"}
         else:

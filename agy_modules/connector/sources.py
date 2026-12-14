@@ -20,6 +20,7 @@ locked database returns what it can rather than raising.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -186,6 +187,8 @@ def _tool_from_payload(payload: bytes, error_details: bytes,
 
     output_chunks: List[str] = []
     param_fallback: Dict[str, Any] = {}
+    extra_file_path = ""
+    extra_summary = ""
     for fn, wt, val in top:
         if fn == 140 and wt == 2:
             for sfn, swt, sval in _pb_fields(val):
@@ -194,7 +197,14 @@ def _tool_from_payload(payload: bytes, error_details: bytes,
                 if sfn == 1:
                     kv = {kfn: _pb_utf8(kval) for kfn, kwt, kval in _pb_fields(sval) if kwt == 2}
                     if kv.get(1):
-                        param_fallback[kv[1]] = kv.get(2, "")
+                        raw_v = kv.get(2, "")
+                        if raw_v and raw_v[0] in "[{":
+                            try:
+                                param_fallback[kv[1]] = json.loads(raw_v)
+                            except json.JSONDecodeError:
+                                param_fallback[kv[1]] = raw_v
+                        else:
+                            param_fallback[kv[1]] = raw_v
                 elif sfn == 2:
                     out_fields = _pb_fields(sval)
                     f1_out = [_pb_utf8(ov) for ofn, owt, ov in out_fields if ofn == 1 and owt == 2]
@@ -204,6 +214,22 @@ def _tool_from_payload(payload: bytes, error_details: bytes,
                         txt = _clean(_message_from_protobuf(sval))
                         if txt:
                             output_chunks.append(txt)
+                    for ofn, owt, ov in out_fields:
+                        if ofn == 3 and owt == 2:
+                            for mfn, mwt, mv in _pb_fields(ov):
+                                if mfn == 2 and mwt == 2:
+                                    s_txt = _pb_utf8(mv).strip()
+                                    if s_txt and len(s_txt) > len(extra_summary):
+                                        extra_summary = s_txt
+                        elif ofn == 6 and owt == 2:
+                            for pfn, pwt, pv in _pb_fields(ov):
+                                if pfn == 2 and pwt == 2:
+                                    for ffn, fwt, fv in _pb_fields(pv):
+                                        if ffn in (2, 3) and fwt == 2:
+                                            cand = _pb_utf8(fv).strip()
+                                            if cand.startswith("/") or "\\" in cand or "." in cand:
+                                                if not extra_file_path:
+                                                    extra_file_path = cand
 
     if not input_dict and param_fallback:
         input_dict = param_fallback
@@ -231,12 +257,242 @@ def _tool_from_payload(payload: bytes, error_details: bytes,
     if len(output_text) > 16000:
         output_text = output_text[:16000] + "\n… [truncated]"
 
+    return _normalize_tool_for_opencode(
+        call_id=call_id,
+        name=name,
+        input_dict=input_dict,
+        state_status=state_status,
+        output_text=output_text,
+        err_msg=err_msg,
+        extra_file_path=extra_file_path,
+        extra_summary=extra_summary,
+    )
+
+
+def _unified_diff_for_hunks(
+    path: str,
+    hunks: List[Tuple[str, str]],
+) -> Tuple[str, int, int]:
+    """Build a standard unified diff string and line counts from `(old, new)` hunks."""
+    display_path = path or "file"
+    body_lines: List[str] = []
+    additions = 0
+    deletions = 0
+    for old_s, new_s in hunks:
+        old_lines = old_s.splitlines(keepends=True)
+        new_lines = new_s.splitlines(keepends=True)
+        if old_lines and not old_lines[-1].endswith("\n"):
+            old_lines[-1] += "\n"
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        diff = list(difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=display_path,
+            tofile=display_path,
+            n=3,
+        ))
+        for idx_line, line in enumerate(diff):
+            if idx_line < 2:
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                additions += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                deletions += 1
+            body_lines.append(line if line.endswith("\n") else line + "\n")
+    if not body_lines:
+        return "", 0, 0
+    header = f"--- {display_path}\n+++ {display_path}\n"
+    return header + "".join(body_lines), additions, deletions
+
+
+def _parse_json_list_field(val: Any) -> List[Any]:
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str) and val.strip().startswith("["):
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return []
+
+
+_TODO_LINE_RE = re.compile(r"^\s*[-*]\s+\[([ xX>/\-!])\]\s+(.+?)\s*$")
+
+
+def _normalize_tool_for_opencode(
+    call_id: str,
+    name: str,
+    input_dict: Dict[str, Any],
+    state_status: str,
+    output_text: str,
+    err_msg: str,
+    extra_file_path: str = "",
+    extra_summary: str = "",
+) -> Dict[str, Any]:
+    """Translate Antigravity tool calls into OpenCode UI tool schemas."""
+    metadata: Dict[str, Any] = {}
+    out_name = name
+    out_input: Dict[str, Any] = dict(input_dict)
+    out_text = output_text
+
+    if name in ("edit_file", "replace_file_content", "multi_replace_file_content"):
+        out_name = "edit"
+        path = str(
+            out_input.get("path")
+            or out_input.get("Path")
+            or out_input.get("TargetFile")
+            or extra_file_path
+            or ""
+        )
+        hunks: List[Tuple[str, str]] = []
+        edits = _parse_json_list_field(out_input.get("Edits"))
+        chunks = _parse_json_list_field(out_input.get("ReplacementChunks"))
+        if edits:
+            for item in edits:
+                if isinstance(item, dict):
+                    hunks.append((
+                        str(item.get("Target") or ""),
+                        str(item.get("Replacement") or ""),
+                    ))
+        elif chunks:
+            for item in chunks:
+                if isinstance(item, dict):
+                    hunks.append((
+                        str(item.get("TargetContent") or item.get("Target") or ""),
+                        str(item.get("ReplacementContent") or item.get("Replacement") or ""),
+                    ))
+        else:
+            old_s = (
+                out_input.get("oldString")
+                if out_input.get("oldString") is not None
+                else (out_input.get("Target") if out_input.get("Target") is not None else out_input.get("TargetContent"))
+            )
+            new_s = (
+                out_input.get("newString")
+                if out_input.get("newString") is not None
+                else (out_input.get("Replacement") if out_input.get("Replacement") is not None else out_input.get("ReplacementContent"))
+            )
+            if old_s is not None or new_s is not None:
+                hunks.append((str(old_s or ""), str(new_s or "")))
+
+        if hunks:
+            old_joined = "\n".join(o for o, _ in hunks)
+            new_joined = "\n".join(n for _, n in hunks)
+            out_input = {
+                "path": path,
+                "oldString": old_joined,
+                "newString": new_joined,
+            }
+            patch, adds, dels = _unified_diff_for_hunks(path, hunks)
+            if patch:
+                metadata["files"] = [{
+                    "file": path or "file",
+                    "patch": patch,
+                    "additions": adds,
+                    "deletions": dels,
+                    "status": "modified",
+                }]
+        elif path:
+            out_input = {"path": path}
+
+    elif name in ("write_file", "write_to_file"):
+        out_name = "write"
+        path = str(
+            out_input.get("path")
+            or out_input.get("Path")
+            or out_input.get("TargetFile")
+            or extra_file_path
+            or ""
+        )
+        content = out_input.get("content")
+        if content is None:
+            content = out_input.get("Content")
+        if content is None:
+            content = out_input.get("CodeContent")
+        content_str = str(content or "")
+        out_input = {"path": path, "content": content_str} if path or content_str else ({"path": path} if path else out_input)
+        if path and content_str:
+            patch, adds, _ = _unified_diff_for_hunks(path, [("", content_str)])
+            overwrite = str(out_input.get("Overwrite") or "").lower() in ("true", "1")
+            if patch:
+                metadata["files"] = [{
+                    "file": path,
+                    "patch": patch,
+                    "additions": adds,
+                    "deletions": 0,
+                    "status": "modified" if overwrite else "added",
+                }]
+
+    elif name == "update_steps":
+        out_name = "todowrite"
+        todos: List[Dict[str, str]] = []
+        raw_steps = _parse_json_list_field(out_input.get("steps") or out_input.get("Steps"))
+        status_map = {
+            "done": "completed",
+            "completed": "completed",
+            "in_progress": "in_progress",
+            "pending": "pending",
+            "skipped": "cancelled",
+            "failed": "cancelled",
+            "cancelled": "cancelled",
+        }
+        for step in raw_steps:
+            if not isinstance(step, dict):
+                continue
+            title = str(step.get("title") or step.get("content") or "").strip()
+            if not title:
+                continue
+            st = status_map.get(str(step.get("status") or "").strip().lower(), "pending")
+            todos.append({"content": title, "status": st})
+        if not todos and extra_summary:
+            sym_map = {
+                "x": "completed",
+                "X": "completed",
+                ">": "in_progress",
+                "/": "in_progress",
+                "-": "cancelled",
+                "!": "cancelled",
+            }
+            for line in extra_summary.splitlines():
+                m = _TODO_LINE_RE.match(line)
+                if m:
+                    todos.append({
+                        "content": m.group(2).strip(),
+                        "status": sym_map.get(m.group(1), "pending"),
+                    })
+        out_input = {"todos": todos}
+        metadata["todos"] = todos
+        if not out_text:
+            out_text = f"Updated {len(todos)} todos" if todos else "Todos updated"
+
+    elif name == "task_boundary":
+        out_name = "todowrite"
+        task_name = str(out_input.get("TaskName") or "").strip()
+        task_status = str(out_input.get("TaskStatus") or "").strip()
+        label = f"{task_name}: {task_status}" if (task_name and task_status) else (task_name or task_status)
+        todos = [{"content": label, "status": "in_progress"}] if label else []
+        out_input = {"todos": todos}
+        metadata["todos"] = todos
+        if not out_text and label:
+            out_text = label
+
+    elif name == "invoke_subagent":
+        out_name = "subagent"
+        agent_name = str(out_input.get("TypeName") or out_input.get("agent") or out_input.get("Role") or "subagent")
+        desc = str(out_input.get("Role") or out_input.get("description") or agent_name)
+        prompt = str(out_input.get("Prompt") or out_input.get("prompt") or "")
+        out_input = {"agent": agent_name, "description": desc, "prompt": prompt}
+
     return {
         "id": call_id,
-        "name": name,
-        "input": input_dict,
+        "name": out_name,
+        "input": out_input,
+        "metadata": metadata,
         "state_status": state_status,
-        "output": output_text,
+        "output": out_text,
         "error_message": err_msg,
     }
 

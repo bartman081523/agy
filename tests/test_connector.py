@@ -6,6 +6,7 @@ these tests keep the mapping honest, not the upstream schema.
 import http.client
 import json
 import os
+import pty
 import sqlite3
 import tempfile
 import threading
@@ -14,9 +15,10 @@ import unittest
 import urllib.error
 import urllib.request
 from base64 import b64encode
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import quote
 
-from agy_modules.connector import schema, tui_bridge
+from agy_modules.connector import accounts_catalog, schema, tui_bridge
 from agy_modules.connector.dialogue import score_turn, query_peer
 from agy_modules.connector.lan import Peer, PeerRegistry
 from agy_modules.connector.server import ConnectorState, serve
@@ -2753,6 +2755,439 @@ class TestOpenCodeRenameArchiveForkAndRoutes(unittest.TestCase):
         q_ws = quote(self.ws_dir, safe="")
         self.assertEqual(self._req(f"/api/experimental/fs/write?location%5Bdirectory%5D={q_ws}", method="POST", body={"path": "new.txt", "content": "ok"})[0], 204)
         self.assertEqual(self._req(f"/api/experimental/fs/write?location%5Bdirectory%5D={q_ws}", method="POST", body={"path": "../escape.txt", "content": "no"})[0], 403)
+
+
+class TestTuiDraftBufferAndIsolation(unittest.TestCase):
+    """Terminal user draft input must never merge with App-injected prompts."""
+
+    def test_draft_buffer_tracks_utf8_backspace_ctrl_u_and_escape_sequences(self):
+        buf = tui_bridge.TuiDraftBuffer()
+        buf.feed("ü".encode("utf-8"))
+        self.assertEqual(buf.text(), "ü")
+        buf.feed(b"abc\x7f\x1b[A!")  # backspace deletes c, arrow-up ignored cleanly
+        self.assertEqual(buf.text(), "üab!")
+        buf.feed(b"\x15neu")  # Ctrl+U clears draft, then user types 'neu'
+        self.assertEqual(buf.text(), "neu")
+        buf.feed(b"\r")  # Submit clears draft
+        self.assertEqual(buf.text(), "")
+
+    def test_inject_isolated_prompt_clears_and_restores_terminal_draft_over_pty(self):
+        import select
+        import tty
+
+        master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        tmp = tempfile.TemporaryDirectory()
+        server = tui_bridge.TuiControlServer(
+            master_fd=master_fd,
+            cid=CID,
+            directory=tmp.name,
+            submit_delay=0.01,
+            clear_delay=0.01,
+            restore_delay=0.01,
+        )
+        try:
+            # Simulate user typing 'ü' in the Terminal TUI before App sends a prompt
+            server.write_user_bytes("ü".encode("utf-8"))
+            self.assertEqual(server.draft_text(), "ü")
+
+            ok, err = tui_bridge.send_tui_prompt(
+                CID, "Nachricht aus der App", directory=tmp.name
+            )
+            self.assertTrue(ok, err)
+            self.assertIsNone(err)
+
+            # Drain whatever bytes were written to master_fd (read from raw slave_fd).
+            chunks = []
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                r, _, _ = select.select([slave_fd], [], [], 0.1)
+                if not r:
+                    if chunks:
+                        break
+                    continue
+                chunks.append(os.read(slave_fd, 4096))
+            raw = b"".join(chunks)
+            # Clear happened before the bracketed App prompt + '\r', and 'ü' was restored after '\r'
+            self.assertIn(b"\x1b[200~Nachricht aus der App\x1b[201~\r", raw)
+            idx_prompt = raw.index(b"\x1b[200~Nachricht aus der App\x1b[201~\r")
+            prefix = raw[:idx_prompt]
+            suffix = raw[idx_prompt + len(b"\x1b[200~Nachricht aus der App\x1b[201~\r"):]
+            self.assertIn(b"\x15", prefix)
+            self.assertIn("ü".encode("utf-8"), suffix)
+            self.assertEqual(server.draft_text(), "ü")
+        finally:
+            server.close()
+            os.close(master_fd)
+            os.close(slave_fd)
+            tmp.cleanup()
+
+
+class TestToolDiffTodoAndSubagentNormalization(unittest.TestCase):
+    """Tool calls for edit/write/update_steps/task_boundary/invoke_subagent match OpenCode UI."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, f"{CID}.db")
+        _steps_db(self.db_path, [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Bitte Code ändern und Tasks pflegen")),
+            (1, 132, _pb_step132_tool(
+                "call_edit_1", "replace_file_content",
+                json.dumps({
+                    "TargetFile": "/tmp/demo.py",
+                    "TargetContent": "old_line = 1\nkeep = 2",
+                    "ReplacementContent": "new_line = 99\nkeep = 2",
+                }),
+                output_text="Updated /tmp/demo.py", status=3,
+            )),
+            (2, 132, _pb_step132_tool(
+                "call_write_1", "write_file",
+                json.dumps({
+                    "Path": "/tmp/new_mod.py",
+                    "Content": "print('hi')\nprint('bye')\n",
+                }),
+                output_text="Created /tmp/new_mod.py", status=3,
+            )),
+            (3, 132, _pb_step132_tool(
+                "call_todo_1", "update_steps",
+                json.dumps({
+                    "steps": [
+                        {"title": "Diffs normalisieren", "status": "done"},
+                        {"title": "Tasks in App anzeigen", "status": "in_progress"},
+                        {"title": "Queue testen", "status": "pending"},
+                    ]
+                }),
+                output_text="OK", status=3,
+            )),
+            (4, 132, _pb_step132_tool(
+                "call_sub_1", "invoke_subagent",
+                json.dumps({"Role": "Test Reviewer", "Prompt": "Prüfe den Diff"}),
+                output_text="Sieht gut aus", status=3,
+            )),
+        ])
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.tmp.name,
+            state_dir=self.state.name, agy_command=["true"],
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        time.sleep(0.1)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _get(self, path):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode())
+
+    def test_messages_expose_edit_diffs_write_todowrite_and_subagent(self):
+        msgs = self._get(f"/api/session/ses_{CID}/message")["data"]
+        tools = {}
+        for m in msgs:
+            if m.get("type") == "assistant":
+                for p in m.get("content") or []:
+                    if p.get("type") == "tool":
+                        tools[p["id"]] = p
+
+        # Edit tool: unified diff metadata + oldString/newString
+        edit_part = tools["call_edit_1"]
+        self.assertEqual(edit_part["name"], "edit")
+        self.assertEqual(edit_part["state"]["input"]["path"], "/tmp/demo.py")
+        self.assertEqual(edit_part["state"]["input"]["oldString"], "old_line = 1\nkeep = 2")
+        self.assertEqual(edit_part["state"]["input"]["newString"], "new_line = 99\nkeep = 2")
+        files_meta = edit_part["state"]["metadata"].get("files") or []
+        self.assertEqual(len(files_meta), 1)
+        self.assertEqual(files_meta[0]["additions"], 1)
+        self.assertEqual(files_meta[0]["deletions"], 1)
+        self.assertIn("-old_line = 1", files_meta[0]["patch"])
+        self.assertIn("+new_line = 99", files_meta[0]["patch"])
+
+        # Write tool: path/content + added file metadata
+        write_part = tools["call_write_1"]
+        self.assertEqual(write_part["name"], "write")
+        self.assertEqual(write_part["state"]["input"]["path"], "/tmp/new_mod.py")
+        self.assertIn("print('hi')", write_part["state"]["input"]["content"])
+        self.assertEqual(write_part["state"]["metadata"]["files"][0]["status"], "added")
+
+        # Todo tool (`update_steps` -> `todowrite`) matching OpenCode SessionTodoPill
+        todo_part = tools["call_todo_1"]
+        self.assertEqual(todo_part["name"], "todowrite")
+        todos = todo_part["state"]["input"]["todos"]
+        self.assertEqual(todos, [
+            {"content": "Diffs normalisieren", "status": "completed"},
+            {"content": "Tasks in App anzeigen", "status": "in_progress"},
+            {"content": "Queue testen", "status": "pending"},
+        ])
+
+        # Subagent normalized
+        sub_part = tools["call_sub_1"]
+        self.assertEqual(sub_part["name"], "subagent")
+        self.assertEqual(sub_part["state"]["input"]["description"], "Test Reviewer")
+
+
+class TestAccountsCatalogAndModelSelection(unittest.TestCase):
+    """Account/provider/model lists and per-session execution routing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        _steps_db(os.path.join(self.tmp.name, f"{CID}.db"), [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Hallo")),
+        ])
+        # Mock OpenCode Go Gateway `/v1beta/models` endpoint
+        class _GoHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/v1beta/models":
+                    payload = json.dumps({
+                        "models": [
+                            {"name": "models/kimi-k3", "displayName": "Kimi K3"},
+                            {"name": "models/glm-5.3", "displayName": "GLM 5.3"},
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        self.go_server = HTTPServer(("127.0.0.1", 0), _GoHandler)
+        go_port = self.go_server.server_address[1]
+        threading.Thread(target=self.go_server.serve_forever, daemon=True).start()
+
+        self.accounts_file = os.path.join(self.tmp.name, "accounts.json")
+        with open(self.accounts_file, "w", encoding="utf-8") as fh:
+            json.dump({
+                "_active": 0,
+                "accounts": [
+                    {"name": "alice@gmail.com", "provider": "google", "env": {"HOME": os.path.join(self.tmp.name, "alice")}},
+                    {"name": "bob@gmail.com", "provider": "google", "env": {"HOME": os.path.join(self.tmp.name, "bob")}},
+                    {
+                        "name": "opencode-go",
+                        "provider": "custom",
+                        "model": "deepseek-v4.1-flash",
+                        "base_url": f"http://127.0.0.1:{go_port}/v1",
+                    },
+                ],
+            }, fh)
+
+        self.settings_file = os.path.join(self.tmp.name, "settings.json")
+        with open(self.settings_file, "w", encoding="utf-8") as fh:
+            json.dump({"model": "gemini-4-hydrogen-medium"}, fh)
+
+        self.calls_log = os.path.join(self.tmp.name, "exec_calls.jsonl")
+        self.fake = os.path.join(self.tmp.name, "fake-agy")
+        with open(self.fake, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"with open({self.calls_log!r}, 'a') as f:\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'agy_model': os.environ.get('AGY_MODEL'), 'home': os.environ.get('HOME')}) + '\\n')\n"
+                "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}))\n"
+            )
+        os.chmod(self.fake, 0o755)
+
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.tmp.name,
+            state_dir=self.state.name, agy_command=[self.fake],
+            accounts_path=self.accounts_file, settings_path=self.settings_file,
+            enable_live_probes=True,
+        )
+        # Ensure live Go probe hits our mock Go server (skip subprocess `agy models`).
+        self.server.connector_state.catalog._google_cache = (time.monotonic(), [("gemini-3.1-pro", "Gemini 3.1 Pro")])
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        time.sleep(0.1)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.go_server.shutdown()
+        self.go_server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _req(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method, data=data)
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else None)
+
+    def test_agents_providers_models_and_execution_routing(self):
+        _, agents_pl = self._req("/api/agent")
+        agent_ids = [a["id"] for a in agents_pl["data"]]
+        self.assertEqual(agent_ids, ["auto", "alice@gmail.com", "bob@gmail.com", "opencode-go"])
+        self.assertNotIn("antigravity", agent_ids)
+
+        _, prov_pl = self._req("/api/provider")
+        prov_ids = [p["id"] for p in prov_pl["data"]]
+        self.assertEqual(prov_ids, ["google", "opencode-go"])
+
+        _, mod_pl = self._req("/api/model")
+        model_pairs = {(m["providerID"], m["id"]) for m in mod_pl["data"]}
+        self.assertIn(("google", "gemini-4-hydrogen-medium"), model_pairs)
+        self.assertIn(("google", "gemini-3.1-pro"), model_pairs)
+        self.assertIn(("opencode-go", "kimi-k3"), model_pairs)
+        self.assertIn(("opencode-go", "glm-5.3"), model_pairs)
+        self.assertIn(("opencode-go", "deepseek-v4.1-flash"), model_pairs)
+        self.assertTrue(all((m["time"].get("released") or 0) > 0 for m in mod_pl["data"]))
+
+        # Select opencode-go agent -> auto-switches session model to opencode-go default
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/agent", method="POST", body={"agent": "opencode-go"})[0], 204)
+        _, ses_info = self._req(f"/api/session/ses_{CID}")
+        self.assertEqual(ses_info["data"]["agent"], "opencode-go")
+        self.assertEqual(ses_info["data"]["model"]["providerID"], "opencode-go")
+
+        # Choose specific OpenCode Go model `kimi-k3` and execute prompt
+        self.assertEqual(
+            self._req(f"/api/session/ses_{CID}/model", method="POST", body={"id": "kimi-k3", "providerID": "opencode-go"})[0],
+            204,
+        )
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"text": "Teste Go"})[0], 200)
+        self._req(f"/api/experimental/session/ses_{CID}/wait", method="POST", body={})
+
+        # Switch to specific Google account + Gemini model and run another prompt
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/agent", method="POST", body={"agent": "bob@gmail.com"})[0], 204)
+        self.assertEqual(
+            self._req(f"/api/session/ses_{CID}/model", method="POST", body={"id": "gemini-3.1-pro", "providerID": "google"})[0],
+            204,
+        )
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"text": "Teste Google"})[0], 200)
+        self._req(f"/api/experimental/session/ses_{CID}/wait", method="POST", body={})
+
+        with open(self.calls_log, encoding="utf-8") as fh:
+            calls = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(calls), 2)
+
+        go_argv = calls[0]["argv"]
+        self.assertIn("--settings", go_argv)
+        self.assertIn("--model", go_argv)
+        self.assertEqual(go_argv[go_argv.index("--model") + 1], "kimi-k3")
+        settings_path = go_argv[go_argv.index("--settings") + 1]
+        with open(settings_path, encoding="utf-8") as sf:
+            go_cfg = json.load(sf)
+        self.assertEqual(go_cfg["model"], "kimi-k3")
+        self.assertIn("kimi-k3", go_cfg["customModelsConfig"]["customModels"])
+
+        google_argv = calls[1]["argv"]
+        self.assertNotIn("--settings", google_argv)
+        self.assertEqual(google_argv[google_argv.index("--model") + 1], "gemini-3.1-pro")
+        self.assertEqual(calls[1]["home"], os.path.join(self.tmp.name, "bob"))
+
+
+class TestSessionInboxQueueCancelAndSteer(unittest.TestCase):
+    """Queueing (`delivery=queue`), cancel (`DELETE`), and Send-Now (`PATCH delivery=steer`)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = tempfile.TemporaryDirectory()
+        _steps_db(os.path.join(self.tmp.name, f"{CID}.db"), [
+            (0, 14, _pb_string(1, CID) + _pb_string(5, "Start")),
+        ])
+        self.gate = os.path.join(self.tmp.name, "gate.go")
+        self.calls_log = os.path.join(self.tmp.name, "queue_calls.jsonl")
+        self.fake = os.path.join(self.tmp.name, "fake-agy-gate")
+        with open(self.fake, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, time, os\n"
+                "args = sys.argv[1:]\n"
+                "prompt = args[args.index('--print') + 1]\n"
+                "if prompt == 'Turn1':\n"
+                f"    while not os.path.exists({self.gate!r}):\n"
+                "        time.sleep(0.02)\n"
+                f"with open({self.calls_log!r}, 'a') as f:\n"
+                "    f.write(prompt + '\\n')\n"
+                "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done ' + prompt}}))\n"
+            )
+        os.chmod(self.fake, 0o755)
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.tmp.name,
+            state_dir=self.state.name, agy_command=[self.fake],
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        time.sleep(0.1)
+
+    def tearDown(self):
+        with open(self.gate, "w", encoding="utf-8") as fh:
+            fh.write("unblock")
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state.cleanup()
+
+    def _req(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method, data=data)
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else None)
+
+    def test_queue_fifo_cancel_and_steer_send_now(self):
+        # Start blocking Turn 1
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"id": "m1", "text": "Turn1"})[0], 200)
+        # Wait briefly until Turn1 is actively running
+        deadline = time.monotonic() + 2.0
+        while not self.server.connector_state.is_session_running(f"ses_{CID}") and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.server.connector_state.is_session_running(f"ses_{CID}"))
+
+        # Enqueue Q1, Q2, Q3 while Turn 1 is active
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"id": "q1", "text": "Q1", "delivery": "queue"})[0], 200)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"id": "q2", "text": "Q2", "delivery": "queue"})[0], 200)
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"id": "q3", "text": "Q3", "delivery": "queue"})[0], 200)
+
+        inbox = self._req(f"/api/session/ses_{CID}/inbox")[1]["data"]
+        self.assertEqual([item["id"] for item in inbox], ["q1", "q2", "q3"])
+
+        # Cancel Q2
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/inbox/q2", method="DELETE")[0], 204)
+        inbox = self._req(f"/api/session/ses_{CID}/inbox")[1]["data"]
+        self.assertEqual([item["id"] for item in inbox], ["q1", "q3"])
+
+        # Promote Q3 via PATCH ("Jetzt senden" / steer) ahead of Q1
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/inbox/q3", method="PATCH", body={"delivery": "steer"})[0], 204)
+
+        # Unblock Turn1 and await queue drain
+        with open(self.gate, "w", encoding="utf-8") as fh:
+            fh.write("go")
+        self._req(f"/api/experimental/session/ses_{CID}/wait", method="POST", body={})
+
+        with open(self.calls_log, encoding="utf-8") as fh:
+            executed = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(executed, ["Turn1", "Q3", "Q1"])
+
+    def test_parked_resume_false_starts_immediately_on_patch_steer(self):
+        self.assertEqual(
+            self._req(f"/api/session/ses_{CID}/prompt", method="POST", body={"id": "p1", "text": "Parked", "delivery": "queue", "resume": False})[0],
+            200,
+        )
+        time.sleep(0.15)
+        self.assertFalse(os.path.exists(self.calls_log))
+        self.assertEqual(self._req(f"/api/session/ses_{CID}/inbox/p1", method="PATCH", body={"delivery": "steer"})[0], 204)
+        self._req(f"/api/experimental/session/ses_{CID}/wait", method="POST", body={})
+        with open(self.calls_log, encoding="utf-8") as fh:
+            executed = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(executed, ["Parked"])
 
 
 if __name__ == "__main__":
