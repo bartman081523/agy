@@ -8,6 +8,7 @@ import json
 import os
 import pty
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +28,7 @@ from agy_modules.connector.sources import (
     _is_dialogue,
     _message_from_protobuf,
     _parse_iso_ms,
+    _pb_fields,
 )
 
 CID = "11111111-2222-3333-4444-555555555555"
@@ -56,6 +58,42 @@ def _pb_timestamp(seconds, nanos=0):
     if nanos:
         inner += b"\x10" + _varint(nanos)
     return _varint((1 << 3) | 2) + _varint(len(inner)) + inner
+
+
+def _pb_uint(field, value):
+    return _varint((field << 3) | 0) + _varint(int(value))
+
+
+def _pb_bytes(field, payload):
+    return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+
+def _raw_summary_blob(preview, step_count, title, last_user_idx,
+                      workspace="/tmp", project_id="proj"):
+    """Realistic raw_summary: f1 preview, f2 steps, f15.f1 title, f16 index."""
+    nested_title = _pb_string(1, title or "")
+    nested_meta = _pb_string(1, workspace) + _pb_string(18, project_id)
+    return (
+        _pb_string(1, preview)
+        + _pb_uint(2, step_count)
+        + _pb_bytes(15, nested_title)
+        + _pb_uint(16, last_user_idx)
+        + _pb_bytes(17, nested_meta)
+    )
+
+
+def _pb_field_bytes(blob, field):
+    for fn, wt, val in _pb_fields(blob):
+        if fn == field and wt == 2:
+            return bytes(val)
+    return None
+
+
+def _pb_field_uint(blob, field):
+    for fn, wt, val in _pb_fields(blob):
+        if fn == field and wt == 0:
+            return int(val)
+    return None
 
 
 def _steps_db(path, rows):
@@ -685,11 +723,20 @@ class TestAppSurface(unittest.TestCase):
                          (200, {"data": []}))
 
     def test_revert_stage_echoes_the_message(self):
+        _, messages = self._request(f"/api/session/ses_{CID}/message?order=asc")
+        target = next(m for m in messages["data"] if m["type"] == "user")
         status, payload = self._request(
             f"/api/session/ses_{CID}/revert/stage", method="POST",
-            body={"messageID": "msg_abc"})
+            body={"messageID": target["id"]})
         self.assertEqual(status, 200)
-        self.assertEqual(payload["data"]["messageID"], "msg_abc")
+        self.assertEqual(payload["data"]["messageID"], target["id"])
+
+    def test_revert_stage_unknown_message_is_404(self):
+        status, payload = self._request(
+            f"/api/session/ses_{CID}/revert/stage", method="POST",
+            body={"messageID": "msg_does_not_exist"})
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["_tag"], "MessageNotFoundError")
 
     def test_revert_commit_and_clear_are_204(self):
         self.assertEqual(self._request(
@@ -4547,6 +4594,960 @@ class TestPeerPairingAndRemoteContinuation(unittest.TestCase):
                     server_a.server_close()
                 server_b.shutdown()
                 server_b.server_close()
+
+
+class TestServiceOnlyForkRenameRevert(unittest.TestCase):
+    """Strict regressions for fork visibility, rename sync and real revert rewind.
+
+    These tests exercise the connector service alone (HTTP API + SQLite +
+    conversation DBs), with no console/TUI session open, against schemas that
+    mirror the live Antigravity index tables.
+    """
+
+    PARENT_CID = "a1111111-2222-4333-8444-555555555555"
+    FORK_CID = "b2222222-3333-4444-8555-666666666666"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "conversations")
+        self.ws_dir = os.path.join(self.tmp.name, "workspace")
+        os.makedirs(self.conv_dir)
+        os.makedirs(self.ws_dir)
+        self.summaries = os.path.join(self.tmp.name, "summaries.db")
+        self.cid = self.PARENT_CID
+        self.parent_db = os.path.join(self.conv_dir, f"{self.cid}.db")
+        base_rows = [
+            (0, 14, _pb_string(1, self.cid) + _pb_string(5, "Erste Frage"),
+             _pb_timestamp(1_700_000_000)),
+            (1, 15, _pb_string(1, "Erste Antwort"),
+             _pb_timestamp(1_700_000_001)),
+            (2, 14, _pb_string(1, self.cid) + _pb_string(5, "Zweite Frage"),
+             _pb_timestamp(1_700_000_002)),
+            (3, 15, _pb_string(1, "Zweite Antwort"),
+             _pb_timestamp(1_700_000_003)),
+        ]
+        _rich_steps_db(
+            self.parent_db, base_rows, cid=self.cid,
+            trajectory_id="traj-parent",
+            workspace=self.ws_dir,
+            last_user_idx=2,
+        )
+        self.ws_uris = json.dumps([f"file://{self.ws_dir}"])
+        self.base_raw = _raw_summary_blob(
+            "Erste Frage", 4, "Alter Titel", 2, workspace=self.ws_dir,
+            project_id="proj-1",
+        )
+        _rich_summaries_db(self.summaries, [
+            _summary_row(
+                self.cid, "Alter Titel", "Erste Frage", 4,
+                "2026-12-13 09:00:00.000000000+00:00", self.ws_uris,
+                "proj-1", last_user_idx=2, raw_summary=self.base_raw,
+            ),
+        ], _base_fts_rows(
+            self.cid, "Alter Titel", self.ws_dir, "proj-1", 4,
+            chunks=[
+                (0, 0, 1, "Erste Frage", "Erste Antwort"),
+                (1, 2, 3, "Zweite Frage", "Zweite Antwort"),
+            ],
+            header_ns=1_600_000_000_000_000_000,
+        ))
+        self.fake = os.path.join(self.tmp.name, "fake-agy.py")
+        self._server = None
+
+    def tearDown(self):
+        self._stop_server()
+        self.tmp.cleanup()
+        self.state_dir.cleanup()
+
+    # -- helpers ---------------------------------------------------------
+
+    def _write_fake_agy(self, created_cid=None, no_db=False):
+        script = f"""#!/usr/bin/env python3
+import json, os, sqlite3, sys, uuid
+
+CONV_DIR = {self.conv_dir!r}
+SUMMARIES = {self.summaries!r}
+WORKSPACE = {self.ws_dir!r}
+CREATED_CID = {created_cid!r}
+NO_DB = {bool(no_db)!r}
+
+def varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7f
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def pb(field, text):
+    data = text.encode("utf-8")
+    return varint((field << 3) | 2) + varint(len(data)) + data
+
+def pb_bytes(field, payload):
+    return varint((field << 3) | 2) + varint(len(payload)) + payload
+
+def pb_ts(seconds):
+    inner = b"\\x08" + varint(int(seconds))
+    return varint((1 << 3) | 2) + varint(len(inner)) + inner
+
+args = sys.argv[1:]
+text = ""
+conv = None
+i = 0
+while i < len(args):
+    if args[i] == "--conversation" and i + 1 < len(args):
+        conv = args[i + 1]
+        i += 2
+    elif args[i] == "--print" and i + 1 < len(args):
+        text = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+if NO_DB:
+    print(json.dumps({{"event": "init", "init": {{}}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{
+        "status": "SUCCESS", "response": "Fallback " + text,
+    }}}}), flush=True)
+    sys.exit(0)
+
+if conv is None:
+    conv = CREATED_CID or str(uuid.uuid4())
+    new = True
+else:
+    new = not os.path.exists(os.path.join(CONV_DIR, conv + ".db"))
+
+os.makedirs(CONV_DIR, exist_ok=True)
+path = os.path.join(CONV_DIR, conv + ".db")
+con = sqlite3.connect(path)
+if new:
+    con.execute(
+        "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, "
+        "status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, "
+        "metadata blob, error_details blob, permissions blob, task_details blob, "
+        "render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)"
+    )
+    con.execute("CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text)")
+    con.execute("INSERT INTO trajectory_meta VALUES (?, ?)", ("traj-" + conv[:8], conv))
+    con.execute("CREATE TABLE trajectory_metadata_blob (id integer primary key, data blob)")
+    con.execute("CREATE TABLE gen_metadata (idx integer, data blob, size integer)")
+    con.execute("CREATE TABLE executor_metadata (idx integer, data blob)")
+    con.execute("CREATE TABLE parent_references (idx integer, data blob)")
+    con.execute("CREATE TABLE battle_mode_infos (idx integer, data blob)")
+row = con.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()
+base = int(row[0] if row and row[0] is not None else -1) + 1
+now = 1797000000 + base
+reply = "Antwort auf: " + text
+con.execute(
+    "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, ?, 3, ?, ?)",
+    (base, 14, pb_bytes(19, pb(2, text)), pb_ts(now)),
+)
+con.execute(
+    "INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, ?, 3, ?, ?)",
+    (base + 1, 15, pb_bytes(20, pb(1, reply)), pb_ts(now + 1)),
+)
+for table, cols in (
+    ("gen_metadata", "(idx, data, size)"),
+    ("executor_metadata", "(idx, data)"),
+    ("parent_references", "(idx, data)"),
+    ("battle_mode_infos", "(idx, data)"),
+):
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    if exists:
+        for step_idx in (base, base + 1):
+            if table == "gen_metadata":
+                con.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)",
+                            (step_idx, b"meta", 4))
+            else:
+                con.execute(f"INSERT INTO {{table}} {{cols}} VALUES (?, ?)",
+                            (step_idx, b"meta"))
+con.commit()
+con.close()
+if os.path.exists(SUMMARIES):
+    s = sqlite3.connect(SUMMARIES, timeout=2)
+    iso = "2026-12-15 07:00:00.000000000+00:00"
+    row = s.execute(
+        "SELECT preview FROM conversation_summaries WHERE conversation_id=?", (conv,)
+    ).fetchone()
+    if row is None:
+        raw = pb(1, text[:200]) + varint((2 << 3) | 0) + varint(base + 2) + pb_bytes(15, pb(1, "")) + varint((16 << 3) | 0) + varint(base)
+        s.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, "
+            "last_modified_time, workspace_uris, project_id, last_user_input_step_index, raw_summary) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (conv, "", text[:100], base + 2, iso,
+             json.dumps(["file://" + WORKSPACE]), "proj-1", base, raw),
+        )
+    else:
+        s.execute(
+            "UPDATE conversation_summaries SET step_count=?, last_modified_time=?, "
+            "last_user_input_step_index=?, preview=CASE WHEN preview IS NULL OR preview='' "
+            "THEN ? ELSE preview END WHERE conversation_id=?",
+            (base + 2, iso, base, text[:100], conv),
+        )
+    s.commit()
+    s.close()
+
+print(json.dumps({{"event": "init", "init": {{"conversation_id": conv}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{
+    "status": "SUCCESS", "response": reply, "conversation_id": conv,
+}}}}), flush=True)
+"""
+        with open(self.fake, "w", encoding="utf-8") as handle:
+            handle.write(script)
+        os.chmod(self.fake, 0o755)
+
+    def _start_server(self, agy_command=None):
+        if self._server is not None:
+            self._stop_server()
+        self._server = serve(
+            port=0, password="pw", conv_dir=self.conv_dir,
+            summaries_db=self.summaries, state_dir=self.state_dir.name,
+            agy_command=agy_command or [sys.executable, self.fake],
+            history_db_path="", brain_dirs=[],
+        )
+        self.port = self._server.server_address[1]
+        self.thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        self.thread.start()
+        time.sleep(0.05)
+
+    def _stop_server(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+    def _req(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, method=method,
+        )
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, (json.loads(raw) if raw else None)
+
+    @staticmethod
+    def _texts(msgs):
+        out = []
+        for m in msgs:
+            if m.get("type") not in ("user", "assistant"):
+                continue
+            text = m.get("text") or ""
+            if not text:
+                text = "".join(p.get("text", "") for p in (m.get("content") or []))
+            out.append(text)
+        return out
+
+    def _messages(self, sid, query="order=asc&limit=100"):
+        st, payload = self._req(f"/api/session/{sid}/message?{query}")
+        self.assertEqual(st, 200, payload)
+        return payload["data"]
+
+    def _summary(self, cid):
+        con = sqlite3.connect(self.summaries)
+        con.row_factory = sqlite3.Row
+        try:
+            return con.execute(
+                "SELECT * FROM conversation_summaries WHERE conversation_id=?", (cid,)
+            ).fetchone()
+        finally:
+            con.close()
+
+    def _fts_rows(self, cid):
+        con = sqlite3.connect(self.summaries)
+        con.row_factory = sqlite3.Row
+        try:
+            return con.execute(
+                "SELECT * FROM conversations_fts WHERE conversation_id=? ORDER BY chunk_index",
+                (cid,),
+            ).fetchall()
+        finally:
+            con.close()
+
+    def _parents(self):
+        con = sqlite3.connect(self.summaries)
+        try:
+            return con.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+        finally:
+            con.close()
+
+    def _step_indexes(self, cid):
+        con = sqlite3.connect(os.path.join(self.conv_dir, f"{cid}.db"))
+        try:
+            return [r[0] for r in con.execute("SELECT idx FROM steps ORDER BY idx").fetchall()]
+        finally:
+            con.close()
+
+    def _wait(self, sid):
+        st, payload = self._req(
+            f"/api/experimental/session/{sid}/wait", method="POST", body={}
+        )
+        self.assertEqual(st, 204, payload)
+
+    def _drain_events(self, channel):
+        events = []
+        while not channel.empty():
+            frame = channel.get_nowait()
+            events.append(json.loads(frame[len("data: "):].strip()))
+        return events
+
+    # -- fork visibility -------------------------------------------------
+
+    def test_fork_writes_summary_and_fts_rows_visible_to_tui(self):
+        self._write_fake_agy()
+        self._start_server()
+        st, forked = self._req(
+            f"/api/session/ses_{self.cid}/fork", method="POST", body={}
+        )
+        self.assertEqual(st, 200, forked)
+        fork = forked["data"]
+        fork_sid = fork["id"]
+        fork_cid = fork_sid[4:]
+        self.assertTrue(fork["title"].endswith("(fork #1)"))
+
+        row = self._summary(fork_cid)
+        self.assertIsNotNone(row, "fork missing from conversation_summaries (invisible in TUI)")
+        self.assertEqual(row["title"], fork["title"])
+        self.assertEqual(int(row["step_count"]), 4)
+        self.assertIn(self.ws_dir, row["workspace_uris"])
+        self.assertTrue(row["last_modified_time"])
+        raw = bytes(row["raw_summary"])
+        self.assertEqual(_pb_field_uint(raw, 2), 4)
+        nested = _pb_field_bytes(raw, 15)
+        self.assertIsNotNone(nested)
+        self.assertEqual(_pb_field_bytes(nested, 1).decode("utf-8"), fork["title"])
+        self.assertEqual(_pb_field_bytes(raw, 1).decode("utf-8"), "Erste Frage",
+                         "raw_summary field 1 is preview and must not be overwritten by title")
+        con = sqlite3.connect(os.path.join(self.conv_dir, f"{fork_cid}.db"))
+        fork_traj = con.execute("SELECT trajectory_id FROM trajectory_meta").fetchone()[0]
+        con.close()
+        self.assertEqual(_pb_field_bytes(raw, 4).decode("utf-8"), fork_traj)
+
+        fts = self._fts_rows(fork_cid)
+        headers = [r for r in fts if int(r["chunk_index"]) == -1]
+        chunks = [r for r in fts if int(r["chunk_index"]) >= 0]
+        self.assertEqual(len(headers), 1, "fork FTS header missing (TUI list query empty)")
+        header = headers[0]
+        self.assertEqual(header["title"], fork["title"])
+        self.assertEqual(int(header["step_count"]), 4)
+        self.assertTrue(header["workspace"])
+        self.assertTrue(header["project"])
+        self.assertGreater(int(header["last_modified_time"]), 1_600_000_000_000_000_000)
+        self.assertTrue(chunks)
+        self.assertTrue(all((r["title"] or "") == "" for r in chunks),
+                        "chunk rows must not duplicate the title")
+
+        parents = {c for c, _ in self._parents()}
+        self.assertNotIn(fork_cid, parents,
+                         "forks must never be inserted into conversation_parents (hides from TUI)")
+
+        con = sqlite3.connect(self.summaries)
+        tui_rows = con.execute(
+            "SELECT conversation_id FROM conversations_fts WHERE chunk_index=-1 "
+            "AND step_count>0 AND NOT EXISTS (SELECT 1 FROM conversation_parents p "
+            "WHERE p.conversation_id=conversations_fts.conversation_id) "
+            "ORDER BY last_modified_time DESC"
+        ).fetchall()
+        con.close()
+        tui_ids = [r[0] for r in tui_rows]
+        self.assertIn(fork_cid, tui_ids, f"fork not listed by TUI query: {tui_ids}")
+        self.assertIn(self.cid, tui_ids)
+
+    def test_partial_fork_trims_steps_and_does_not_leak_reverted_fts(self):
+        self._write_fake_agy()
+        self._start_server()
+        msgs = self._messages(f"ses_{self.cid}")
+        second_user = next(m for m in msgs if m.get("type") == "user" and m.get("text") == "Zweite Frage")
+        st, forked = self._req(
+            f"/api/session/ses_{self.cid}/fork", method="POST",
+            body={"before": second_user["id"]},
+        )
+        self.assertEqual(st, 200, forked)
+        fork = forked["data"]
+        fork_cid = fork["id"][4:]
+        fork_msgs = self._messages(fork["id"])
+        self.assertEqual(self._texts(fork_msgs), ["Erste Frage", "Erste Antwort"])
+
+        con = sqlite3.connect(os.path.join(self.conv_dir, f"{fork_cid}.db"))
+        step_count = con.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
+        con.close()
+        self.assertEqual(step_count, 2)
+
+        row = self._summary(fork_cid)
+        self.assertIsNotNone(row)
+        self.assertEqual(int(row["step_count"]), 2)
+        raw = bytes(row["raw_summary"])
+        self.assertEqual(_pb_field_uint(raw, 2), 2)
+        self.assertEqual(_pb_field_uint(raw, 16), 0)
+
+        chunks = [r for r in self._fts_rows(fork_cid) if int(r["chunk_index"]) >= 0]
+        blob = " ".join(f"{r['user_body'] or ''} {r['agent_body'] or ''}" for r in chunks)
+        self.assertNotIn("Zweite Frage", blob,
+                         f"partial fork FTS leaked reverted suffix: {blob}")
+        self.assertNotIn("Zweite Antwort", blob,
+                         f"partial fork FTS leaked reverted suffix: {blob}")
+        self.assertIn("Erste Frage", blob)
+
+        # Parent stays intact.
+        parent_row = self._summary(self.cid)
+        self.assertEqual(int(parent_row["step_count"]), 4)
+        parent_chunks = " ".join(
+            f"{r['user_body'] or ''} {r['agent_body'] or ''}"
+            for r in self._fts_rows(self.cid) if int(r["chunk_index"]) >= 0
+        )
+        self.assertIn("Zweite Frage", parent_chunks)
+
+    # -- rename sync -----------------------------------------------------
+
+    def test_rename_syncs_summary_fts_and_raw_summary_without_clobbering_preview(self):
+        self._write_fake_agy()
+        self._start_server()
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}", method="PATCH",
+            body={"title": "Neuer Titel"},
+        )
+        self.assertEqual(st, 204)
+        row = self._summary(self.cid)
+        self.assertEqual(row["title"], "Neuer Titel")
+        raw = bytes(row["raw_summary"])
+        nested = _pb_field_bytes(raw, 15)
+        self.assertEqual(_pb_field_bytes(nested, 1).decode("utf-8"), "Neuer Titel")
+        self.assertEqual(_pb_field_bytes(raw, 1).decode("utf-8"), "Erste Frage",
+                         "rename must not turn preview field 1 into the title")
+        fts = self._fts_rows(self.cid)
+        header = next(r for r in fts if int(r["chunk_index"]) == -1)
+        self.assertEqual(header["title"], "Neuer Titel")
+        self.assertTrue(all((r["title"] or "") == "" for r in fts if int(r["chunk_index"]) >= 0))
+
+        # Fork rename also propagates to the Antigravity index.
+        st, forked = self._req(
+            f"/api/session/ses_{self.cid}/fork", method="POST", body={}
+        )
+        self.assertEqual(st, 200, forked)
+        fork_sid = forked["data"]["id"]
+        fork_cid = fork_sid[4:]
+        st, _ = self._req(
+            f"/api/session/{fork_sid}", method="PATCH",
+            body={"title": "Fork Titel Neu"},
+        )
+        self.assertEqual(st, 204)
+        fork_row = self._summary(fork_cid)
+        self.assertEqual(fork_row["title"], "Fork Titel Neu")
+        fork_header = next(r for r in self._fts_rows(fork_cid) if int(r["chunk_index"]) == -1)
+        self.assertEqual(fork_header["title"], "Fork Titel Neu")
+        fork_nested = _pb_field_bytes(bytes(fork_row["raw_summary"]), 15)
+        self.assertEqual(_pb_field_bytes(fork_nested, 1).decode("utf-8"), "Fork Titel Neu")
+
+    # -- revert stage/commit/clear --------------------------------------
+
+    def test_revert_stage_commit_physically_deletes_and_rewinds(self):
+        self._write_fake_agy()
+        self._start_server()
+        msgs = self._messages(f"ses_{self.cid}")
+        second_user = next(m for m in msgs if m.get("type") == "user" and m.get("text") == "Zweite Frage")
+        boundary_id = second_user["id"]
+        channel = self._server.connector_state.events.subscribe(["session.revert.*"])
+        try:
+            st, staged = self._req(
+                f"/api/session/ses_{self.cid}/revert/stage", method="POST",
+                body={"messageID": boundary_id},
+            )
+            self.assertEqual(st, 200, staged)
+            self.assertEqual(staged["data"], {"messageID": boundary_id, "files": []})
+
+            st, _ = self._req(
+                f"/api/session/ses_{self.cid}/revert/commit", method="POST", body={}
+            )
+            self.assertEqual(st, 204)
+            events = self._drain_events(channel)
+        finally:
+            self._server.connector_state.events.unsubscribe(channel)
+        committed = [e for e in events if e["type"] == "session.revert.committed"]
+        self.assertEqual(len(committed), 1, events)
+        self.assertEqual(committed[0]["data"],
+                         {"sessionID": f"ses_{self.cid}", "to": boundary_id})
+
+        self.assertEqual(self._step_indexes(self.cid), [0, 1])
+        con = sqlite3.connect(self.parent_db)
+        for table in ("gen_metadata", "executor_metadata", "parent_references", "battle_mode_infos"):
+            remaining = [r[0] for r in con.execute(f"SELECT idx FROM {table} ORDER BY idx")]
+            self.assertEqual(remaining, [0, 1], f"{table} kept reverted step rows")
+        blob = con.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()[0]
+        con.close()
+        self.assertEqual(_pb_field_uint(bytes(blob), 16), 0)
+
+        row = self._summary(self.cid)
+        self.assertEqual(int(row["step_count"]), 2)
+        self.assertEqual(int(row["last_user_input_step_index"]), 0)
+        raw = bytes(row["raw_summary"])
+        self.assertEqual(_pb_field_uint(raw, 2), 2)
+        self.assertEqual(_pb_field_uint(raw, 16), 0)
+        header = next(r for r in self._fts_rows(self.cid) if int(r["chunk_index"]) == -1)
+        self.assertEqual(int(header["step_count"]), 2)
+        chunks_blob = " ".join(
+            f"{r['user_body'] or ''} {r['agent_body'] or ''}"
+            for r in self._fts_rows(self.cid) if int(r["chunk_index"]) >= 0
+        )
+        self.assertNotIn("Zweite Frage", chunks_blob)
+
+        self.assertEqual(self._texts(self._messages(f"ses_{self.cid}")),
+                         ["Erste Frage", "Erste Antwort"])
+
+        # Next prompt must continue at the cut point, not append at the old tail.
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/prompt", method="POST",
+            body={"id": "msg_after_revert", "text": "Dritte Frage"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(f"ses_{self.cid}")
+        after_msgs = self._messages(f"ses_{self.cid}")
+        texts = self._texts(after_msgs)
+        self.assertEqual(texts, ["Erste Frage", "Erste Antwort", "Dritte Frage",
+                                 "Antwort auf: Dritte Frage"])
+        self.assertNotIn("Zweite", " | ".join(texts))
+        self.assertIn(2, self._step_indexes(self.cid))
+        self.assertNotIn(4, self._step_indexes(self.cid),
+                         "new prompt was appended at the old tail instead of rewinding")
+        user_new = [m for m in after_msgs if m.get("type") == "user" and m.get("text") == "Dritte Frage"]
+        self.assertEqual(user_new[0]["id"], "msg_after_revert")
+
+    def test_revert_stage_validates_errors_and_rejects_busy(self):
+        self._write_fake_agy()
+        self._start_server()
+        st, payload = self._req(
+            f"/api/session/ses_{self.cid}/revert/stage", method="POST",
+            body={"messageID": "msg_missing_xyz"},
+        )
+        self.assertEqual(st, 404)
+        self.assertEqual(payload["_tag"], "MessageNotFoundError")
+        self.assertEqual(payload["sessionID"], f"ses_{self.cid}")
+        self.assertEqual(payload["messageID"], "msg_missing_xyz")
+
+        st, payload = self._req(
+            "/api/session/ses_00000000-0000-0000-0000-000000000000/revert/stage",
+            method="POST", body={"messageID": "msg_x"},
+        )
+        self.assertEqual(st, 404)
+        self.assertEqual(payload["_tag"], "SessionNotFoundError")
+
+        msgs = self._messages(f"ses_{self.cid}")
+        first_user = next(m for m in msgs if m.get("type") == "user")
+        state = self._server.connector_state
+        state.set_external_busy(f"ses_{self.cid}", self.cid)
+        try:
+            for path, method, body in (
+                (f"/api/session/ses_{self.cid}/revert/stage", "POST",
+                 {"messageID": first_user["id"]}),
+                (f"/api/session/ses_{self.cid}/revert/commit", "POST", {}),
+                (f"/api/session/ses_{self.cid}/revert", "DELETE", None),
+            ):
+                st, payload = self._req(path, method=method, body=body)
+                self.assertEqual(st, 409, (path, payload))
+                self.assertEqual(payload["_tag"], "SessionBusyError")
+                self.assertEqual(payload["sessionID"], f"ses_{self.cid}")
+        finally:
+            state.clear_external_busy(f"ses_{self.cid}")
+
+    def test_revert_clear_is_redo_and_keeps_steps(self):
+        self._write_fake_agy()
+        self._start_server()
+        msgs = self._messages(f"ses_{self.cid}")
+        second_user = next(m for m in msgs if m.get("type") == "user" and m.get("text") == "Zweite Frage")
+        st, staged = self._req(
+            f"/api/session/ses_{self.cid}/revert/stage", method="POST",
+            body={"messageID": second_user["id"]},
+        )
+        self.assertEqual(st, 200, staged)
+        self.assertTrue(self._server.connector_state.has_staged_revert(f"ses_{self.cid}"))
+
+        channel = self._server.connector_state.events.subscribe(["session.revert.*"])
+        try:
+            st, _ = self._req(
+                f"/api/session/ses_{self.cid}/revert", method="DELETE"
+            )
+            self.assertEqual(st, 204)
+            events = self._drain_events(channel)
+        finally:
+            self._server.connector_state.events.unsubscribe(channel)
+        self.assertTrue(any(e["type"] == "session.revert.cleared" for e in events), events)
+        self.assertFalse(self._server.connector_state.has_staged_revert(f"ses_{self.cid}"))
+        self.assertEqual(self._step_indexes(self.cid), [0, 1, 2, 3])
+        self.assertEqual(self._texts(self._messages(f"ses_{self.cid}")),
+                         ["Erste Frage", "Erste Antwort", "Zweite Frage", "Zweite Antwort"])
+        # Commit with nothing staged is a no-op.
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/revert/commit", method="POST", body={}
+        )
+        self.assertEqual(st, 204)
+        self.assertEqual(self._step_indexes(self.cid), [0, 1, 2, 3])
+
+    def test_prompt_auto_commits_staged_revert_before_admission(self):
+        self._write_fake_agy()
+        self._start_server()
+        msgs = self._messages(f"ses_{self.cid}")
+        second_user = next(m for m in msgs if m.get("type") == "user" and m.get("text") == "Zweite Frage")
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/revert/stage", method="POST",
+            body={"messageID": second_user["id"]},
+        )
+        self.assertEqual(st, 200)
+        # No explicit commit: sending the next prompt must settle the revert first.
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/prompt", method="POST",
+            body={"id": "msg_auto_revert", "text": "Auto Frage"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(f"ses_{self.cid}")
+        msgs_after = self._messages(f"ses_{self.cid}")
+        self.assertEqual(self._texts(msgs_after),
+                         ["Erste Frage", "Erste Antwort", "Auto Frage",
+                          "Antwort auf: Auto Frage"])
+        self.assertFalse(self._server.connector_state.has_staged_revert(f"ses_{self.cid}"))
+        self.assertEqual(self._step_indexes(self.cid), [0, 1, 2, 3])
+        user_auto = [m for m in msgs_after if m.get("type") == "user" and m.get("text") == "Auto Frage"]
+        self.assertEqual(user_auto[0]["id"], "msg_auto_revert")
+
+    # -- persistence / restart ------------------------------------------
+
+    def test_client_message_id_binding_survives_restart_for_revert(self):
+        self._write_fake_agy()
+        self._start_server()
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/prompt", method="POST",
+            body={"id": "msg_custom_persist_1", "text": "Persistierte Frage"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(f"ses_{self.cid}")
+        msgs = self._messages(f"ses_{self.cid}")
+        target = next(m for m in msgs if m.get("type") == "user" and m.get("text") == "Persistierte Frage")
+        self.assertEqual(target["id"], "msg_custom_persist_1")
+        self.assertEqual(self._step_indexes(self.cid), [0, 1, 2, 3, 4, 5])
+
+        self._stop_server()
+        self._start_server()
+        # Resolve immediately from the persisted binding, without refetching messages first.
+        st, staged = self._req(
+            f"/api/session/ses_{self.cid}/revert/stage", method="POST",
+            body={"messageID": "msg_custom_persist_1"},
+        )
+        self.assertEqual(st, 200, staged)
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/revert/commit", method="POST", body={}
+        )
+        self.assertEqual(st, 204)
+        self.assertEqual(self._step_indexes(self.cid), [0, 1, 2, 3])
+        self.assertEqual(self._texts(self._messages(f"ses_{self.cid}")),
+                         ["Erste Frage", "Erste Antwort", "Zweite Frage", "Zweite Antwort"])
+
+    def test_app_created_session_binding_survives_restart_for_revert(self):
+        created_cid = "c3333333-4444-4555-8666-777777777777"
+        self._write_fake_agy(created_cid=created_cid)
+        self._start_server()
+        st, created = self._req(
+            "/api/session", method="POST",
+            body={"title": "Neue Service-Session", "location": {"directory": self.ws_dir}},
+        )
+        self.assertEqual(st, 200, created)
+        sid = created["data"]["id"]
+        st, _ = self._req(
+            f"/api/session/{sid}/prompt", method="POST",
+            body={"id": "msg_custom_app_new", "text": "App Frage"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(sid)
+        msgs = self._messages(sid)
+        self.assertEqual(self._texts(msgs), ["App Frage", "Antwort auf: App Frage"])
+        self.assertEqual(msgs[0]["id"], "msg_custom_app_new")
+        self._stop_server()
+
+        self._start_server()
+        st, staged = self._req(
+            f"/api/session/{sid}/revert/stage", method="POST",
+            body={"messageID": "msg_custom_app_new"},
+        )
+        self.assertEqual(st, 200, staged)
+        st, _ = self._req(
+            f"/api/session/{sid}/revert/commit", method="POST", body={}
+        )
+        self.assertEqual(st, 204)
+        self.assertEqual(self._step_indexes(created_cid), [])
+        self.assertEqual(self._texts(self._messages(sid)), [])
+
+    # -- fallback transcript (no SQLite DB) -----------------------------
+
+    def test_fallback_session_revert_slices_transcript_and_clear_keeps_it(self):
+        self._write_fake_agy(no_db=True)
+        self._start_server()
+        st, created = self._req(
+            "/api/session", method="POST", body={"title": "Ohne DB"}
+        )
+        self.assertEqual(st, 200, created)
+        sid = created["data"]["id"]
+        for msg_id, text in (("msg_fb_1", "Eins"), ("msg_fb_2", "Zwei")):
+            st, _ = self._req(
+                f"/api/session/{sid}/prompt", method="POST",
+                body={"id": msg_id, "text": text},
+            )
+            self.assertEqual(st, 200)
+            self._wait(sid)
+        msgs = self._messages(sid)
+        self.assertEqual(self._texts(msgs),
+                         ["Eins", "Fallback Eins", "Zwei", "Fallback Zwei"])
+        target = next(m for m in msgs if m.get("type") == "user" and m.get("id") == "msg_fb_2")
+
+        st, staged = self._req(
+            f"/api/session/{sid}/revert/stage", method="POST",
+            body={"messageID": target["id"]},
+        )
+        self.assertEqual(st, 200, staged)
+        st, _ = self._req(f"/api/session/{sid}/revert", method="DELETE")
+        self.assertEqual(st, 204)
+        self.assertEqual(self._texts(self._messages(sid)),
+                         ["Eins", "Fallback Eins", "Zwei", "Fallback Zwei"])
+
+        st, _ = self._req(
+            f"/api/session/{sid}/revert/stage", method="POST",
+            body={"messageID": target["id"]},
+        )
+        self.assertEqual(st, 200)
+        st, _ = self._req(f"/api/session/{sid}/revert/commit", method="POST", body={})
+        self.assertEqual(st, 204)
+        self.assertEqual(self._texts(self._messages(sid)),
+                         ["Eins", "Fallback Eins"])
+
+    # -- legacy metadata reconciliation at startup ----------------------
+
+    def test_startup_reconciles_legacy_fork_title_and_stale_revert(self):
+        parent_cid = self.cid
+        fork_cid = self.FORK_CID
+        fork_db = os.path.join(self.conv_dir, f"{fork_cid}.db")
+        _rich_steps_db(
+            fork_db, [
+                (0, 14, _pb_string(1, fork_cid) + _pb_string(5, "Erste Frage"),
+                 _pb_timestamp(1_700_000_000)),
+                (1, 15, _pb_string(1, "Erste Antwort"), _pb_timestamp(1_700_000_001)),
+            ],
+            cid=fork_cid, trajectory_id="traj-legacy-fork",
+            workspace=self.ws_dir, last_user_idx=0,
+        )
+        meta_path = os.path.join(self.state_dir.name, "connector-meta.json")
+        meta_payload = {
+            "version": 1,
+            "sessions": {
+                parent_cid: {
+                    "created_meta": schema.session_info(
+                        f"ses_{parent_cid}", self.ws_dir, 1, 2,
+                        title="Legacy Umbenannt", project_id="proj-1",
+                    ),
+                    "title": "Legacy Umbenannt",
+                    "directory": self.ws_dir,
+                    "project_id": "proj-1",
+                },
+                fork_cid: {
+                    "created_meta": schema.session_info(
+                        f"ses_{fork_cid}", self.ws_dir, 1, 2,
+                        title="Legacy Fork Titel", project_id="proj-1",
+                    ),
+                    "title": "Legacy Fork Titel",
+                    "directory": self.ws_dir,
+                    "project_id": "proj-1",
+                    "fork_meta": {
+                        "sessionID": f"ses_{parent_cid}",
+                        "boundary": {"type": "through", "messageID": "msg_old"},
+                    },
+                    "revert": {"files": [], "messageID": "msg_stale_legacy"},
+                },
+            },
+            "projects": {}, "config": {}, "forms": {}, "permissions": {},
+            "saved_permissions": {},
+        }
+        with open(meta_path, "w", encoding="utf-8") as handle:
+            json.dump(meta_payload, handle)
+
+        self._write_fake_agy()
+        self._start_server()
+        state = self._server.connector_state
+
+        parent_row = self._summary(parent_cid)
+        self.assertEqual(parent_row["title"], "Legacy Umbenannt")
+        parent_raw = bytes(parent_row["raw_summary"])
+        self.assertEqual(_pb_field_bytes(
+            _pb_field_bytes(parent_raw, 15), 1).decode("utf-8"), "Legacy Umbenannt")
+        self.assertEqual(_pb_field_bytes(parent_raw, 1).decode("utf-8"), "Erste Frage")
+        parent_header = next(
+            r for r in self._fts_rows(parent_cid) if int(r["chunk_index"]) == -1
+        )
+        self.assertEqual(parent_header["title"], "Legacy Umbenannt")
+
+        fork_row = self._summary(fork_cid)
+        self.assertIsNotNone(fork_row, "legacy fork index row was not backfilled at startup")
+        self.assertEqual(fork_row["title"], "Legacy Fork Titel")
+        self.assertEqual(int(fork_row["step_count"]), 2)
+        fork_headers = [
+            r for r in self._fts_rows(fork_cid) if int(r["chunk_index"]) == -1
+        ]
+        self.assertEqual(len(fork_headers), 1)
+        self.assertEqual(fork_headers[0]["title"], "Legacy Fork Titel")
+        parents = {c for c, _ in self._parents()}
+        self.assertNotIn(fork_cid, parents)
+        # Pre-fix staged reverts without a validated boundary must be dropped.
+        fork_entry = state.meta_store.get_session(fork_cid)
+        self.assertNotIn("revert", fork_entry)
+        self.assertNotIn("revert_boundary", fork_entry)
+
+
+def _summary_row(cid, title, preview, step_count, modified, workspace_uris,
+                 project_id, *, last_user_idx=-1, raw_summary=None,
+                 parent_id="", status="", source="", agent_name="",
+                 nesting_depth=0, not_fully_idle=0, killed=0,
+                 app_data_dir="antigravity-cli"):
+    return {
+        "conversation_id": cid,
+        "title": title,
+        "preview": preview,
+        "step_count": step_count,
+        "last_modified_time": modified,
+        "workspace_uris": workspace_uris,
+        "status": status,
+        "source": source,
+        "project_id": project_id,
+        "agent_name": agent_name,
+        "parent_conversation_id": parent_id,
+        "nesting_depth": nesting_depth,
+        "battle_id": None,
+        "winning_conversation_id": None,
+        "not_fully_idle": not_fully_idle,
+        "killed": killed,
+        "last_user_input_time": "2026-12-13 09:00:00+00:00",
+        "last_user_input_step_index": last_user_idx,
+        "app_data_dir": app_data_dir,
+        "raw_summary": raw_summary,
+        "group_id": None,
+    }
+
+
+def _base_fts_rows(cid, title, workspace, project, step_count, *, chunks=(),
+                   header_ns=1_600_000_000_000_000_000, last_modified_ns=None):
+    rows = [(
+        cid, -1, 0, 0, int(last_modified_ns if last_modified_ns is not None else header_ns),
+        int(step_count), int(header_ns), 0, b"", b"", title,
+        workspace.rsplit("/", 1)[-1], project, "", "",
+    )]
+    for chunk_index, first, last, user_body, agent_body in chunks:
+        rows.append((
+            cid, int(chunk_index), int(first), int(last), 0, 0, 0, 0, b"", b"",
+            "", "", "", user_body, agent_body,
+        ))
+    return rows
+
+
+def _rich_summaries_db(path, summary_rows, fts_rows=()):
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE conversation_summaries ("
+        "conversation_id text PRIMARY KEY, title text, preview text, "
+        "step_count integer, last_modified_time text, workspace_uris text, "
+        "status text, source text, project_id text, agent_name text, "
+        "parent_conversation_id text, nesting_depth integer, battle_id text, "
+        "winning_conversation_id text, not_fully_idle integer, killed integer, "
+        "last_user_input_time text, last_user_input_step_index integer, "
+        "app_data_dir text, raw_summary blob, group_id text)"
+    )
+    con.execute(
+        "CREATE VIRTUAL TABLE conversations_fts USING fts5("
+        "conversation_id UNINDEXED, chunk_index UNINDEXED, chunk_first_step UNINDEXED, "
+        "chunk_last_step UNINDEXED, last_modified_time UNINDEXED, step_count UNINDEXED, "
+        "last_step_created_at UNINDEXED, archived UNINDEXED, "
+        "user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED, "
+        "title, workspace, project, user_body, agent_body)"
+    )
+    con.execute(
+        "CREATE TABLE conversation_parents ("
+        "conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL) WITHOUT ROWID"
+    )
+    for row in summary_rows:
+        cols = list(row.keys())
+        con.execute(
+            f"INSERT INTO conversation_summaries ({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)})",
+            [row[c] for c in cols],
+        )
+    for row in fts_rows:
+        con.execute(
+            "INSERT INTO conversations_fts (conversation_id, chunk_index, "
+            "chunk_first_step, chunk_last_step, last_modified_time, step_count, "
+            "last_step_created_at, archived, user_step_byte_offsets, "
+            "agent_step_byte_offsets, title, workspace, project, user_body, agent_body) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            row,
+        )
+    con.commit()
+    con.close()
+
+
+def _rich_steps_db(path, rows, *, cid=None, trajectory_id=None,
+                   workspace=None, last_user_idx=-1):
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, "
+        "status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, "
+        "metadata blob, error_details blob, permissions blob, task_details blob, "
+        "render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)"
+    )
+    con.execute("CREATE TABLE trajectory_meta (trajectory_id text, cascade_id text)")
+    con.execute("CREATE TABLE trajectory_metadata_blob (id integer primary key, data blob)")
+    con.execute("CREATE TABLE gen_metadata (idx integer, data blob, size integer)")
+    con.execute("CREATE TABLE executor_metadata (idx integer, data blob)")
+    con.execute("CREATE TABLE parent_references (idx integer, data blob)")
+    con.execute("CREATE TABLE battle_mode_infos (idx integer, data blob)")
+    for row in rows:
+        idx, step_type, payload = row[0], row[1], row[2]
+        metadata = row[3] if len(row) > 3 else None
+        con.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+            "VALUES (?, ?, 3, ?, ?)",
+            (idx, step_type, payload, metadata),
+        )
+        con.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)",
+                    (idx, b"meta", 4))
+        con.execute("INSERT INTO executor_metadata (idx, data) VALUES (?, ?)",
+                    (idx, b"meta"))
+        con.execute("INSERT INTO parent_references (idx, data) VALUES (?, ?)",
+                    (idx, b"meta"))
+        con.execute("INSERT INTO battle_mode_infos (idx, data) VALUES (?, ?)",
+                    (idx, b"meta"))
+    if cid:
+        con.execute(
+            "INSERT INTO trajectory_meta (trajectory_id, cascade_id) VALUES (?, ?)",
+            (trajectory_id or f"traj-{cid[:8]}", cid),
+        )
+    if workspace is not None:
+        blob = (
+            _pb_string(1, workspace)
+            + _pb_string(3, trajectory_id or f"traj-{(cid or '')[:8]}")
+            + _pb_string(6, cid or "")
+            + _pb_uint(16, last_user_idx)
+        )
+        con.execute("INSERT INTO trajectory_metadata_blob (id, data) VALUES (1, ?)",
+                    (blob,))
+    con.commit()
+    con.close()
 
 
 if __name__ == "__main__":

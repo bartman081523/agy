@@ -184,6 +184,55 @@ class ConnectorMetaStore:
         with self._lock:
             return bool(self._meta["sessions"].get(cid, {}).get("deleted"))
 
+    def record_user_idx_bindings(
+        self,
+        session_id_or_cid: str,
+        conversation: str,
+        bindings: Dict[int, str],
+        remove_from: Optional[int] = None,
+    ) -> None:
+        """Persist client message ID -> Antigravity step idx bindings.
+
+        App prompts carry client-generated IDs (`SessionMessage.ID.create()`),
+        while the transcript is rebuilt from SQLite step indexes. Keeping the
+        mapping on disk lets a revert boundary resolve to the same message ID
+        after the connector service restarts.
+        """
+        cid = bare_conversation_id(session_id_or_cid)
+        if not conversation:
+            return
+        with self._lock:
+            entry = self._meta["sessions"].setdefault(cid, {})
+            mapping = entry.get("user_idx_ids")
+            if not isinstance(mapping, dict):
+                mapping = {}
+            conv_map = mapping.get(conversation)
+            if not isinstance(conv_map, dict):
+                conv_map = {}
+            for idx, msg_id in (bindings or {}).items():
+                if isinstance(msg_id, str) and msg_id:
+                    try:
+                        conv_map[str(int(idx))] = msg_id
+                    except (TypeError, ValueError):
+                        continue
+            if remove_from is not None:
+                for key in list(conv_map):
+                    try:
+                        if int(key) >= int(remove_from):
+                            conv_map.pop(key, None)
+                    except (TypeError, ValueError):
+                        conv_map.pop(key, None)
+            if conv_map:
+                mapping[conversation] = conv_map
+            else:
+                mapping.pop(conversation, None)
+            if mapping:
+                entry["user_idx_ids"] = mapping
+            else:
+                entry.pop("user_idx_ids", None)
+            entry["updated_ms"] = now_ms()
+            self._save_meta()
+
     def mark_deleted(self, session_id_or_cid: str) -> None:
         self.set_session_fields(session_id_or_cid, {"deleted": True})
 

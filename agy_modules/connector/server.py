@@ -365,7 +365,75 @@ class ConnectorState:
         self._pending_inbox: Dict[str, List[Dict[str, Any]]] = {}
         self._user_idx_ids: Dict[Tuple[str, int], str] = {}
         self._claimed_msg_ids: Dict[str, Set[str]] = {}
+        self._load_persisted_user_idx_bindings()
+        self._reconcile_persisted_indexes()
         self.reload_peers()
+
+    def _load_persisted_user_idx_bindings(self) -> None:
+        """Restore client message-ID -> step idx bindings from connector-meta.json."""
+        for raw_sid, entry in self.meta_store.all_sessions().items():
+            if entry.get("deleted"):
+                continue
+            mapping = entry.get("user_idx_ids")
+            if not isinstance(mapping, dict):
+                continue
+            for conversation, conv_map in mapping.items():
+                if not isinstance(conv_map, dict):
+                    continue
+                for idx_key, msg_id in conv_map.items():
+                    if not isinstance(msg_id, str) or not msg_id:
+                        continue
+                    try:
+                        idx = int(idx_key)
+                    except (TypeError, ValueError):
+                        continue
+                    self._user_idx_ids[(str(conversation), idx)] = msg_id
+
+    def _reconcile_persisted_indexes(self) -> None:
+        """Bring legacy fork/rename/revert metadata in sync with Antigravity's index.
+
+        Older connector versions updated only connector-meta.json: forks were
+        missing from summary/FTS tables and renames never reached the TUI. On
+        startup we repair those rows once and discard legacy staged reverts
+        that lack a validated boundary, so a prompt can never act on a stale
+        pre-fix revert.
+        """
+        for raw_sid, entry in self.meta_store.all_sessions().items():
+            if entry.get("deleted"):
+                continue
+            sid = raw_sid if raw_sid.startswith("ses_") else schema.session_id(raw_sid)
+            if isinstance(entry.get("revert"), dict) and not isinstance(entry.get("revert_boundary"), dict):
+                self.meta_store.set_session_fields(sid, {
+                    "revert": None,
+                    "revert_boundary": None,
+                })
+            conv = self.conversation_for_session(sid) or schema.conversation_id(sid)
+            if not conv:
+                continue
+            fork_meta = entry.get("fork_meta")
+            if isinstance(fork_meta, dict) and not self.source.has_summary_index(conv):
+                parent_sid = fork_meta.get("sessionID")
+                parent_conv = schema.conversation_id(parent_sid) if isinstance(parent_sid, str) else None
+                if parent_conv and self.source.exists(parent_conv):
+                    title = str(entry.get("title") or "").strip()
+                    if not title:
+                        title = f"Konversation {conv[:8]} (fork #1)"
+                    directory = str(entry.get("directory") or "")
+                    project_id = str(entry.get("project_id") or "")
+                    steps = self.source.step_count(conv)
+                    self.source.sync_forked_conversation_index(
+                        parent_conv, conv, title=title,
+                        step_count=steps,
+                        directory=directory or None,
+                        project_id=project_id or None,
+                    )
+            raw_title = str(entry.get("title") or "").strip()
+            if raw_title and raw_title not in {
+                "Neue Antigravity-Session", "Neue Session", "Konversation",
+            }:
+                meta = self.source.meta(conv)
+                if meta is not None and (meta.title or "").strip() != raw_title:
+                    self.source.sync_conversation_title(conv, raw_title)
 
     # -- peers -------------------------------------------------------------
     def reload_peers(self) -> None:
@@ -704,6 +772,9 @@ class ConnectorState:
                 if match_idx is not None:
                     self._user_idx_ids[(conversation, match_idx)] = entry["item"]["id"]
                     entry["bound_idx"] = match_idx
+                    self.meta_store.record_user_idx_bindings(
+                        _sid, conversation, {match_idx: entry["item"]["id"]}
+                    )
             # Fallback after delivery for prompts prefixed by stray PC terminal draft chars.
             for _sid, entry in entries_for_conv:
                 if entry["bound_idx"] is not None or not entry["delivered"]:
@@ -715,6 +786,9 @@ class ConnectorState:
                 if match_idx is not None:
                     self._user_idx_ids[(conversation, match_idx)] = entry["item"]["id"]
                     entry["bound_idx"] = match_idx
+                    self.meta_store.record_user_idx_bindings(
+                        _sid, conversation, {match_idx: entry["item"]["id"]}
+                    )
             for sid in {s for s, _ in entries_for_conv}:
                 self._prune_pending_locked(sid)
 
@@ -897,6 +971,208 @@ class ConnectorState:
             if conversation in self._watched:
                 self._watched[conversation] = signature
                 self._watched_turns[conversation] = fps
+
+    # -- revert -----------------------------------------------------------
+
+    def has_staged_revert(self, session_id_value: str) -> bool:
+        ov = self.meta_store.get_session(session_id_value)
+        revert = ov.get("revert")
+        return isinstance(revert, dict) and bool(revert.get("messageID"))
+
+    def resolve_revert_boundary(
+        self,
+        session_id_value: str,
+        conversation: str,
+        message_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Locate the step/position a revert boundary messageID points to.
+
+        Mirrors how transcript message IDs are minted: generated IDs encode the
+        step index (`msg_<ms:13><idx:7><kind><conv8>`), while App prompts can be
+        rebound to client-supplied IDs (`_user_idx_ids`).  Returns a dict with
+        either `idx` (SQLite step index) or `position` (fallback list index),
+        or None when the message does not exist in this session.
+        """
+        if self.source.exists(conversation):
+            turns = self.source.turns(conversation, include_tools=True)
+            self.reconcile_user_turns(conversation, turns)
+            for turn in turns:
+                idx = int(turn["idx"])
+                created = turn.get("time_ms")
+                if created is None:
+                    created = idx
+                role = turn["role"]
+                if role == "user":
+                    candidates = [
+                        schema.message_id(conversation, idx, "u", created),
+                        self.user_message_id(conversation, idx, created),
+                    ]
+                elif role == "tool":
+                    candidates = [schema.message_id(conversation, idx, "t", created)]
+                else:
+                    candidates = [schema.message_id(conversation, idx, "a", created)]
+                if message_id in candidates:
+                    return {"idx": idx, "type": role, "created": int(created)}
+            # Unbound delivered/queued App prompt (not persisted as a step yet).
+            with self._lock:
+                for entry in self._pending_inbox.get(session_id_value, ()):
+                    item = entry.get("item") or {}
+                    if item.get("id") == message_id:
+                        snap = self.source.step_snapshot(conversation)
+                        max_idx = int(snap["max_idx"]) if snap else -1
+                        return {
+                            "idx": max_idx + 1,
+                            "type": "user",
+                            "created": int((item.get("time") or {}).get("created") or 0),
+                        }
+            # Deterministic generated ID fallback (`msg_...<name><conv8>`).
+            match = re.match(r"^msg_(\d{13})(\d{7})([a-z])([0-9a-f]{8})$", message_id)
+            if match:
+                short = conversation.replace("-", "")[:8]
+                if match.group(4) == short:
+                    idx = int(match.group(2))
+                    kind = match.group(3)
+                    if kind == "i":
+                        snap = self.source.step_snapshot(conversation)
+                        max_idx = int(snap["max_idx"]) if snap else -1
+                        return {"idx": max_idx + 1, "type": "idle", "created": int(match.group(1))}
+                    if kind in ("u", "a", "t"):
+                        return {"idx": idx, "type": {"u": "user", "a": "assistant", "t": "tool"}[kind],
+                                "created": int(match.group(1))}
+            return None
+        # Fallback transcript kept in connector metadata (no Antigravity DB).
+        msgs = self.meta_store.get_session(session_id_value).get("fallback_messages") or []
+        for pos, msg in enumerate(msgs):
+            if isinstance(msg, dict) and msg.get("id") == message_id:
+                return {
+                    "position": int(pos),
+                    "type": str(msg.get("type") or ""),
+                    "created": int((msg.get("time") or {}).get("created") or 0),
+                }
+        return None
+
+    def _forget_reverted_state(self, session_id_value: str, conversation: str,
+                               cutoff: int) -> None:
+        """Drop in-memory reconciliation/inbox state for reverted steps."""
+        with self._lock:
+            for key in [k for k in self._user_idx_ids
+                        if k[0] == conversation and k[1] >= cutoff]:
+                self._user_idx_ids.pop(key, None)
+            entries = self._pending_inbox.get(session_id_value) or []
+            remaining: List[Dict[str, Any]] = []
+            dropped: List[Dict[str, Any]] = []
+            for entry in entries:
+                bound = entry.get("bound_idx")
+                min_idx = entry.get("min_idx", -1)
+                if bound is not None and int(bound) >= cutoff:
+                    dropped.append(entry)
+                    continue
+                if bound is None and isinstance(min_idx, int) and min_idx >= cutoff:
+                    dropped.append(entry)
+                    continue
+                remaining.append(entry)
+            if remaining:
+                self._pending_inbox[session_id_value] = remaining
+            else:
+                self._pending_inbox.pop(session_id_value, None)
+            claimed = self._claimed_msg_ids.get(conversation)
+            if claimed is not None:
+                kept_ids = {
+                    str((e.get("item") or {}).get("id") or "")
+                    for e in remaining
+                    if e.get("conversation") == conversation
+                }
+                for entry in dropped:
+                    msg_id = str((entry.get("item") or {}).get("id") or "")
+                    if msg_id and msg_id not in kept_ids:
+                        claimed.discard(msg_id)
+        try:
+            self.meta_store.record_user_idx_bindings(
+                session_id_value, conversation, {}, remove_from=cutoff
+            )
+        except Exception:
+            pass
+
+    def commit_staged_revert_locked(self, session_id_value: str,
+                                    conversation: str) -> Optional[Dict[str, Any]]:
+        """Commit a staged revert; caller must hold the conversation lock.
+
+        Returns None when nothing is staged, otherwise a result dict with
+        ``ok`` plus either boundary/counts or an ``error_tag``/``message``.
+        """
+        ov = self.meta_store.get_session(session_id_value)
+        revert = ov.get("revert")
+        if not isinstance(revert, dict) or not revert.get("messageID"):
+            return None
+        message_id = str(revert.get("messageID"))
+        boundary = ov.get("revert_boundary") if isinstance(ov.get("revert_boundary"), dict) else {}
+        if self.source.exists(conversation):
+            resolved = self.resolve_revert_boundary(session_id_value, conversation, message_id)
+            cutoff: Optional[int] = None
+            if isinstance(resolved, dict) and isinstance(resolved.get("idx"), int):
+                cutoff = int(resolved["idx"])
+            elif isinstance(boundary.get("idx"), int):
+                cutoff = int(boundary["idx"])
+            if cutoff is None:
+                return {
+                    "ok": False,
+                    "error_tag": "MessageNotFoundError",
+                    "message": f"Message not found: {message_id}",
+                    "messageID": message_id,
+                }
+            prune = self.source.prune_conversation_steps(
+                conversation, cutoff, backup=False
+            )
+            if not prune.get("ok"):
+                return {
+                    "ok": False,
+                    "error_tag": "InvalidRequestError",
+                    "message": str(prune.get("error") or "Could not rewind conversation"),
+                }
+            self._forget_reverted_state(session_id_value, conversation, cutoff)
+            self.refresh_watched(conversation)
+            remaining = int(prune.get("remaining_steps", cutoff))
+        else:
+            msgs = copy.deepcopy(
+                self.meta_store.get_session(session_id_value).get("fallback_messages") or []
+            )
+            position: Optional[int] = None
+            if isinstance(boundary.get("position"), int):
+                position = int(boundary["position"])
+            else:
+                for pos, msg in enumerate(msgs):
+                    if isinstance(msg, dict) and msg.get("id") == message_id:
+                        position = pos
+                        break
+            if position is None or position < 0 or position > len(msgs):
+                return {
+                    "ok": False,
+                    "error_tag": "MessageNotFoundError",
+                    "message": f"Message not found: {message_id}",
+                    "messageID": message_id,
+                }
+            msgs = msgs[:position]
+            self.meta_store.set_session_fields(session_id_value, {
+                "fallback_messages": msgs,
+            })
+            self._forget_reverted_state(session_id_value, conversation, 0)
+            cutoff = position
+            remaining = len(msgs)
+        self.meta_store.set_session_fields(session_id_value, {
+            "revert": None,
+            "revert_boundary": None,
+        })
+        self.events.publish("session.revert.committed", {
+            "sessionID": session_id_value,
+            "to": message_id,
+        })
+        return {
+            "ok": True,
+            "messageID": message_id,
+            "to": message_id,
+            "cutoff": cutoff,
+            "remaining": remaining,
+        }
 
     def start_watcher(self) -> None:
         with self._lock:
@@ -1381,6 +1657,34 @@ class ConnectorState:
                 for entry in entries:
                     if entry.get("conversation") in (old_cid, old_conversation):
                         entry["conversation"] = new_cid
+            moved_idx: List[Tuple[str, int]] = [
+                (old_key, idx) for (old_key, idx) in list(self._user_idx_ids.keys())
+                if old_key in (old_cid, old_conversation)
+            ]
+            for old_key, idx in moved_idx:
+                msg_id = self._user_idx_ids.pop((old_key, idx), None)
+                if msg_id:
+                    self._user_idx_ids[(new_cid, idx)] = msg_id
+            # Migrate persisted bindings from the placeholder conversation id
+            # to the real Antigravity UUID after the first prompt.
+            persisted = self.meta_store.get_session(session_id_value).get("user_idx_ids")
+            if isinstance(persisted, dict):
+                merged: Dict[int, str] = {}
+                for old_key in (old_cid, old_conversation):
+                    old_map = persisted.get(old_key)
+                    if isinstance(old_map, dict):
+                        for k, v in old_map.items():
+                            try:
+                                merged[int(k)] = str(v)
+                            except (TypeError, ValueError):
+                                pass
+                if merged:
+                    self.meta_store.record_user_idx_bindings(
+                        session_id_value, new_cid, merged
+                    )
+                    # Drop the stale placeholder bucket so old IDs don't
+                    # reappear on reconnect.
+                    self._remove_persisted_bindings(session_id_value, [old_cid, old_conversation])
             moved = self._claimed_msg_ids.pop(old_conversation, None)
             if moved:
                 self._claimed_msg_ids.setdefault(new_cid, set()).update(moved)
@@ -1389,6 +1693,21 @@ class ConnectorState:
                 if moved:
                     self._claimed_msg_ids.setdefault(new_cid, set()).update(moved)
 
+    def _remove_persisted_bindings(self, session_id_value: str,
+                                   conversations: List[str]) -> None:
+        entry = self.meta_store.get_session(session_id_value)
+        mapping = entry.get("user_idx_ids")
+        if not isinstance(mapping, dict):
+            return
+        changed = False
+        for key in conversations:
+            if key in mapping:
+                mapping.pop(key, None)
+                changed = True
+        if changed:
+            self.meta_store.set_session_fields(session_id_value, {
+                "user_idx_ids": mapping if mapping else None,
+            })
     def session_from_meta(self, meta: ConversationMeta,
                           bound_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         directory = _first_directory(meta.workspace) or os.path.expanduser("~")
@@ -2484,6 +2803,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 self.state._sessions[session_id_value] = local
 
         if new_title is not None:
+            resolved_conv = (self.state.conversation_for_session(session_id_value)
+                             or conv)
+            if resolved_conv:
+                self.state.source.sync_conversation_title(resolved_conv, new_title)
             self.state.events.publish("session.renamed", {
                 "sessionID": session_id_value,
                 "title": new_title,
@@ -2811,14 +3134,42 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self._json({}, 204)
 
     def _handle_revert_stage(self, session_id_value: str) -> None:
-        """`POST /api/session/<id>/revert/stage` — record staged revert boundary."""
+        """`POST /api/session/<id>/revert/stage` — validate + stage revert boundary."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
         body = self._read_json(allow_empty=True) or {}
-        message_id = body.get("messageID") or schema.message_id(
-            schema.conversation_id(session_id_value) or "0" * 32, 0, "u")
+        message_id = body.get("messageID")
+        if not isinstance(message_id, str) or not message_id.strip():
+            return self._error("InvalidRequestError", "messageID is required", 400)
+        message_id = message_id.strip()
+        if self.state.is_session_busy(session_id_value):
+            return self._json({
+                "_tag": "SessionBusyError",
+                "message": f"Session is busy: {session_id_value}",
+                "sessionID": session_id_value,
+            }, 409)
+        conversation = (self.state.conversation_for_session(session_id_value)
+                        or found[0])
+        if conversation is None:
+            return self._error("InvalidRequestError", "Malformed session id", 400)
+        boundary = self.state.resolve_revert_boundary(
+            session_id_value, conversation, message_id
+        )
+        if boundary is None:
+            return self._json({
+                "_tag": "MessageNotFoundError",
+                "message": f"Message not found: {message_id}",
+                "sessionID": session_id_value,
+                "messageID": message_id,
+            }, 404)
         info = schema.revert_info(message_id)
-        self.state.meta_store.set_session_fields(session_id_value, {"revert": info})
+        self.state.meta_store.set_session_fields(session_id_value, {
+            "revert": info,
+            "revert_boundary": {"messageID": message_id, **boundary},
+        })
         self.state.events.publish("session.revert.staged", {
             "sessionID": session_id_value,
             "revert": info,
@@ -2829,15 +3180,56 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         self._drain_body()
-        self.state.meta_store.set_session_fields(session_id_value, {"revert": None})
-        self.state.events.publish("session.revert.committed", {"sessionID": session_id_value})
+        found = self._session_exists(session_id_value)
+        if found is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        if self.state.is_session_busy(session_id_value):
+            return self._json({
+                "_tag": "SessionBusyError",
+                "message": f"Session is busy: {session_id_value}",
+                "sessionID": session_id_value,
+            }, 409)
+        if not self.state.has_staged_revert(session_id_value):
+            return self._json({}, 204)
+        conversation = (self.state.conversation_for_session(session_id_value)
+                        or found[0])
+        if conversation is None:
+            return self._error("InvalidRequestError", "Malformed session id", 400)
+        with self.state.conversation_lock(conversation):
+            result = self.state.commit_staged_revert_locked(
+                session_id_value, conversation
+            )
+        if result is not None and not result.get("ok"):
+            if result.get("error_tag") == "MessageNotFoundError":
+                return self._json({
+                    "_tag": "MessageNotFoundError",
+                    "message": str(result.get("message") or "Message not found"),
+                    "sessionID": session_id_value,
+                    "messageID": str(result.get("messageID") or ""),
+                }, 404)
+            return self._error(
+                str(result.get("error_tag") or "InvalidRequestError"),
+                str(result.get("message") or "Revert failed"),
+                400,
+            )
         self._json({}, 204)
 
     def _handle_revert_clear(self, session_id_value: str) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         self._drain_body()
-        self.state.meta_store.set_session_fields(session_id_value, {"revert": None})
+        if self._session_exists(session_id_value) is None:
+            return self._error("SessionNotFoundError", "Session not found", 404)
+        if self.state.is_session_busy(session_id_value):
+            return self._json({
+                "_tag": "SessionBusyError",
+                "message": f"Session is busy: {session_id_value}",
+                "sessionID": session_id_value,
+            }, 409)
+        self.state.meta_store.set_session_fields(session_id_value, {
+            "revert": None,
+            "revert_boundary": None,
+        })
         self.state.events.publish("session.revert.cleared", {"sessionID": session_id_value})
         self._json({}, 204)
 
@@ -4204,6 +4596,16 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         directory = (parent.get("location") or {}).get("directory") or self._default_workspace_dir()
         project_id = _canonical_project_id(directory, parent.get("projectID"))
         title = _fork_title(parent.get("title")) or f"Konversation {new_cid[:8]} (fork #1)"
+        if has_db and conv is not None:
+            fork_steps = self.state.source.step_count(new_cid)
+            if fork_steps is None:
+                fork_steps = (cutoff_step_idx if cutoff_step_idx is not None
+                              else len(non_idle))
+            self.state.source.sync_forked_conversation_index(
+                conv, new_cid, title=title, step_count=int(fork_steps),
+                directory=directory, project_id=project_id, now_ms=now,
+                max_step_idx=cutoff_step_idx,
+            )
         fork_block = {"sessionID": session_id_value, "boundary": boundary}
         def_agent, def_model, def_prov = self.state.catalog.default_selection()
         canon_agent = accounts_catalog.canonical_agent_id(parent.get("agent")) or "auto"
@@ -4470,6 +4872,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             title = (self.state.source.first_user_message(conv) if conv else "") or "Konversation"
             title = title.strip()[:120]
             self.state.meta_store.set_session_fields(session_id_value, {"title": title})
+            if conv:
+                self.state.source.sync_conversation_title(conv, title)
             self.state.events.publish("session.renamed", {"sessionID": session_id_value, "title": title})
         self._json({}, 204)
 
@@ -4691,6 +5095,22 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
         conversation = self.state.conversation_for_session(session_id_value) or conversation
+
+        # A staged revert settles before admitting new work (OpenCode
+        # `Session.prompt` commits the revert right before admission).
+        if self.state.has_staged_revert(session_id_value) and not self.state.is_session_busy(session_id_value):
+            with self.state.conversation_lock(conversation):
+                if (self.state.has_staged_revert(session_id_value)
+                        and not self.state.is_session_busy(session_id_value)):
+                    result = self.state.commit_staged_revert_locked(
+                        session_id_value, conversation
+                    )
+                    if result is not None and not result.get("ok"):
+                        # A stale boundary that no longer exists must not block
+                        # the prompt forever; drop it and continue normally.
+                        self.state.meta_store.set_session_fields(session_id_value, {
+                            "revert": None, "revert_boundary": None,
+                        })
 
         # Persist inline agent/model selection when supplied directly on prompt
         override_fields: Dict[str, Any] = {}
@@ -5245,6 +5665,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         conv_lock = self.state.conversation_lock(conversation)
         with conv_lock:
             conversation = self.state.conversation_for_session(session_id_value) or conversation
+            if self.state.has_staged_revert(session_id_value):
+                revert_result = self.state.commit_staged_revert_locked(
+                    session_id_value, conversation
+                )
+                if revert_result is not None and not revert_result.get("ok"):
+                    self.state.meta_store.set_session_fields(session_id_value, {
+                        "revert": None, "revert_boundary": None,
+                    })
             use_tui = tui_bridge.has_live_tui(conversation, directory=self.state.tui_dir)
             run = self.state.begin_run(
                 session_id_value, conversation, msg_id, mode="tui" if use_tui else "print"

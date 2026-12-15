@@ -1,11 +1,13 @@
-"""Read-only access to Antigravity conversations, shaped for the App.
+"""Antigravity conversation access, shaped for the App.
 
-Two databases are read, never written:
+Two databases are involved:
 
 * ``~/.gemini/antigravity-cli/conversation_summaries.db``
   ``conversation_summaries`` holds one row per conversation: title/preview,
   ``last_modified_time``, ``step_count``, workspace URIs. This is the index —
-  reading it is what makes listing 284 conversations cheap.
+  reading it is what makes listing 284 conversations cheap.  The connector
+  writes targeted updates here for fork/rename/revert so the Antigravity TUI
+  and ``agy conversations list`` see the same titles and boundaries as the App.
 * ``~/.gemini/antigravity-cli/conversations/<id>.db``
   ``steps`` holds the turns. ``step_type`` 14 is a user message, 15 is agent
   text, 23 a checkpoint, 132 a tool call, 101 a notification.
@@ -15,8 +17,9 @@ schema (that would bind us to an unstable internal format); we project the
 blob onto readable text and pull the message out of it, which is the same
 technique the rehydrator uses and which has proven stable across versions.
 
-All connections use ``mode=ro`` so a running ``agy`` is never disturbed, and a
-locked database returns what it can rather than raising.
+Reads use ``mode=ro`` so a running ``agy`` is never disturbed; writes are
+serialized, short transactions with a busy timeout and only touch the rows
+owned by the operation (fork index sync, rename title sync, revert pruning).
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -926,6 +930,10 @@ class AntigravitySource:
             conv_dir is not None
             and Path(conv_dir).resolve() != Path(DEFAULT_CONV_DIR).resolve()
         )
+        # Never write to the live user's summaries DB when a caller only
+        # redirected conversations (isolated test servers): writes require an
+        # explicit summaries_db or the real default layout.
+        self._write_summaries_enabled = bool(summaries_db is not None or not is_isolated)
         resolved_history = (
             history_db_path
             if history_db_path is not None
@@ -1202,6 +1210,773 @@ class AntigravitySource:
 
     def exists(self, conversation_id: str) -> bool:
         return os.path.exists(self._db_path(conversation_id))
+
+    @staticmethod
+    def _pb_encode_varint(value: int) -> bytes:
+        out = bytearray()
+        value = int(value)
+        while True:
+            byte = value & 0x7F
+            value >>= 7
+            if value:
+                out.append(byte | 0x80)
+            else:
+                out.append(byte)
+                return bytes(out)
+
+    @classmethod
+    def _pb_replace_fields(
+        cls,
+        data: bytes,
+        replacements: Dict[int, Sequence[Tuple[int, Any]]],
+    ) -> bytes:
+        """Rewrite top-level protobuf fields while preserving unknown ones.
+
+        ``replacements`` maps field number -> list of ``(wire_type, value)``.
+        Wire type 0 values are integers, wire type 2 values are bytes.
+        """
+        if not data:
+            return data
+        out = bytearray()
+        pos = 0
+        size = len(data)
+        emitted = set()
+        while pos < size:
+            tag, after_tag = _read_varint(data, pos)
+            if tag < 0 or after_tag <= pos:
+                return data
+            field_num = tag >> 3
+            wire = tag & 0x07
+            start = pos
+            pos = after_tag
+            if wire == 0:
+                _, pos = _read_varint(data, pos)
+            elif wire == 1:
+                pos += 8
+            elif wire == 2:
+                length, pos = _read_varint(data, pos)
+                if length < 0 or pos + length > size:
+                    return data
+                pos += length
+            elif wire == 5:
+                pos += 4
+            else:
+                return data
+            if field_num in replacements:
+                if field_num not in emitted:
+                    emitted.add(field_num)
+                    for new_wire, value in replacements[field_num]:
+                        out.extend(cls._pb_encode_varint((field_num << 3) | new_wire))
+                        if new_wire == 0:
+                            out.extend(cls._pb_encode_varint(int(value)))
+                        elif new_wire == 2:
+                            raw = value if isinstance(value, (bytes, bytearray)) else str(value).encode("utf-8")
+                            out.extend(cls._pb_encode_varint(len(raw)))
+                            out.extend(raw)
+                continue
+            out.extend(data[start:pos])
+        for field_num, values in replacements.items():
+            if field_num in emitted:
+                continue
+            for new_wire, value in values:
+                out.extend(cls._pb_encode_varint((field_num << 3) | new_wire))
+                if new_wire == 0:
+                    out.extend(cls._pb_encode_varint(int(value)))
+                elif new_wire == 2:
+                    raw = value if isinstance(value, (bytes, bytearray)) else str(value).encode("utf-8")
+                    out.extend(cls._pb_encode_varint(len(raw)))
+                    out.extend(raw)
+        return bytes(out)
+
+    @staticmethod
+    def _iso_now() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f000+00:00")
+
+    def _write_summaries_connection(self) -> Optional[sqlite3.Connection]:
+        if not self._write_summaries_enabled:
+            return None
+        if not os.path.exists(self.summaries_db):
+            return None
+        try:
+            con = sqlite3.connect(self.summaries_db, timeout=5.0)
+            con.execute("PRAGMA busy_timeout=5000")
+            return con
+        except sqlite3.Error:
+            return None
+
+    @staticmethod
+    def _table_columns(con: sqlite3.Connection, table: str) -> List[str]:
+        try:
+            return [str(r[1]) for r in con.execute(f"PRAGMA table_info({table})").fetchall()]
+        except sqlite3.Error:
+            return []
+
+    @staticmethod
+    def _table_exists(con: sqlite3.Connection, table: str) -> bool:
+        try:
+            row = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=? LIMIT 1",
+                (table,),
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+
+    def _fts_rows(self, con: sqlite3.Connection, conversation_id: str) -> List[tuple]:
+        if not self._table_exists(con, "conversations_fts"):
+            return []
+        try:
+            cols = self._table_columns(con, "conversations_fts")
+            if not cols:
+                return []
+            order = "chunk_index"
+            return con.execute(
+                f"SELECT * FROM conversations_fts WHERE conversation_id=? ORDER BY {order}",
+                (conversation_id,),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+
+    def _fts_columns(self, con: sqlite3.Connection) -> List[str]:
+        cols = self._table_columns(con, "conversations_fts")
+        wanted = [
+            "conversation_id", "chunk_index", "chunk_first_step", "chunk_last_step",
+            "last_modified_time", "step_count", "last_step_created_at", "archived",
+            "user_step_byte_offsets", "agent_step_byte_offsets", "title", "workspace",
+            "project", "user_body", "agent_body",
+        ]
+        return [name for name in wanted if name in cols]
+
+    def _copy_fts_rows(
+        self,
+        con: sqlite3.Connection,
+        src_conversation_id: str,
+        dst_conversation_id: str,
+        *,
+        title: Optional[str] = None,
+        now_ns: Optional[int] = None,
+        update_last_modified: bool = False,
+        max_step_idx: Optional[int] = None,
+    ) -> None:
+        cols = self._fts_columns(con)
+        if not cols:
+            return
+        rows = con.execute(
+            f"SELECT {', '.join(cols)} FROM conversations_fts WHERE conversation_id=? ORDER BY chunk_index",
+            (src_conversation_id,),
+        ).fetchall()
+        if not rows:
+            return
+        placeholders = ", ".join("?" for _ in cols)
+        insert_sql = f"INSERT INTO conversations_fts ({', '.join(cols)}) VALUES ({placeholders})"
+        idx = {name: i for i, name in enumerate(cols)}
+        cutoff = int(max_step_idx) if max_step_idx is not None else None
+        for row in rows:
+            values = list(row)
+            chunk_index = int(values[idx["chunk_index"]] or 0) if "chunk_index" in idx else -1
+            if cutoff is not None and chunk_index >= 0:
+                first_step = int(values[idx["chunk_first_step"]] or 0) if "chunk_first_step" in idx else 0
+                last_step = int(values[idx["chunk_last_step"]] or 0) if "chunk_last_step" in idx else 0
+                # Drop any chunk that overlaps the removed suffix; keeping a
+                # chunk with deleted step text would make reverted content
+                # searchable again in the fork.
+                if last_step >= cutoff or first_step >= cutoff:
+                    continue
+            values[idx["conversation_id"]] = dst_conversation_id
+            # Antigravity stores the title only on the header row; chunk rows
+            # keep empty title columns so search ranking is not duplicated.
+            if title is not None and "title" in idx and chunk_index == -1:
+                values[idx["title"]] = title
+            if update_last_modified and chunk_index == -1:
+                if "last_modified_time" in idx and now_ns is not None:
+                    values[idx["last_modified_time"]] = int(now_ns)
+                if "last_step_created_at" in idx and now_ns is not None:
+                    values[idx["last_step_created_at"]] = int(now_ns)
+            con.execute(insert_sql, values)
+
+    def _insert_fts_header(
+        self,
+        con: sqlite3.Connection,
+        conversation_id: str,
+        *,
+        title: str,
+        workspace: str,
+        project: str,
+        now_ns: int,
+        step_count: int,
+    ) -> None:
+        cols = self._fts_columns(con)
+        if not cols:
+            return
+        base = {
+            "conversation_id": conversation_id,
+            "chunk_index": -1,
+            "chunk_first_step": 0,
+            "chunk_last_step": 0,
+            "last_modified_time": int(now_ns),
+            "step_count": int(step_count),
+            "last_step_created_at": int(now_ns),
+            "archived": 0,
+            "user_step_byte_offsets": b"",
+            "agent_step_byte_offsets": b"",
+            "title": title,
+            "workspace": workspace,
+            "project": project,
+            "user_body": "",
+            "agent_body": "",
+        }
+        values = [base.get(name, "") for name in cols]
+        con.execute(
+            f"INSERT INTO conversations_fts ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+            values,
+        )
+
+    @classmethod
+    def _pb_title_submessage(cls, existing: Optional[bytes], title: str) -> bytes:
+        """Encode/update the nested title submessage stored in raw_summary f15."""
+        raw_title = str(title if title is not None else "").encode("utf-8")
+        encoded = (
+            cls._pb_encode_varint((1 << 3) | 2)
+            + cls._pb_encode_varint(len(raw_title))
+            + raw_title
+        )
+        if existing:
+            return cls._pb_replace_fields(bytes(existing), {1: [(2, raw_title)]})
+        return encoded
+
+    def has_summary_index(self, conversation_id: str) -> bool:
+        """Whether summary/FTS index rows already exist for a fork."""
+        if not self._write_summaries_enabled:
+            return True
+        con = self._write_summaries_connection()
+        if con is None:
+            return True
+        try:
+            if self._table_exists(con, "conversation_summaries"):
+                row = con.execute(
+                    "SELECT 1 FROM conversation_summaries WHERE conversation_id=? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+            if self._table_exists(con, "conversations_fts"):
+                row = con.execute(
+                    "SELECT 1 FROM conversations_fts WHERE conversation_id=? AND chunk_index=-1 LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+            return True
+        except sqlite3.Error:
+            return True
+        finally:
+            con.close()
+
+    @staticmethod
+    def _first_workspace_dir(workspace: Optional[str]) -> str:
+        raw = (workspace or "").strip()
+        if not raw:
+            return ""
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list) and parsed:
+                    raw = str(parsed[0] or "").strip()
+            except (ValueError, TypeError):
+                pass
+        first = raw.splitlines()[0].split(",")[0].strip().strip("[]\"'")
+        if first.startswith("file://"):
+            first = first[7:]
+        return first.rstrip("/")
+
+    def sync_forked_conversation_index(
+        self,
+        src_conversation_id: str,
+        dst_conversation_id: str,
+        *,
+        title: str,
+        step_count: Optional[int] = None,
+        directory: Optional[str] = None,
+        project_id: Optional[str] = None,
+        now_ms: Optional[int] = None,
+        max_step_idx: Optional[int] = None,
+    ) -> bool:
+        """Insert fork rows into Antigravity's summary + FTS tables.
+
+        The TUI list query reads ``conversations_fts WHERE chunk_index=-1`` and
+        omits conversations present in ``conversation_parents``; it never looks
+        at connector-meta.json.  Cloning the parent's rows under the new UUID
+        (with the fork title and fresh timestamp) makes the fork immediately
+        visible to ``agy conversations list`` and the TUI.
+        """
+        con = self._write_summaries_connection()
+        if con is None:
+            return False
+        try:
+            summary_exists = self._table_exists(con, "conversation_summaries")
+            summary_cols = self._table_columns(con, "conversation_summaries") if summary_exists else []
+            parent_row = None
+            if summary_exists and summary_cols:
+                con.row_factory = sqlite3.Row
+                parent_row = con.execute(
+                    "SELECT * FROM conversation_summaries WHERE conversation_id=?",
+                    (src_conversation_id,),
+                ).fetchone()
+            # Determine step count from the fork DB when possible.
+            actual_steps = step_count
+            if actual_steps is None:
+                actual_steps = self.step_count(dst_conversation_id)
+            if actual_steps is None and parent_row is not None:
+                actual_steps = int(parent_row["step_count"] or 0)
+            actual_steps = int(actual_steps or 0)
+            fork_max_idx = -1
+            fork_last_user_idx = -1
+            fork_trajectory_id = ""
+            try:
+                dcon = sqlite3.connect(
+                    f"file:{self._db_path(dst_conversation_id)}?mode=ro",
+                    uri=True, timeout=1.0,
+                )
+                row_max = dcon.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()
+                fork_max_idx = int(row_max[0] if row_max and row_max[0] is not None else -1)
+                row_user = dcon.execute(
+                    "SELECT COALESCE(MAX(idx), -1) FROM steps WHERE step_type=?",
+                    (STEP_USER_MESSAGE,),
+                ).fetchone()
+                fork_last_user_idx = int(row_user[0] if row_user and row_user[0] is not None else -1)
+                row_t = dcon.execute(
+                    "SELECT trajectory_id FROM trajectory_meta LIMIT 1"
+                ).fetchone()
+                if row_t and row_t[0]:
+                    fork_trajectory_id = str(row_t[0])
+                dcon.close()
+            except sqlite3.Error:
+                pass
+            now_iso = self._iso_now() if now_ms is None else datetime.fromtimestamp(
+                now_ms / 1000.0, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S.%f000+00:00")
+            now_ns = int((now_ms if now_ms is not None else time.time() * 1000) * 1_000_000)
+            ws_dir = directory or (
+                self._first_workspace_dir(parent_row["workspace_uris"]) if parent_row is not None else ""
+            )
+            workspace_uris = (
+                json.dumps([f"file://{ws_dir}"]) if ws_dir else (
+                    parent_row["workspace_uris"] if parent_row is not None else ""
+                )
+            )
+            ws_name = os.path.basename((ws_dir or "").rstrip("/")) if ws_dir else ""
+            proj_name = ""
+            if parent_row is not None:
+                # FTS header stores the human project label; copy it verbatim.
+                if self._table_exists(con, "conversations_fts"):
+                    try:
+                        frow = con.execute(
+                            "SELECT workspace, project FROM conversations_fts "
+                            "WHERE conversation_id=? AND chunk_index=-1 LIMIT 1",
+                            (src_conversation_id,),
+                        ).fetchone()
+                        if frow is not None:
+                            ws_name = frow["workspace"] or ws_name
+                            proj_name = frow["project"] or ""
+                    except sqlite3.Error:
+                        pass
+            if not proj_name:
+                proj_name = "CLI Project" if (project_id or "") == "default-cli-project" else (project_id or "")
+            if summary_exists and summary_cols:
+                if parent_row is not None:
+                    values: Dict[str, Any] = {name: parent_row[name] for name in summary_cols}
+                else:
+                    values = {
+                        "conversation_id": dst_conversation_id,
+                        "title": title,
+                        "preview": "",
+                        "step_count": actual_steps,
+                        "last_modified_time": now_iso,
+                        "workspace_uris": workspace_uris,
+                        "project_id": project_id or "default-cli-project",
+                        "parent_conversation_id": "",
+                        "nesting_depth": 0,
+                        "not_fully_idle": 0,
+                        "killed": 0,
+                        "last_user_input_time": "0001-01-01 00:00:00+00:00",
+                        "last_user_input_step_index": -1,
+                        "app_data_dir": "antigravity-cli",
+                    }
+                values["conversation_id"] = dst_conversation_id
+                values["title"] = title
+                values["step_count"] = actual_steps
+                values["last_modified_time"] = now_iso
+                if "workspace_uris" in values and workspace_uris:
+                    values["workspace_uris"] = workspace_uris
+                if "parent_conversation_id" in values:
+                    values["parent_conversation_id"] = ""
+                if "last_user_input_step_index" in values and values.get("last_user_input_step_index") is not None:
+                    if int(values["last_user_input_step_index"]) > fork_max_idx:
+                        values["last_user_input_step_index"] = fork_last_user_idx
+                if "raw_summary" in values:
+                    raw = values.get("raw_summary")
+                    if isinstance(raw, (bytes, bytearray)) and raw:
+                        try:
+                            raw_bytes = bytes(raw)
+                            existing_f15: Optional[bytes] = None
+                            raw_repl: Dict[int, Sequence[Tuple[int, Any]]] = {
+                                2: [(0, actual_steps)],
+                            }
+                            for fn, wt, val in _pb_fields(raw_bytes):
+                                if fn == 15 and wt == 2:
+                                    existing_f15 = bytes(val)
+                                elif fn == 16 and wt == 0 and int(val) > fork_max_idx:
+                                    raw_repl[16] = [(0, max(0, fork_last_user_idx))]
+                            if fork_trajectory_id:
+                                raw_repl[4] = [(2, fork_trajectory_id)]
+                            raw_repl[15] = [(2, self._pb_title_submessage(existing_f15, title))]
+                            raw_bytes = self._pb_replace_fields(raw_bytes, raw_repl)
+                            if len(src_conversation_id) == len(dst_conversation_id) == 36:
+                                raw_bytes = raw_bytes.replace(
+                                    src_conversation_id.encode("ascii"),
+                                    dst_conversation_id.encode("ascii"),
+                                )
+                            values["raw_summary"] = raw_bytes
+                        except Exception:
+                            pass
+                    elif raw is None:
+                        values["raw_summary"] = None
+                cols = [name for name in summary_cols if name in values]
+                if cols:
+                    placeholders = ", ".join("?" for _ in cols)
+                    con.execute(
+                        f"INSERT OR REPLACE INTO conversation_summaries ({', '.join(cols)}) "
+                        f"VALUES ({placeholders})",
+                        [values[name] for name in cols],
+                    )
+            if self._table_exists(con, "conversations_fts"):
+                # Replace any pre-existing rows for this conversation id first.
+                con.execute("DELETE FROM conversations_fts WHERE conversation_id=?", (dst_conversation_id,))
+                self._copy_fts_rows(
+                    con, src_conversation_id, dst_conversation_id,
+                    title=title, now_ns=now_ns, update_last_modified=True,
+                    max_step_idx=max_step_idx,
+                )
+                has_header = con.execute(
+                    "SELECT 1 FROM conversations_fts WHERE conversation_id=? AND chunk_index=-1 LIMIT 1",
+                    (dst_conversation_id,),
+                ).fetchone()
+                if has_header is None:
+                    self._insert_fts_header(
+                        con, dst_conversation_id, title=title,
+                        workspace=ws_name or proj_name, project=proj_name,
+                        now_ns=now_ns, step_count=actual_steps,
+                    )
+                else:
+                    con.execute(
+                        "UPDATE conversations_fts SET title=?, step_count=?, last_modified_time=?, "
+                        "last_step_created_at=?, archived=0 WHERE conversation_id=? AND chunk_index=-1",
+                        (title, actual_steps, now_ns, now_ns, dst_conversation_id),
+                    )
+            if self._table_exists(con, "conversation_parents"):
+                con.execute(
+                    "DELETE FROM conversation_parents WHERE conversation_id=?", (dst_conversation_id,)
+                )
+            con.commit()
+            return True
+        except sqlite3.Error:
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
+            return False
+        finally:
+            con.close()
+
+    def sync_conversation_title(self, conversation_id: str, title: str) -> bool:
+        """Mirror a connector rename into Antigravity's summary and FTS rows."""
+        con = self._write_summaries_connection()
+        if con is None:
+            return False
+        try:
+            updated = False
+            if self._table_exists(con, "conversation_summaries"):
+                cols = self._table_columns(con, "conversation_summaries")
+                if "title" in cols:
+                    cur = con.execute(
+                        "UPDATE conversation_summaries SET title=? WHERE conversation_id=?",
+                        (title, conversation_id),
+                    )
+                    if cur.rowcount:
+                        updated = True
+                    if "raw_summary" in cols:
+                        try:
+                            row = con.execute(
+                                "SELECT raw_summary FROM conversation_summaries WHERE conversation_id=?",
+                                (conversation_id,),
+                            ).fetchone()
+                            if row is not None and isinstance(row[0], (bytes, bytearray)) and row[0]:
+                                raw_bytes = bytes(row[0])
+                                existing_f15: Optional[bytes] = None
+                                for fn, wt, val in _pb_fields(raw_bytes):
+                                    if fn == 15 and wt == 2:
+                                        existing_f15 = bytes(val)
+                                        break
+                                nested = self._pb_title_submessage(existing_f15, title)
+                                new_raw = self._pb_replace_fields(raw_bytes, {15: [(2, nested)]})
+                                con.execute(
+                                    "UPDATE conversation_summaries SET raw_summary=? WHERE conversation_id=?",
+                                    (new_raw, conversation_id),
+                                )
+                        except sqlite3.Error:
+                            pass
+            if self._table_exists(con, "conversations_fts"):
+                try:
+                    cur = con.execute(
+                        "UPDATE conversations_fts SET title=? WHERE conversation_id=? AND chunk_index=-1",
+                        (title, conversation_id),
+                    )
+                    if cur.rowcount:
+                        updated = True
+                    else:
+                        cur2 = con.execute(
+                            "UPDATE conversations_fts SET title=? WHERE conversation_id=?",
+                            (title, conversation_id),
+                        )
+                        if cur2.rowcount:
+                            updated = True
+                except sqlite3.Error:
+                    pass
+            con.commit()
+            return updated
+        except sqlite3.Error:
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
+            return False
+        finally:
+            con.close()
+
+    def step_count(self, conversation_id: str) -> Optional[int]:
+        path = self._db_path(conversation_id)
+        if not os.path.exists(path):
+            return None
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                con.execute("PRAGMA query_only=ON")
+                row = con.execute("SELECT COUNT(*) FROM steps").fetchone()
+                return int(row[0]) if row else None
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
+
+    def _rewrite_trajectory_blob(self, con: sqlite3.Connection, cutoff: int,
+                                 last_user_idx: int = -1) -> None:
+        """Trim step-indexed metadata inside trajectory_metadata_blob."""
+        cols = self._table_columns(con, "trajectory_metadata_blob")
+        if "data" not in cols:
+            return
+        try:
+            rows = con.execute("SELECT id, data FROM trajectory_metadata_blob").fetchall()
+        except sqlite3.Error:
+            return
+        for blob_id, blob in rows:
+            if not isinstance(blob, (bytes, bytearray)) or not blob:
+                continue
+            try:
+                changed = False
+                replacements: Dict[int, List[Tuple[int, Any]]] = {}
+                for fn, wt, val in _pb_fields(bytes(blob)):
+                    if fn == 16 and wt == 0:
+                        if int(val) >= cutoff:
+                            replacements[16] = [(0, max(0, last_user_idx))]
+                            changed = True
+                if changed:
+                    new_blob = self._pb_replace_fields(bytes(blob), replacements)
+                    con.execute(
+                        "UPDATE trajectory_metadata_blob SET data=? WHERE id=?",
+                        (new_blob, blob_id),
+                    )
+            except Exception:
+                continue
+
+    def _sync_summaries_after_revert(
+        self,
+        conversation_id: str,
+        cutoff: int,
+        *,
+        now_ms: Optional[int] = None,
+        last_user_idx: int = -1,
+    ) -> int:
+        """Update summary/FTS rows after pruning steps ``idx >= cutoff``."""
+        remaining = self.step_count(conversation_id)
+        if remaining is None:
+            remaining = cutoff
+        con = self._write_summaries_connection()
+        if con is None:
+            return remaining
+        try:
+            now_iso = self._iso_now() if now_ms is None else datetime.fromtimestamp(
+                now_ms / 1000.0, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M:%S.%f000+00:00")
+            now_ns = int((now_ms if now_ms is not None else time.time() * 1000) * 1_000_000)
+            if self._table_exists(con, "conversation_summaries"):
+                cols = self._table_columns(con, "conversation_summaries")
+                if "step_count" in cols:
+                    sets = ["step_count=?"]
+                    params: List[Any] = [remaining]
+                    if "last_modified_time" in cols:
+                        sets.append("last_modified_time=?")
+                        params.append(now_iso)
+                    if "last_user_input_step_index" in cols:
+                        sets.append(
+                            "last_user_input_step_index = CASE WHEN last_user_input_step_index >= ? "
+                            "THEN ? ELSE last_user_input_step_index END"
+                        )
+                        params.extend([cutoff, last_user_idx])
+                    params.append(conversation_id)
+                    con.execute(
+                        f"UPDATE conversation_summaries SET {', '.join(sets)} WHERE conversation_id=?",
+                        params,
+                    )
+                    if "raw_summary" in cols:
+                        try:
+                            row = con.execute(
+                                "SELECT raw_summary FROM conversation_summaries WHERE conversation_id=?",
+                                (conversation_id,),
+                            ).fetchone()
+                            if row is not None and isinstance(row[0], (bytes, bytearray)) and row[0]:
+                                raw_bytes = bytes(row[0])
+                                raw_repl: Dict[int, Sequence[Tuple[int, Any]]] = {
+                                    2: [(0, remaining)],
+                                }
+                                for fn, wt, val in _pb_fields(raw_bytes):
+                                    if fn == 16 and wt == 0 and int(val) >= cutoff:
+                                        raw_repl[16] = [(0, max(0, last_user_idx))]
+                                new_raw = self._pb_replace_fields(raw_bytes, raw_repl)
+                                con.execute(
+                                    "UPDATE conversation_summaries SET raw_summary=? WHERE conversation_id=?",
+                                    (new_raw, conversation_id),
+                                )
+                        except sqlite3.Error:
+                            pass
+            if self._table_exists(con, "conversations_fts"):
+                # No step row >= cutoff may remain searchable.
+                con.execute(
+                    "DELETE FROM conversations_fts WHERE conversation_id=? AND chunk_index >= 0 "
+                    "AND (chunk_last_step >= ? OR chunk_first_step >= ?)",
+                    (conversation_id, cutoff, cutoff),
+                )
+                con.execute(
+                    "UPDATE conversations_fts SET step_count=?, last_modified_time=?, "
+                    "last_step_created_at=? WHERE conversation_id=? AND chunk_index=-1",
+                    (remaining, now_ns, now_ns, conversation_id),
+                )
+            con.commit()
+            return remaining
+        except sqlite3.Error:
+            try:
+                con.rollback()
+            except sqlite3.Error:
+                pass
+            return remaining
+        finally:
+            con.close()
+
+    def prune_conversation_steps(
+        self,
+        conversation_id: str,
+        cutoff_idx: int,
+        *,
+        backup: bool = True,
+    ) -> Dict[str, Any]:
+        """Physically delete all steps ``idx >= cutoff_idx`` and sync indexes.
+
+        Mirrors OpenCode's revert commit: the boundary message itself and every
+        later row disappear so the next prompt continues from that point.  WAL
+        is checkpointed and the summaries/FTS/trajectory-metadata rows are
+        updated in the same operation.  Returns counts for assertions/logs.
+        """
+        cutoff = int(cutoff_idx)
+        path = self._db_path(conversation_id)
+        result: Dict[str, Any] = {
+            "ok": False, "cutoff": cutoff, "deleted_steps": 0, "remaining_steps": 0,
+            "backup": None,
+        }
+        if not os.path.exists(path):
+            return result
+        if backup:
+            # Only the fork DB is mutated by revert; a cheap snapshot of the
+            # small tested conversations protects against malformed callers.
+            try:
+                size = os.path.getsize(path)
+                if size <= 64 * 1024 * 1024:
+                    stamp = int(time.time())
+                    bak = f"{path}.bak_revert_{stamp}"
+                    src = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+                    dst = sqlite3.connect(bak, timeout=2.0)
+                    src.backup(dst)
+                    dst.close(); src.close()
+                    os.chmod(bak, 0o600)
+                    result["backup"] = bak
+            except sqlite3.Error:
+                pass
+        con: Optional[sqlite3.Connection] = None
+        try:
+            con = sqlite3.connect(path, timeout=5.0)
+            con.execute("PRAGMA busy_timeout=5000")
+            con.execute("BEGIN IMMEDIATE")
+            for table in (
+                "steps",
+                "gen_metadata",
+                "executor_metadata",
+                "parent_references",
+                "battle_mode_infos",
+            ):
+                cols = self._table_columns(con, table)
+                if "idx" in cols:
+                    cur = con.execute(f"DELETE FROM {table} WHERE idx >= ?", (cutoff,))
+                    if table == "steps":
+                        result["deleted_steps"] = max(0, int(cur.rowcount or 0))
+            # Prune parent_references blobs that reference removed steps by
+            # checking whether any payload byte mentions idx in decimal is not
+            # reliable; leaving lingering references is safer than corrupting.
+            row = con.execute("SELECT COUNT(*), COALESCE(MAX(idx), -1) FROM steps").fetchone()
+            result["remaining_steps"] = int(row[0] or 0)
+            result["max_idx"] = int(row[1] if row and row[1] is not None else -1)
+            row_user = con.execute(
+                "SELECT COALESCE(MAX(idx), -1) FROM steps WHERE step_type=?",
+                (STEP_USER_MESSAGE,),
+            ).fetchone()
+            last_user_idx = int(row_user[0] if row_user and row_user[0] is not None else -1)
+            result["last_user_idx"] = last_user_idx
+            self._rewrite_trajectory_blob(con, cutoff, last_user_idx)
+            try:
+                con.execute("DELETE FROM sqlite_sequence WHERE name='steps'")
+            except sqlite3.Error:
+                pass
+            con.commit()
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            result["ok"] = True
+        except sqlite3.Error as exc:
+            if con is not None:
+                try:
+                    con.rollback()
+                except sqlite3.Error:
+                    pass
+            result["error"] = str(exc)
+            return result
+        finally:
+            if con is not None:
+                con.close()
+        try:
+            result["remaining_steps"] = self._sync_summaries_after_revert(
+                conversation_id, cutoff, last_user_idx=int(result.get("last_user_idx", -1))
+            )
+        except Exception:
+            pass
+        return result
 
     def steps(self, conversation_id: str) -> List[Tuple[int, int, int, bytes]]:
         """(idx, step_type, status, payload) for one conversation."""

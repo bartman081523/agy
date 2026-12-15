@@ -153,18 +153,18 @@ auf dem PC laufende Konversation auf dem Tablet öffnen und dort fortsetzen.
 | GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`); Suche progressiv 7d → 90d → 365d → alle |
 | POST | `/api/session` | Leere Session anlegen; erste Prompt-Ausführung bindet die neue Konversation |
 | GET | `/api/session/<id>` | Eine Session |
-| PATCH | `/api/session/<id>` | Titel/Archiv (204; Antigravity bleibt append-only) |
+| PATCH | `/api/session/<id>` | Titel/Archiv/Unarchive (204); Titel wird in `conversation_summaries`, `conversations_fts` und `raw_summary` gespiegelt |
 | DELETE | `/api/session/<id>` | Nur lokal erzeugte Sessions |
 | GET | `/api/session/<id>/message` | Turns einer Session |
 | GET | `/api/session/<id>/message/<msg>` | Eine Nachricht |
-| POST | `/api/session/<id>/prompt` | Queue + Ausführung im Dienst: bestehende Konversation (`--conversation`) oder bindet neu erzeugte |
+| POST | `/api/session/<id>/prompt` | Queue + Ausführung im Dienst: bestehende Konversation (`--conversation`) oder bindet neu erzeugte; committet einen gestagten Revert vorher |
 | GET | `/api/session/<id>/inbox` | Wartende Queue-Einträge der Session |
 | POST | `/api/session/<id>/interrupt` | Bricht den aktiven Turn inkl. Prozessgruppe/Sub-Turns ab |
 | GET | `/api/session/<id>/diff` | `{data:[]}` — keine Snapshots pro Turn |
 | GET | `/api/session/<id>/permission` | `{data:[]}` |
-| POST | `/api/session/<id>/revert/stage` | Echo der `messageID`, keine Dateien |
-| POST | `/api/session/<id>/revert/commit` | 204 |
-| DELETE | `/api/session/<id>/revert` | 204 |
+| POST | `/api/session/<id>/revert/stage` | Prüft Message-Grenze; 404 `MessageNotFoundError`, 409 `SessionBusyError`; staged `{messageID, files:[]}` |
+| POST | `/api/session/<id>/revert/commit` | Löscht Schritte ab Grenze inklusive physisch, aktualisiert Summary/FTS/Trajectory und sendet `session.revert.committed` (`data.to=messageID`) |
+| DELETE | `/api/session/<id>/revert` | Redo: verwirft nur den gestagten Revert (204), löscht keine Schritte; 409 `SessionBusyError` bei laufender Session |
 | POST | `/api/session/<id>/view` | 204 |
 | POST | `/api/session/<id>/background` | 204 |
 | POST | `/api/session/<id>/model` | 204 |
@@ -200,7 +200,7 @@ auf dem PC laufende Konversation auf dem Tablet öffnen und dort fortsetzen.
 
 Leere Antworten sind hier **keine Platzhalter**, sondern die Wahrheit: der
 Connector führt zwar Prompts und Queue im Dienst aus und unterbricht per
-Prozessgruppe, erzeugt aber keine Revert-Snapshots und keine
+Prozessgruppe, erzeugt aber keine Datei-Revert-Snapshots und keine
 Permission-Rückfragen. Eine falsche Form wäre schlimmer als eine leere, weil
 die App jede Antwort gegen ihr Schema prüft.
 
@@ -229,7 +229,10 @@ bleibt.
 
 Folge-Prompts werden bei laufendem Turn in der Session-Inbox gequeued (`steer`
 rückt einen Eintrag nach vorn); `Stop` beendet die gesamte Prozessgruppe des
-Turns, auch über mehrere Sub-Turns hinweg.
+Turns, auch über mehrere Sub-Turns hinweg. Ist vor dem Prompt ein Revert
+gestaggt, committet der Dienst ihn vor der Admission (wie OpenCode
+`Session.prompt`) — der neue Turn setzt am Rücksprungpunkt fort statt am alten
+Ende anzuhängen.
 
 Der Erfolg wird **aus der Ausgabe** entschieden, nie aus dem Exit-Code: `agy`
 beendet sich bei einer Quota-Wand mal mit 0, mal mit 3, und meldet den Fehler
@@ -383,6 +386,51 @@ stichwortartige Query; leere Queries liefern die normale Session-Liste.
   tragen neben der ID auch semantische Anker (Art/Zeit/Ordinal), sodass
   hochscrollendes Nachladen nach Message-ID-Rebinding nicht abbricht.
 
+## Fork, Umbenennen und Revert schreiben in Antigravitys Index
+
+Antigravitys TUI liest Titel und Sichtbarkeit nicht aus
+`connector-meta.json`, sondern aus `conversation_summaries.db`:
+
+- **Fork (`POST /api/session/<id>/fork`)** legt die geklonte
+  Konversations-DB an **und** schreibt eine Zeile in
+  `conversation_summaries` sowie Header-/Chunk-Zeilen in `conversations_fts`
+  (Header `chunk_index=-1` trägt Titel, Workspace, Projekt, Step-Count und
+  frischen Zeitstempel). Ein Fork wird **nie** in `conversation_parents`
+  eingetragen — diese Tabelle blendet die TUI-Liste aus. Bei einem partiellen
+  Fork (`{"before": <messageID>}`) werden Schritte, FTS-Chunks jenseits der
+  Grenze und `raw_summary`-Metadaten beschnitten, sodass entfernter Text nicht
+  über die Suche wieder auftaucht; die Parent-Konversation bleibt unberührt.
+- **Umbenennen (`PATCH /api/session/<id>`)** spiegelt den Titel in
+  `conversation_summaries.title`, in die FTS-Headerzeile und in das
+  verschachtelte Titel-Submessage (`raw_summary` Feld 15) — Feld 1 bleibt der
+  Preview-/Quelltext und wird nicht überschrieben.
+- **Revert (`/revert/stage` → `/revert/commit`)** folgt OpenCodes Semantik:
+  `stage` validiert die Message-Grenze (`404 MessageNotFoundError` mit
+  `sessionID`/`messageID`, `409 SessionBusyError` bei laufender Session) und
+  persistiert die Grenze; `commit` löscht alle SQLite-Schritte ab der Grenze
+  inklusive (`idx >= cutoff`) samt `gen_metadata`, `executor_metadata`,
+  `parent_references`, `battle_mode_infos`, schreibt Step-Count/Last-User-Index
+  in `raw_summary`/`trajectory_metadata_blob`, entfernt überlappende
+  FTS-Chunks und sendet `session.revert.committed` mit `data.to=messageID`.
+  Die App schneidet das Transkript an dieser ID. `DELETE /revert` ist Redo:
+  es verwirft nur den gestagten Zustand, ohne Schritte zu löschen. Ohne
+  SQLite-DB (Fallback-Transkript) wird die Nachrichtenliste entsprechend
+  gekürzt.
+- **Persistente Client-IDs:** App-Prompts tragen client-generierte IDs. Der
+  Connector persistiert die Zuordnung `Message-ID → Step-Index` in
+  `connector-meta.json`, damit ein Revert-Boundary auch nach einem
+  Dienst-Neustart auflöst. Beim Rebind einer neuen App-Session auf die echte
+  Conversation-UUID wandern die Bindungen mit.
+- **Startup-Reconciliation:** Ältere Connector-Versionen aktualisierten nur
+  `connector-meta.json`. Beim Dienststart werden Legacy-Forks ohne Indexzeilen
+  nachgetragen, abweichende Titel synchronisiert und alte gestagte Reverts ohne
+  validierte Grenze verworfen, damit ein Prompt nie auf einem veralteten
+  Prä-Fix-Revert arbeitet.
+
+Die Regressionstests in `tests/test_connector.py`
+(`TestServiceOnlyForkRenameRevert`) fahren diese Pfade ausschließlich über die
+Service-HTTP-API mit realistischen Summary-/FTS-Schemata.
+
 ## Ein Rücksprung in agy-full erreicht die App
 
 Ein Rücksprung passiert in `agy-full`, also in einem **anderen Prozess**. Der
@@ -523,7 +571,10 @@ PYTHONPATH=. python3 -m unittest tests.test_connector -v
 
 Deckt Schema-Formen, OpenCode-SSE-Envelope, `/wait`/`/active`/`/interrupt`,
 `stream-json`-Antworten (`agent_response`), Protobuf-Extraktion, DB-Watcher
-(`session.revert.committed` und externe TUI-Turns), progressive Suche,
-kanonische Projekt-IDs, Cursor-Stabilität, eigenständige neue App-Sessions mit
-Konversations-Bindung und Fallback-Transkript, TUI-PTY-Bridge sowie HTTP- und
-LAN-Peer-Verträge inklusive Pairing und Fernfortsetzung ab.
+(`session.revert.committed` und externe TUI-Turns), Service-only-Fork-Sichtbarkeit
+(Summary + FTS, kein `conversation_parents`), Titel-Sync, echten physischen
+Revert inklusive Busy-409/MessageNotFound-404/Auto-Commit/Persistenz über
+Neustart und Fallback-Transkript, progressive Suche, kanonische Projekt-IDs,
+Cursor-Stabilität, eigenständige neue App-Sessions mit Konversations-Bindung
+und Fallback-Transkript, TUI-PTY-Bridge sowie HTTP- und LAN-Peer-Verträge
+inklusive Pairing und Fernfortsetzung ab.
