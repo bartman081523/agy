@@ -251,6 +251,13 @@ class Peer:
         prefix = f"{schema.SESSION_ID_PREFIX}{self.name}~"
         return session_id_value.startswith(prefix)
 
+    def unqualify(self, session_id_value: str) -> str:
+        """`ses_<peer>~<remote>` -> the owner's `ses_<remote>` session ID."""
+        raw = session_id_value.split("~", 1)[1] if "~" in session_id_value else session_id_value
+        if raw.startswith(schema.SESSION_ID_PREFIX):
+            return raw
+        return f"{schema.SESSION_ID_PREFIX}{raw}"
+
     # -- API --------------------------------------------------------------
     def _qualify_items(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -291,7 +298,7 @@ class Peer:
     def get_session(self, session_id_value: str) -> Optional[Dict[str, Any]]:
         if not self.owns(session_id_value):
             return None
-        local = session_id_value.split("~", 1)[1]
+        local = self.unqualify(session_id_value)
         payload = self._get(f"/api/session/{quote(local, safe='')}")
         if not payload or "data" not in payload:
             return None
@@ -303,7 +310,7 @@ class Peer:
                      limit: int = 200) -> Optional[List[Dict[str, Any]]]:
         if not self.owns(session_id_value):
             return None
-        local = session_id_value.split("~", 1)[1]
+        local = self.unqualify(session_id_value)
         payload = self._get(
             f"/api/session/{quote(local, safe='')}/message?limit={int(limit)}"
         )

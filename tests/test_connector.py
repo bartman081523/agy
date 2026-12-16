@@ -4703,6 +4703,99 @@ class TestPeerPairingAndRemoteContinuation(unittest.TestCase):
                 server_b.server_close()
 
 
+    def test_new_remote_app_session_is_proxied_with_ses_prefix(self):
+        """A session created in the App on a peer has no SQLite DB yet.
+
+        Forwarding must keep its `ses_` session id, otherwise the peer sees a
+        bare UUID, misses the local session map and answers 404 until the
+        first prompt has bound a conversation.
+        """
+        from agy_modules.connector import lan
+
+        with tempfile.TemporaryDirectory() as tmp_b, tempfile.TemporaryDirectory() as state_a, \
+                tempfile.TemporaryDirectory() as state_b:
+            fake_b = os.path.join(tmp_b, "fake-agy")
+            with open(fake_b, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "print(json.dumps({'event': 'result', 'result': "
+                    "{'status': 'SUCCESS', 'response': 'Remote ok'}}), flush=True)\n"
+                )
+            os.chmod(fake_b, 0o755)
+
+            server_b = serve(
+                port=0, password="pw-b", conv_dir=tmp_b,
+                state_dir=state_b, agy_command=[fake_b],
+            )
+            port_b = server_b.server_address[1]
+            url_b = f"http://127.0.0.1:{port_b}"
+            threading.Thread(target=server_b.serve_forever,
+                             kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+            store_a = lan.PeerStore(path=os.path.join(state_a, "peers.json"))
+            store_a.add(url_b, "tablet", "pw-b")
+            server_a = serve(
+                port=0, password="pw-a", conv_dir=os.path.join(tmp_b, "a-conv"),
+                state_dir=state_a,
+            )
+            port_a = server_a.server_address[1]
+            threading.Thread(target=server_a.serve_forever,
+                             kwargs={"poll_interval": 0.05}, daemon=True).start()
+            time.sleep(0.1)
+
+            def req(port, path, method="GET", body=None, auth=None):
+                data = None if body is None else json.dumps(body).encode()
+                r = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                           method=method, data=data)
+                if auth is not None:
+                    r.add_header("Authorization", "Basic " +
+                                 b64encode(("opencode:" + auth).encode()).decode())
+                if data is not None:
+                    r.add_header("Content-Type", "application/json")
+                try:
+                    with urllib.request.urlopen(r, timeout=8) as resp:
+                        raw = resp.read().decode()
+                        return resp.status, (json.loads(raw) if raw else None)
+                except urllib.error.HTTPError as exc:
+                    raw = exc.read().decode()
+                    return exc.code, (json.loads(raw) if raw else None)
+
+            try:
+                st_create, created = req(port_b, "/api/session", method="POST",
+                                        body={"title": "Remote App Session"},
+                                        auth="pw-b")
+                self.assertEqual(st_create, 200, created)
+                local_sid = created["data"]["id"]
+                self.assertTrue(local_sid.startswith("ses_"), local_sid)
+                remote_sid = f"ses_tablet~{local_sid[len('ses_'):]}"
+
+                st_get, got = req(port_a, f"/api/session/{remote_sid}", auth="pw-a")
+                self.assertEqual(st_get, 200, got)
+                self.assertEqual(got["data"]["id"], remote_sid)
+
+                st_msgs, msgs = req(port_a, f"/api/session/{remote_sid}/message?order=desc&limit=10",
+                                    auth="pw-a")
+                self.assertEqual(st_msgs, 200, msgs)
+
+                st_prompt, _ = req(port_a, f"/api/session/{remote_sid}/prompt",
+                                   method="POST", body={"id": "msg_remote_new", "text": "Hallo Remote"},
+                                   auth="pw-a")
+                self.assertEqual(st_prompt, 200)
+                st_wait, _ = req(port_a, f"/api/experimental/session/{remote_sid}/wait",
+                                 method="POST", body={}, auth="pw-a")
+                self.assertEqual(st_wait, 204)
+                st_msgs2, msgs2 = req(port_a, f"/api/session/{remote_sid}/message?order=asc&limit=20",
+                                      auth="pw-a")
+                self.assertEqual(st_msgs2, 200, msgs2)
+                self.assertIn("Remote ok", json.dumps(msgs2["data"], ensure_ascii=False))
+            finally:
+                server_a.shutdown()
+                server_a.server_close()
+                server_b.shutdown()
+                server_b.server_close()
+
+
 class TestServiceOnlyForkRenameRevert(unittest.TestCase):
     """Strict regressions for fork visibility, rename sync and real revert rewind.
 

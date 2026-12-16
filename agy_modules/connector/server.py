@@ -2429,7 +2429,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         body = self._read_raw_body()
         if body is None:
             return True
-        local_id = sid.split("~", 1)[1]
+        local_id = peer.unqualify(sid)
         prefix = "/api/experimental/session" if match.group(1) == "api/experimental" else "/api/session"
         rest = match.group(3) or ""
         remote_path = f"{prefix}/{quote(local_id, safe='')}{rest}"
