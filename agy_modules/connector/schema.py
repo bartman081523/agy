@@ -158,8 +158,15 @@ def encode_session_cursor(
     direction: str,
     *,
     offset: Optional[int] = None,
+    search: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    search_stage: Optional[int] = None,
 ) -> str:
-    """Encode an opaque session-list page cursor compatible with OpenCode `ListCursor`."""
+    """Encode an opaque session-list page cursor compatible with OpenCode `ListCursor`.
+
+    Search queries and filters are carried so an App `After(cursor)` request
+    (which sends only `cursor` + `limit`) paginates the same result set.
+    """
     payload: Dict[str, Any] = {
         "anchor": {
             "id": session_id,
@@ -170,6 +177,12 @@ def encode_session_cursor(
     }
     if offset is not None:
         payload["offset"] = int(offset)
+    if search:
+        payload["search"] = str(search)
+    if isinstance(filters, dict) and filters:
+        payload["filters"] = filters
+    if search_stage is not None:
+        payload["search_stage"] = int(search_stage)
     encoded = json.dumps(payload, separators=(",", ":"))
     return base64.urlsafe_b64encode(encoded.encode("utf-8")).decode("ascii").rstrip("=")
 
@@ -207,13 +220,23 @@ def decode_session_cursor(value: str) -> Optional[Dict[str, Any]]:
         parsed_time = int(anchor_time)
     offset = data.get("offset")
     parsed_offset = int(offset) if isinstance(offset, (int, float)) else None
-    return {
+    out: Dict[str, Any] = {
         "id": anchor_id,
         "time": parsed_time,
         "direction": direction,
         "order": order,
         "offset": parsed_offset,
     }
+    search = data.get("search")
+    if isinstance(search, str) and search:
+        out["search"] = search
+    filters = data.get("filters")
+    if isinstance(filters, dict):
+        out["filters"] = filters
+    stage = data.get("search_stage")
+    if isinstance(stage, (int, float)):
+        out["search_stage"] = int(stage)
+    return out
 
 
 def tokens() -> Dict[str, Any]:

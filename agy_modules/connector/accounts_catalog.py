@@ -39,6 +39,33 @@ DEFAULT_GOOGLE_MODELS: List[Tuple[str, str]] = [
 
 _EXCLUDED_MODEL_SUBSTRINGS = ("embedding", "-decision", "text-embedding")
 
+_GOOGLE_REASONING_LEVELS = ("medium", "high", "xhigh", "low")
+
+
+def normalize_model_id(model_id: Optional[str], provider_id: Optional[str] = "google") -> str:
+    """Map stale/display model labels to canonical provider model IDs."""
+    raw = str(model_id or "").strip()
+    if not raw or raw == "antigravity":
+        return raw
+    prov = str(provider_id or "google").strip().lower() or "google"
+    if prov not in ("google", ""):
+        return raw
+    low = raw.lower()
+    # Older settings files stored human labels (sometimes for an old model
+    # generation). Normalize them to the current canonical Gemini 4 IDs.
+    m = re.match(
+        r"^gemini\s+(?:3\.8\s+flash|4\s+hydrogen)(?:\s*\((medium|high|xhigh|low)\)|\s+(medium|high|xhigh|low))?$",
+        low,
+    )
+    if m:
+        level = (m.group(1) or m.group(2) or "medium").strip()
+        return f"gemini-4-hydrogen-{level}"
+    m2 = re.match(r"^gemini-3\.8-flash(?:-(medium|high|xhigh|low))?$", low)
+    if m2:
+        level = (m2.group(1) or "medium")
+        return f"gemini-4-hydrogen-{level}"
+    return raw
+
 
 def _is_opencode_go_slot(slot: Dict[str, Any]) -> bool:
     name = str(slot.get("name") or "").lower()
@@ -167,25 +194,48 @@ class AccountsCatalog:
         self._google_cache: Optional[Tuple[float, List[Tuple[str, str]]]] = None
         self._go_cache: Optional[Tuple[float, List[Tuple[str, str]]]] = None
         self._probe_started = False
+        self._accounts_cache: Optional[Tuple[str, int, int, List[Dict[str, Any]]]] = None
+        self._quota_cache: Optional[Tuple[str, int, int, Optional[str], Dict[str, Dict[str, Any]]]] = None
+        self._settings_cache: Optional[Tuple[str, int, int, str]] = None
+
+    @staticmethod
+    def _file_stamp(path: str) -> Optional[Tuple[int, int]]:
+        try:
+            st = os.stat(path)
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
 
     def _load_accounts_raw(self) -> List[Dict[str, Any]]:
         for candidate in (self.accounts_path,):
             if not candidate or not os.path.exists(candidate):
                 continue
+            stamp = self._file_stamp(candidate)
+            if stamp is not None:
+                with self._lock:
+                    cached = self._accounts_cache
+                    if cached is not None and cached[0] == candidate and cached[1:3] == stamp:
+                        return cached[3]
             try:
                 with open(candidate, "r", encoding="utf-8") as fh:
                     raw = json.load(fh)
                 if isinstance(raw, list):
-                    return [x for x in raw if isinstance(x, dict)]
-                if isinstance(raw, dict):
+                    result = [x for x in raw if isinstance(x, dict)]
+                elif isinstance(raw, dict):
                     accts = raw.get("accounts")
                     if isinstance(accts, list):
-                        return [x for x in accts if isinstance(x, dict)]
-                    out = []
-                    for k, v in raw.items():
-                        if k != "_active" and isinstance(v, dict) and v.get("name"):
-                            out.append(v)
-                    return out
+                        result = [x for x in accts if isinstance(x, dict)]
+                    else:
+                        result = []
+                        for k, v in raw.items():
+                            if k != "_active" and isinstance(v, dict) and v.get("name"):
+                                result.append(v)
+                else:
+                    result = []
+                if stamp is not None:
+                    with self._lock:
+                        self._accounts_cache = (candidate, stamp[0], stamp[1], result)
+                return result
             except Exception:
                 return []
         return []
@@ -195,6 +245,12 @@ class AccountsCatalog:
         path = self.quotas_path
         if not path or not os.path.exists(path):
             return None, {}
+        stamp = self._file_stamp(path)
+        if stamp is not None:
+            with self._lock:
+                cached = self._quota_cache
+                if cached is not None and cached[0] == path and cached[1:3] == stamp:
+                    return cached[3], cached[4]
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 raw = json.load(fh)
@@ -214,6 +270,9 @@ class AccountsCatalog:
             by_name[name] = v
             if active_idx is not None and (str(v.get("index")) == str(active_idx) or k == str(active_idx)):
                 active_name = name
+        if stamp is not None:
+            with self._lock:
+                self._quota_cache = (path, stamp[0], stamp[1], active_name, by_name)
         return active_name, by_name
 
     def _auto_quota_badge(
@@ -261,13 +320,25 @@ class AccountsCatalog:
 
     def _default_google_model(self) -> str:
         if self.settings_path and os.path.exists(self.settings_path):
+            stamp = self._file_stamp(self.settings_path)
+            if stamp is not None:
+                with self._lock:
+                    cached = self._settings_cache
+                    if cached is not None and cached[0] == self.settings_path and cached[1:3] == stamp:
+                        return cached[3]
             try:
                 with open(self.settings_path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
                 if isinstance(data, dict):
                     m = str(data.get("model") or "").strip()
                     if m and m != "antigravity":
-                        return m
+                        result = normalize_model_id(m, "google")
+                        if stamp is not None:
+                            with self._lock:
+                                self._settings_cache = (
+                                    self.settings_path, stamp[0], stamp[1], result
+                                )
+                        return result
             except Exception:
                 pass
         return DEFAULT_GOOGLE_MODELS[0][0]
@@ -327,7 +398,8 @@ class AccountsCatalog:
         if not cached:
             self._maybe_warm_google_cache()
         for mid, label in cached:
-            seen[mid] = label
+            norm = normalize_model_id(mid, "google")
+            seen[norm] = label
         default_m = self._default_google_model()
         if default_m and default_m not in seen:
             seen[default_m] = _format_model_name(default_m)
@@ -467,6 +539,7 @@ class AccountsCatalog:
                     slot_model = default_google
                 elif not slot_model:
                     slot_model = default_google
+                slot_model = normalize_model_id(slot_model, prov)
                 agents.append(schema.agent_info(
                     agent_id=display_id,
                     name=display_id,
@@ -531,45 +604,37 @@ class AccountsCatalog:
         base_env: Optional[Dict[str, str]] = None,
         settings_dir: Optional[str] = None,
     ) -> Tuple[List[str], Dict[str, str]]:
-        """Compute `(extra_cli_flags, env_dict)` for running `agy --print` with chosen account/model."""
+        """Compute `(extra_cli_flags, env_dict)` for running `agy --print` with chosen account/model.
+
+        Selection is owned entirely by the catalog: explicit account -> exact
+        slot; provider `opencode-go` -> Go slot; otherwise `auto` picks the
+        active or best eligible Google slot using the catalog's quota map.
+        """
         env = dict(base_env if base_env is not None else os.environ)
         accounts = self._load_accounts_raw()
+        active_name, quota_map = self._load_quota_map()
+        now_ts = time.time()
+        prov = str(provider_id or "google").strip().lower() or "google"
+        canon_agent = canonical_agent_id(agent_id)
         selected_slot: Optional[Dict[str, Any]] = None
 
-        canon_agent = canonical_agent_id(agent_id)
         if canon_agent and canon_agent not in ("auto", "antigravity"):
             for slot in accounts:
                 if str(slot.get("name") or "").strip() == canon_agent:
                     selected_slot = slot
                     break
-        if selected_slot is None and provider_id == "opencode-go":
+        if selected_slot is None and prov == "opencode-go":
             for slot in accounts:
                 if _is_opencode_go_slot(slot):
                     selected_slot = slot
                     break
-        if selected_slot is None and accounts:
-            # Prefer QuotaGuard's smart best Google account selection if available.
-            try:
-                from agy_modules.infrastruktur.quota_guard import AccountProfile, MultiAccountManager
-                mgr = MultiAccountManager(config_path=self.accounts_path)
-                best = mgr.select_best_account(exclude_indices=set())
-                if best is not None:
-                    cmd_flags, out_env = best.apply_to_environment_and_cmd([], env)
-                    return self._apply_explicit_model(
-                        cmd_flags, out_env, model_id, provider_id,
-                        is_go=_is_opencode_go_slot(best.to_dict()),
-                        settings_dir=settings_dir,
-                    )
-            except Exception:
-                for slot in accounts:
-                    if not _is_opencode_go_slot(slot):
-                        selected_slot = slot
-                        break
-                if selected_slot is None:
-                    selected_slot = accounts[0]
+        if selected_slot is None and canon_agent in ("", "auto", "antigravity"):
+            selected_slot = self._select_auto_slot(accounts, active_name, quota_map, now_ts, prov)
+        elif selected_slot is None and accounts and not canon_agent:
+            selected_slot = self._select_auto_slot(accounts, active_name, quota_map, now_ts, prov)
 
         cmd_flags: List[str] = []
-        is_go = provider_id == "opencode-go"
+        is_go = prov == "opencode-go"
         if selected_slot is not None:
             is_go = is_go or _is_opencode_go_slot(selected_slot)
             try:
@@ -584,8 +649,61 @@ class AccountsCatalog:
                     cmd_flags.extend(str(x) for x in prefix)
 
         return self._apply_explicit_model(
-            cmd_flags, env, model_id, provider_id, is_go=is_go, settings_dir=settings_dir
+            cmd_flags, env, normalize_model_id(model_id, prov if prov != "opencode-go" else "opencode-go"),
+            prov, is_go=is_go, settings_dir=settings_dir,
         )
+
+    @staticmethod
+    def _slot_eligible(slot: Dict[str, Any], now_ts: float) -> bool:
+        rt = slot.get("rt_quota") if isinstance(slot.get("rt_quota"), dict) else {}
+        if not bool(rt.get("is_licensed", False)):
+            return False
+        try:
+            if float(slot.get("exhausted_until") or 0.0) > now_ts:
+                return False
+        except (TypeError, ValueError):
+            pass
+        return True
+
+    def _select_auto_slot(
+        self,
+        accounts: List[Dict[str, Any]],
+        active_name: Optional[str],
+        quota_map: Dict[str, Dict[str, Any]],
+        now_ts: float,
+        provider_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        if provider_id == "opencode-go":
+            for slot in accounts:
+                if _is_opencode_go_slot(slot):
+                    return slot
+            return None
+        eligible: List[Tuple[float, Dict[str, Any]]] = []
+        for slot in accounts:
+            if _is_opencode_go_slot(slot):
+                continue
+            name = str(slot.get("name") or "").strip()
+            q_entry = quota_map.get(name, slot)
+            if not self._slot_eligible(q_entry, now_ts):
+                continue
+            if name and active_name and name == active_name:
+                return slot
+            rt = q_entry.get("rt_quota") if isinstance(q_entry.get("rt_quota"), dict) else {}
+            buckets = [b for b in (rt.get("buckets") or []) if isinstance(b, dict)]
+            five_h = next((
+                float(b["pct"]) for b in buckets
+                if str(b.get("window") or "").lower() == "5h"
+                and isinstance(b.get("pct"), (int, float))
+            ), float(rt.get("pct") or 0.0))
+            eligible.append((five_h, slot))
+        if eligible:
+            eligible.sort(key=lambda pair: pair[0], reverse=True)
+            return eligible[0][1]
+        # No quota telemetry: keep previous deterministic first Google slot.
+        for slot in accounts:
+            if not _is_opencode_go_slot(slot):
+                return slot
+        return accounts[0] if accounts else None
 
     def _apply_explicit_model(
         self,
@@ -596,7 +714,8 @@ class AccountsCatalog:
         is_go: bool,
         settings_dir: Optional[str] = None,
     ) -> Tuple[List[str], Dict[str, str]]:
-        chosen = (model_id or "").strip()
+        chosen = normalize_model_id((model_id or "").strip(),
+                                    "google" if not is_go else provider_id)
         if not chosen or chosen == "antigravity":
             return cmd_flags, env
 

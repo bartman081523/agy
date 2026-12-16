@@ -640,7 +640,21 @@ def set_keyring_oauth_data(payload: Dict[str, Any]) -> bool:
     """
     import subprocess
     attrs = ["service", "gemini", "username", "antigravity"]
+    lock_handle = None
     try:
+        # Serialize writers: several guard sessions can start/rotate at the same
+        # time; interleaved clear+store cycles would recreate duplicate items.
+        import fcntl
+        lock_path = os.environ.get("AGY_KEYRING_LOCK_FILE") or os.path.join(
+            os.path.expanduser("~"), ".gemini", "antigravity-cli", ".keyring.lock"
+        )
+        try:
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            lock_handle = open(lock_path, "a+", encoding="utf-8")
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            lock_handle = None
+
         previous = get_keyring_oauth_data()
         try:
             subprocess.run(
@@ -680,6 +694,17 @@ def set_keyring_oauth_data(payload: Dict[str, Any]) -> bool:
         return proc.returncode == 0
     except Exception:
         return False
+    finally:
+        if lock_handle is not None:
+            try:
+                import fcntl
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                lock_handle.close()
+            except Exception:
+                pass
 
 
 def refresh_google_oauth_token(refresh_token: str) -> Optional[Dict[str, Any]]:

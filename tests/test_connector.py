@@ -3137,6 +3137,113 @@ class TestAccountsCatalogAndModelSelection(unittest.TestCase):
         self.assertEqual(calls[1]["home"], os.path.join(self.tmp.name, "bob"))
 
 
+class TestAutoAccountSelectionAndModelNormalization(unittest.TestCase):
+    """Auto execution routing skips ineligible slots and normalizes model labels."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.accounts = os.path.join(self.tmp.name, "accounts.json")
+        self.quotas = os.path.join(self.tmp.name, "account_quotas.json")
+        self.settings = os.path.join(self.tmp.name, "settings.json")
+        with open(self.accounts, "w", encoding="utf-8") as fh:
+            json.dump({"accounts": [
+                {"index": 0, "name": "verify@example.com", "provider": "google",
+                 "env": {"TEST_ACCOUNT": "verify"}},
+                {"index": 1, "name": "active@example.com", "provider": "google",
+                 "env": {"TEST_ACCOUNT": "active"}},
+                {"index": 2, "name": "limited@example.com", "provider": "google",
+                 "env": {"TEST_ACCOUNT": "limited"}},
+                {"index": 3, "name": "nolicense@example.com", "provider": "google",
+                 "env": {"TEST_ACCOUNT": "nolicense"}},
+                {"index": 4, "name": "opencode-go", "provider": "custom",
+                 "model": "deepseek-v4.1-flash", "base_url": "http://127.0.0.1:8849",
+                 "env": {"TEST_ACCOUNT": "go"}},
+            ]}, fh)
+        with open(self.quotas, "w", encoding="utf-8") as fh:
+            json.dump({
+                "_active": 0,  # unlicensed active slot must be skipped for auto
+                "0": {"index": 0, "name": "verify@example.com", "provider": "google",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": False, "error": "subscription_required",
+                                   "details": "VALIDATION_REQUIRED", "buckets": []}},
+                "1": {"index": 1, "name": "active@example.com", "provider": "google",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": True, "pct": 81.0,
+                                   "buckets": [{"window": "5h", "pct": 81.0},
+                                               {"window": "weekly", "pct": 69.0}]}},
+                "2": {"index": 2, "name": "limited@example.com", "provider": "google",
+                      "exhausted_until": time.time() + 3600.0,
+                      "rt_quota": {"is_licensed": True, "pct": 0.7,
+                                   "buckets": [{"window": "5h", "pct": 0.7}]}},
+                "3": {"index": 3, "name": "nolicense@example.com", "provider": "google",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": False, "error": "subscription_required",
+                                   "details": "SUBSCRIPTION_REQUIRED", "buckets": []}},
+                "4": {"index": 4, "name": "opencode-go", "provider": "custom",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": True, "pct": 77.0,
+                                   "buckets": [{"window": "rolling", "pct": 87.0},
+                                               {"window": "weekly", "pct": 87.0},
+                                               {"window": "monthly", "pct": 77.0}]}},
+            }, fh)
+        with open(self.settings, "w", encoding="utf-8") as fh:
+            json.dump({"model": "Gemini 3.8 Flash (Medium)"}, fh)
+        self.catalog = accounts_catalog.AccountsCatalog(
+            accounts_path=self.accounts,
+            quotas_path=self.quotas,
+            settings_path=self.settings,
+            enable_live_probes=False,
+        )
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_auto_skips_ineligible_slot_and_normalizes_stale_model_label(self):
+        flags, env = self.catalog.resolve_execution(
+            agent_id="auto (no license)",
+            model_id="Gemini 3.8 Flash (Medium)",
+            provider_id="google",
+            base_env={},
+        )
+        self.assertEqual(env.get("TEST_ACCOUNT"), "active",
+                         f"auto picked an ineligible account: {env}")
+        model_arg = flags[flags.index("--model") + 1] if "--model" in flags else None
+        self.assertEqual(model_arg, "gemini-4-hydrogen-medium")
+        self.assertEqual(env.get("AGY_MODEL"), "gemini-4-hydrogen-medium")
+        _, default_model, _ = self.catalog.default_selection()
+        self.assertEqual(default_model, "gemini-4-hydrogen-medium")
+        model_ids = [m["id"] for m in self.catalog.list_models()]
+        self.assertNotIn("Gemini 3.8 Flash (Medium)", model_ids)
+        self.assertIn("gemini-4-hydrogen-medium", model_ids)
+
+    def test_explicit_account_and_go_provider_are_honored(self):
+        flags, env = self.catalog.resolve_execution(
+            agent_id="limited@example.com (5h 1% · limit)",
+            model_id="gemini-4-hydrogen-high",
+            provider_id="google",
+            base_env={},
+        )
+        self.assertEqual(env.get("TEST_ACCOUNT"), "limited")
+        self.assertEqual(flags[flags.index("--model") + 1], "gemini-4-hydrogen-high")
+
+        flags_go, env_go = self.catalog.resolve_execution(
+            agent_id="opencode-go (5h 87% · W 87% · M 77%)",
+            model_id="kimi-k3",
+            provider_id="opencode-go",
+            base_env={},
+        )
+        self.assertEqual(env_go.get("TEST_ACCOUNT"), "go")
+        self.assertIn("--settings", flags_go)
+        self.assertEqual(flags_go[flags_go.index("--model") + 1], "kimi-k3")
+
+        flags_auto_go, env_auto_go = self.catalog.resolve_execution(
+            agent_id="auto", model_id="kimi-k3", provider_id="opencode-go",
+            base_env={},
+        )
+        self.assertEqual(env_auto_go.get("TEST_ACCOUNT"), "go")
+        self.assertIn("--settings", flags_auto_go)
+
+
 class TestSessionInboxQueueCancelAndSteer(unittest.TestCase):
     """Queueing (`delivery=queue`), cancel (`DELETE`), and Send-Now (`PATCH delivery=steer`)."""
 
@@ -4662,7 +4769,7 @@ class TestServiceOnlyForkRenameRevert(unittest.TestCase):
 
     # -- helpers ---------------------------------------------------------
 
-    def _write_fake_agy(self, created_cid=None, no_db=False):
+    def _write_fake_agy(self, created_cid=None, no_db=False, reported_cid=None):
         script = f"""#!/usr/bin/env python3
 import json, os, sqlite3, sys, uuid
 
@@ -4670,6 +4777,7 @@ CONV_DIR = {self.conv_dir!r}
 SUMMARIES = {self.summaries!r}
 WORKSPACE = {self.ws_dir!r}
 CREATED_CID = {created_cid!r}
+REPORTED_CID = {reported_cid!r}
 NO_DB = {bool(no_db)!r}
 
 def varint(v):
@@ -4794,9 +4902,9 @@ if os.path.exists(SUMMARIES):
     s.commit()
     s.close()
 
-print(json.dumps({{"event": "init", "init": {{"conversation_id": conv}}}}), flush=True)
+print(json.dumps({{"event": "init", "init": {{"conversation_id": REPORTED_CID or conv}}}}), flush=True)
 print(json.dumps({{"event": "result", "result": {{
-    "status": "SUCCESS", "response": reply, "conversation_id": conv,
+    "status": "SUCCESS", "response": reply, "conversation_id": REPORTED_CID or conv,
 }}}}), flush=True)
 """
         with open(self.fake, "w", encoding="utf-8") as handle:
@@ -5288,6 +5396,342 @@ print(json.dumps({{"event": "result", "result": {{
         self.assertEqual(st, 204)
         self.assertEqual(self._step_indexes(created_cid), [])
         self.assertEqual(self._texts(self._messages(sid)), [])
+
+    def test_client_minted_session_id_create_prompt_and_messages_without_tui(self):
+        """Android mints its own non-UUID `ses_<time><random>` IDs on POST /api/session."""
+        created_cid = "d4444444-5555-4666-8777-888888888888"
+        self._write_fake_agy(created_cid=created_cid)
+        self._start_server()
+        client_sid = "ses_d875222f5ffe68aTzbR5i0i1x1"
+
+        st, created = self._req(
+            "/api/session", method="POST",
+            body={"id": client_sid, "location": {"directory": self.ws_dir}},
+        )
+        self.assertEqual(st, 200, created)
+        self.assertEqual(created["data"]["id"], client_sid)
+        # Retrying the create with the same client-made ID is idempotent.
+        st, again = self._req(
+            "/api/session", method="POST",
+            body={"id": client_sid, "location": {"directory": self.ws_dir}},
+        )
+        self.assertEqual(st, 200, again)
+        self.assertEqual(again["data"]["id"], client_sid)
+
+        st, bad = self._req(
+            "/api/session", method="POST",
+            body={"id": "../escape", "location": {"directory": self.ws_dir}},
+        )
+        self.assertEqual(st, 400, bad)
+
+        st, queued = self._req(
+            f"/api/session/{client_sid}/prompt", method="POST",
+            body={"id": "msg_client_minted_1", "text": "Erste App-Frage"},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(client_sid)
+        msgs = self._messages(client_sid)
+        self.assertEqual(self._texts(msgs),
+                         ["Erste App-Frage", "Antwort auf: Erste App-Frage"])
+        self.assertEqual(msgs[0]["id"], "msg_client_minted_1")
+
+        st, fetched = self._req(f"/api/session/{client_sid}")
+        self.assertEqual(st, 200, fetched)
+        self.assertEqual(fetched["data"]["id"], client_sid)
+        st, page = self._req(
+            "/api/session?parentID=null&archived=false&order=desc&limit=50"
+        )
+        self.assertEqual(st, 200)
+        self.assertIn(client_sid, [s["id"] for s in page["data"]])
+
+        st, _ = self._req(
+            f"/api/session/{client_sid}/prompt", method="POST",
+            body={"id": "msg_client_minted_2", "text": "Zweite App-Frage"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(client_sid)
+        self.assertEqual(
+            self._texts(self._messages(client_sid)),
+            ["Erste App-Frage", "Antwort auf: Erste App-Frage",
+             "Zweite App-Frage", "Antwort auf: Zweite App-Frage"],
+        )
+        entry = self._server.connector_state.meta_store.get_session(client_sid)
+        self.assertEqual(entry.get("bound_conversation_id"), created_cid)
+
+    def test_client_minted_session_id_without_db_keeps_fallback_transcript(self):
+        self._write_fake_agy(no_db=True)
+        self._start_server()
+        client_sid = "ses_d875222f5ffe68aTzbR5i0i1x2"
+        st, created = self._req(
+            "/api/session", method="POST",
+            body={"id": client_sid, "location": {"directory": self.ws_dir}},
+        )
+        self.assertEqual(st, 200, created)
+        st, _ = self._req(
+            f"/api/session/{client_sid}/prompt", method="POST",
+            body={"id": "msg_client_minted_fb", "text": "Hallo"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(client_sid)
+        self.assertEqual(self._texts(self._messages(client_sid)),
+                         ["Hallo", "Fallback Hallo"])
+
+    # -- service-only legacy revert restart / content search -----------
+
+    def test_restart_keeps_valid_legacy_staged_revert_and_prompt_rewinds_fork(self):
+        self._write_fake_agy()
+        self._start_server()
+        st, forked = self._req(
+            f"/api/session/ses_{self.cid}/fork", method="POST", body={}
+        )
+        self.assertEqual(st, 200, forked)
+        fork = forked["data"]
+        fork_sid = fork["id"]
+        fork_cid = fork_sid[4:]
+        msgs = self._messages(fork_sid)
+        second_user = next(
+            m for m in msgs if m.get("type") == "user" and m.get("text") == "Zweite Frage"
+        )
+        boundary_id = second_user["id"]
+        self._stop_server()
+
+        # Simulate a pre-fix connector restart: staged revert persisted without
+        # a validated `revert_boundary` entry.
+        meta_path = os.path.join(self.state_dir.name, "connector-meta.json")
+        with open(meta_path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+        entry = raw["sessions"].setdefault(fork_cid, {})
+        entry["revert"] = {"files": [], "messageID": boundary_id}
+        entry.pop("revert_boundary", None)
+        with open(meta_path, "w", encoding="utf-8") as handle:
+            json.dump(raw, handle)
+
+        self._start_server()
+        st, info = self._req(f"/api/session/{fork_sid}")
+        self.assertEqual(st, 200, info)
+        self.assertEqual(
+            (info["data"].get("revert") or {}).get("messageID"),
+            boundary_id,
+            "valid legacy staged revert was dropped on service restart",
+        )
+
+        # Sending the next prompt must first persist the rewind in the fork DB
+        # (service-only, no TUI), then continue from the cut point.
+        st, _ = self._req(
+            f"/api/session/{fork_sid}/prompt", method="POST",
+            body={"id": "msg_fork_continue", "text": "Fortsetzung"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(fork_sid)
+        texts = self._texts(self._messages(fork_sid))
+        self.assertEqual(
+            texts,
+            ["Erste Frage", "Erste Antwort", "Fortsetzung", "Antwort auf: Fortsetzung"],
+        )
+        self.assertEqual(self._step_indexes(fork_cid), [0, 1, 2, 3])
+        self.assertEqual(self._step_indexes(self.cid), [0, 1, 2, 3],
+                         "parent DB must stay untouched by fork revert")
+        _, info2 = self._req(f"/api/session/{fork_sid}")
+        self.assertNotIn("revert", info2["data"])
+        fork_chunks = " ".join(
+            f"{r['user_body'] or ''} {r['agent_body'] or ''}"
+            for r in self._fts_rows(fork_cid) if int(r["chunk_index"]) >= 0
+        )
+        self.assertNotIn("Zweite Frage", fork_chunks)
+
+    def test_revert_clear_is_reflected_immediately_in_session_lookup(self):
+        """Overrides are derived from connector-meta.json on every read (no stale cache)."""
+        self._write_fake_agy()
+        self._start_server()
+        msgs = self._messages(f"ses_{self.cid}")
+        second_user = next(
+            m for m in msgs if m.get("type") == "user" and m.get("text") == "Zweite Frage"
+        )
+        st, _ = self._req(
+            f"/api/session/ses_{self.cid}/revert/stage", method="POST",
+            body={"messageID": second_user["id"]},
+        )
+        self.assertEqual(st, 200)
+        _, staged_info = self._req(f"/api/session/ses_{self.cid}")
+        self.assertIn("revert", staged_info["data"])
+        st, _ = self._req(f"/api/session/ses_{self.cid}/revert", method="DELETE")
+        self.assertEqual(st, 204)
+        _, cleared = self._req(f"/api/session/ses_{self.cid}")
+        self.assertNotIn("revert", cleared["data"],
+                         "cleared revert stayed visible through stale in-memory session copy")
+
+    def _add_fts_session(self, cid, title, modified_iso, *, user_body="", agent_body="",
+                         chunks=None, workspace=None, project="proj-1", parent_id=""):
+        ws = workspace or self.ws_dir
+        con = sqlite3.connect(self.summaries)
+        con.execute(
+            "INSERT OR REPLACE INTO conversation_summaries "
+            "(conversation_id, title, preview, step_count, last_modified_time, "
+            " workspace_uris, project_id, parent_conversation_id) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (cid, title, "", 2, modified_iso, json.dumps([f"file://{ws}"]),
+             project, parent_id),
+        )
+        con.execute("DELETE FROM conversations_fts WHERE conversation_id=?", (cid,))
+        header_ns = 1_700_000_000_000_000_000
+        con.execute(
+            "INSERT INTO conversations_fts (conversation_id, chunk_index, chunk_first_step, "
+            "chunk_last_step, last_modified_time, step_count, last_step_created_at, archived, "
+            "user_step_byte_offsets, agent_step_byte_offsets, title, workspace, project, "
+            "user_body, agent_body) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (cid, -1, 0, 0, header_ns, 2, header_ns, 0, b"", b"", title,
+             os.path.basename(ws.rstrip("/")), project, "", ""),
+        )
+        if chunks is None:
+            chunks = [(0, 0, 1, user_body, agent_body)]
+        for chunk_idx, first, last, ubody, abody in chunks:
+            con.execute(
+                "INSERT INTO conversations_fts (conversation_id, chunk_index, chunk_first_step, "
+                "chunk_last_step, last_modified_time, step_count, last_step_created_at, archived, "
+                "user_step_byte_offsets, agent_step_byte_offsets, title, workspace, project, "
+                "user_body, agent_body) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (cid, chunk_idx, first, last, 0, 0, 0, 0, b"", b"", "", "", "", ubody, abody),
+            )
+        con.commit()
+        con.close()
+
+    def test_content_search_progressive_fts_without_scanning_turns(self):
+        old_cid = "d1111111-2222-4333-8444-555555555555"
+        self._add_fts_session(
+            old_cid, "Altes Projekt", "2026-11-01 10:00:00+00:00",
+            chunks=[
+                (0, 0, 1, "Frage mit Photonenquelle im Text", "Antwort"),
+                (1, 2, 3, "Weiterer Verlauf", "Die Kernaussage steht im Agententext"),
+            ],
+        )
+        # Ensure summaries-derived titles are deterministic and isolated.
+        self._write_fake_agy()
+        self._start_server()
+        source = self._server.connector_state.source
+        source._search_now_ms = 1_797_210_000_000  # 2026-12-13T10:00Z
+        scanned = []
+        original_turns = source.turns
+
+        def counted_turns(cid, include_tools=False):
+            scanned.append(cid)
+            return original_turns(cid, include_tools=include_tools)
+
+        source.turns = counted_turns
+        try:
+            # Stage 0 = 7-day window: old conversation excluded.
+            st, first = self._req("/api/session?search=Photonenquelle+Kernaussage&limit=10")
+            self.assertEqual(st, 200, first)
+            self.assertEqual(first["data"], [])
+            # Stage 1 = 90-day window: multi-token match across FTS chunks appears.
+            st, second = self._req("/api/session?search=Photonenquelle+Kernaussage&limit=10")
+            self.assertEqual(st, 200, second)
+            ids = [item["id"] for item in second["data"]]
+            self.assertEqual(ids, [f"ses_{old_cid}"])
+            self.assertIn("Photonenquelle", second["data"][0]["title"])
+            self.assertNotIn(
+                old_cid, scanned,
+                "content search parsed the old conversation DB instead of using FTS",
+            )
+        finally:
+            source.turns = original_turns
+
+    def test_content_search_pagination_cursor_preserves_search_and_snippet(self):
+        cids = [
+            "e1111111-2222-4333-8444-555555555551",
+            "e1111111-2222-4333-8444-555555555552",
+            "e1111111-2222-4333-8444-555555555553",
+        ]
+        dates = ["2026-12-10 10:00:00+00:00", "2026-12-11 10:00:00+00:00",
+                 "2026-12-12 10:00:00+00:00"]
+        for cid, date in zip(cids, dates):
+            self._add_fts_session(
+                cid, f"Projekt {cid[-2:]}", date,
+                agent_body=f"Inhalt mit Neutrinoquelle im Chunk {cid[-1:]}",
+            )
+        self._write_fake_agy()
+        self._start_server()
+        source = self._server.connector_state.source
+        source._search_now_ms = 1_797_210_000_000
+        # A local stale copy (App/register cache) must not overwrite the search hit.
+        self._server.connector_state.meta_store.set_session_fields(
+            f"ses_{cids[2]}",
+            {
+                "created_meta": schema.session_info(
+                    f"ses_{cids[2]}", self.ws_dir, 1, 2,
+                    title="Lokaler Alter Titel", project_id="proj-1",
+                ),
+                "dir": self.ws_dir,
+            },
+        )
+        st, page1 = self._req(
+            "/api/session?search=Neutrinoquelle&limit=1&parentID=null&archived=false&order=desc"
+        )
+        self.assertEqual(st, 200, page1)
+        self.assertEqual([s["id"] for s in page1["data"]], [f"ses_{cids[2]}"])
+        self.assertIn("Neutrinoquelle", page1["data"][0]["title"])
+        cursor1 = page1["cursor"]["next"]
+        self.assertIsNotNone(cursor1)
+
+        # App's After cursor request carries only `cursor` + `limit`; filters and
+        # progressive stage must survive in the cursor.
+        st, page2 = self._req(f"/api/session?limit=1&cursor={quote(cursor1)}")
+        self.assertEqual(st, 200, page2)
+        self.assertEqual([s["id"] for s in page2["data"]], [f"ses_{cids[1]}"])
+        self.assertIn("Neutrinoquelle", page2["data"][0]["title"])
+        cursor2 = page2["cursor"]["next"]
+        self.assertIsNotNone(cursor2)
+        st, page3 = self._req(f"/api/session?limit=1&cursor={quote(cursor2)}")
+        self.assertEqual(st, 200, page3)
+        self.assertEqual([s["id"] for s in page3["data"]], [f"ses_{cids[0]}"])
+        self.assertIsNone(page3["cursor"]["next"])
+
+    def test_fork_prompt_never_rebinds_to_parent_reported_by_cli(self):
+        """Service-only fork continuation must not re-point at CLI-reported parent.
+
+        Regression: after sending a message in a forked conversation the fork
+        could be rebound to the parent conversation id reported by the CLI,
+        making the unforked state appear and losing the new turn in the fork.
+        """
+        self._write_fake_agy()
+        self._start_server()
+        st, forked = self._req(
+            f"/api/session/ses_{self.cid}/fork", method="POST", body={}
+        )
+        self.assertEqual(st, 200, forked)
+        fork = forked["data"]
+        fork_sid = fork["id"]
+        fork_cid = fork_sid[4:]
+        self._stop_server()
+
+        # Fake CLI now reports the parent conversation id even though it was
+        # invoked with `--conversation <fork_cid>` and appends to the fork DB.
+        self._write_fake_agy(reported_cid=self.cid)
+        self._start_server()
+        st, _ = self._req(
+            f"/api/session/{fork_sid}/prompt", method="POST",
+            body={"id": "msg_fork_guard", "text": "Fork Frage"},
+        )
+        self.assertEqual(st, 200)
+        self._wait(fork_sid)
+
+        self.assertEqual(
+            self._texts(self._messages(fork_sid)),
+            ["Erste Frage", "Erste Antwort", "Zweite Frage", "Zweite Antwort",
+             "Fork Frage", "Antwort auf: Fork Frage"],
+        )
+        self.assertEqual(
+            self._texts(self._messages(f"ses_{self.cid}")),
+            ["Erste Frage", "Erste Antwort", "Zweite Frage", "Zweite Antwort"],
+            "parent conversation must not receive fork turn",
+        )
+        state = self._server.connector_state
+        self.assertEqual(
+            state.conversation_for_session(fork_sid), fork_cid,
+            "fork session must stay pointed at its own conversation, not parent",
+        )
+        self.assertNotIn("Antwort auf: Fork Frage",
+                         " | ".join(self._texts(self._messages(f"ses_{self.cid}"))))
+        self.assertIn("Fork Frage", self._texts(self._messages(fork_sid)))
 
     # -- fallback transcript (no SQLite DB) -----------------------------
 

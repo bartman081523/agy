@@ -507,6 +507,8 @@ def _normalize_tool_for_opencode(
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _WS_RE = re.compile(r"[ \t]{2,}")
+_ALPHA_TEXT_RE = re.compile(r"[A-Za-z\u00c0-\u024f]{2}")
+_ASCII_NONPRINT_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
 def _readable(blob: Optional[bytes]) -> str:
@@ -607,10 +609,25 @@ def _looks_like_text(payload: bytes) -> bool:
         return False
     if not text.strip():
         return False
-    printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
+    # Fast path: keep the C-level `str.isprintable` scan; only fall back to
+    # the per-character loop for blobs that actually contain control/binary
+    # characters. This dominates protobuf parsing on large tool outputs.
+    cleaned = text.replace("\n", "").replace("\t", "")
+    if cleaned.isprintable():
+        printable = len(text)
+    else:
+        # Most slow-path blobs are long printable text mixed with a few
+        # protobuf control bytes. Count/remove those ASCII controls in C, then
+        # let one C-level `isprintable()` validate the remainder.
+        controls = len(_ASCII_NONPRINT_RE.findall(cleaned))
+        reduced = _ASCII_NONPRINT_RE.sub("", cleaned) if controls else cleaned
+        if reduced.isprintable():
+            printable = len(text) - controls
+        else:
+            printable = sum(1 for ch in text if ch.isprintable() or ch in "\n\t")
     if printable < len(text) * 0.95:
         return False
-    return bool(re.search(r"[A-Za-z\u00c0-\u024f]{2}", text))
+    return bool(_ALPHA_TEXT_RE.search(text))
 
 
 def _protobuf_strings(data: bytes, depth: int = 0) -> List[Tuple[int, str]]:
@@ -645,10 +662,11 @@ def _protobuf_strings(data: bytes, depth: int = 0) -> List[Tuple[int, str]]:
                 break
             payload = data[after_len: after_len + length]
             pos = after_len + length
-            nested = _protobuf_strings(payload, depth + 1) if not _looks_like_text(payload) else []
+            looks_text = _looks_like_text(payload)
+            nested = _protobuf_strings(payload, depth + 1) if not looks_text else []
             if nested:
                 out.extend(nested)
-            elif _looks_like_text(payload):
+            elif looks_text:
                 out.append((depth, payload.decode("utf-8")))
         elif wire == 5:  # fixed32
             pos += 4
@@ -951,12 +969,24 @@ class AntigravitySource:
         self._cache_lock = threading.Lock()
         self._snapshot_cache: Dict[str, Tuple[Tuple[int, int, str], Dict[str, Any]]] = {}
         self._snapshot_order: List[str] = []
+        # Incremental parse reuse: map step row key -> extracted turn(s).
+        # Appended steps leave every earlier row unchanged, so we only parse
+        # the rows added since the last snapshot instead of re-walking the
+        # whole conversation DB on every write.
+        self._row_turn_cache: Dict[str, Dict[Tuple[Any, ...], List[Dict[str, Any]]]] = {}
+        # Bound cached snapshots by bytes as well as count: a handful of
+        # multi-thousand-step conversations with tool output can otherwise
+        # hold hundreds of MB of parsed dictionaries.
+        self._snapshot_max_entries = 8
+        self._snapshot_max_bytes = 64 * 1024 * 1024
+        self._snapshot_bytes = 0
         # Progressive keyword search: the App polls the same query while the
         # user waits, so each request widens the time horizon. Newest results
         # arrive first (last 7 days), older history follows on polling.
         self._search_now_ms: Optional[int] = None
         self._search_lock = threading.Lock()
         self._search_stage: Dict[str, int] = {}
+        self._search_stage_max = 512
         self._search_windows_ms: Tuple[Optional[int], ...] = (
             7 * 24 * 3600 * 1000,
             90 * 24 * 3600 * 1000,
@@ -1055,17 +1085,58 @@ class AntigravitySource:
         self,
         query: str,
         limit: int = 500,
+        *,
+        advance_stage: bool = True,
+        stage: Optional[int] = None,
     ) -> List[Tuple[ConversationMeta, history_search.HistoryHit]]:
-        """Search history.db plus recent unindexed conversations, newest-first.
+        hits, _ = self.search_conversations_with_stage(
+            query, limit=limit, advance_stage=advance_stage, stage=stage
+        )
+        return hits
 
-        The first request for a query scans only recent conversations (7 days)
-        so the App can stream something quickly. Repeated polling of the same
-        query widens the window (90 days, 1 year, all history), always newest
-        first and without dropping earlier hits.
+    def current_search_stage(self, query: str) -> int:
+        tokens = history_search.tokenize_query(query)
+        if not tokens:
+            return 0
+        query_key = " ".join(tokens)
+        with self._search_lock:
+            return min(self._search_stage.get(query_key, 0), len(self._search_windows_ms) - 1)
+
+    def _resolve_search_stage(self, query_key: str, *, advance_stage: bool,
+                              stage: Optional[int]) -> int:
+        max_stage = len(self._search_windows_ms) - 1
+        with self._search_lock:
+            if advance_stage:
+                current = self._search_stage.get(query_key, 0)
+                used = min(current, max_stage)
+                if query_key not in self._search_stage and len(self._search_stage) >= self._search_stage_max:
+                    # Bound the per-query progress map: evict the oldest entries.
+                    for stale in list(self._search_stage)[: max(1, self._search_stage_max // 4)]:
+                        self._search_stage.pop(stale, None)
+                self._search_stage[query_key] = min(current + 1, max_stage + 1)
+                return used
+            if stage is not None:
+                return max(0, min(int(stage), max_stage))
+            return min(self._search_stage.get(query_key, 0), max_stage)
+
+    def search_conversations_with_stage(
+        self,
+        query: str,
+        limit: int = 500,
+        *,
+        advance_stage: bool = True,
+        stage: Optional[int] = None,
+    ) -> Tuple[List[Tuple[ConversationMeta, history_search.HistoryHit]], int]:
+        """Search Antigravity FTS (fast path), history.db, metadata, and live tail.
+
+        The first request for a query covers the last 7 days; repeated live
+        polling of the same query widens the window (90d, 1y, all). Pagination
+        with a cursor passes ``advance_stage=False`` and the stage encoded in
+        that cursor so every page reads the same result set.
         """
         tokens = history_search.tokenize_query(query)
         if not tokens:
-            return []
+            return [], 0
 
         summaries = self._summaries()
         by_cid: Dict[str, ConversationMeta] = {m.conversation_id: m for m in summaries}
@@ -1075,10 +1146,8 @@ class AntigravitySource:
             latest_meta = max((m.last_modified_ms for m in summaries), default=0)
             now_ms = max(latest_meta, self.history_index.indexed_horizon_ms()) or int(time.time() * 1000)
         query_key = " ".join(tokens)
-        with self._search_lock:
-            stage = self._search_stage.get(query_key, 0)
-            self._search_stage[query_key] = stage + 1
-        window = self._search_windows_ms[min(stage, len(self._search_windows_ms) - 1)]
+        used_stage = self._resolve_search_stage(query_key, advance_stage=advance_stage, stage=stage)
+        window = self._search_windows_ms[min(used_stage, len(self._search_windows_ms) - 1)]
         cutoff_ms = (now_ms - window) if window is not None else None
 
         def _within_window(ts: int) -> bool:
@@ -1086,11 +1155,26 @@ class AntigravitySource:
 
         hits_by_cid: Dict[str, history_search.HistoryHit] = {}
 
+        # 1. Antigravity's own FTS index: fast, no conversation-DB parsing.
+        fts_hits = self._search_fts(
+            tokens, cutoff_ms=cutoff_ms, by_cid=by_cid,
+            max_results=max(int(limit), 200),
+        )
+        fts_available = fts_hits is not None
+        if fts_hits:
+            for cid, hit in fts_hits:
+                if cid in by_cid or self.exists(cid):
+                    hits_by_cid[cid] = hit
+
+        # 2. antigravity-history-mcp index (events/plans/tasks/artifacts).
         for hit in self.history_index.search_history(query, limit=max(int(limit), 200)):
-            if not _within_window(max(hit.last_activity_ms, by_cid.get(hit.conversation_id).last_modified_ms if by_cid.get(hit.conversation_id) else 0)):
+            meta_for_hit = by_cid.get(hit.conversation_id)
+            if not _within_window(max(hit.last_activity_ms, meta_for_hit.last_modified_ms if meta_for_hit else 0)):
                 continue
             if hit.conversation_id in by_cid or self.exists(hit.conversation_id):
-                hits_by_cid[hit.conversation_id] = hit
+                existing = hits_by_cid.get(hit.conversation_id)
+                if existing is None or existing.last_activity_ms < hit.last_activity_ms:
+                    hits_by_cid[hit.conversation_id] = hit
 
         horizon_ms = self.history_index.indexed_horizon_ms()
         sorted_metas = sorted(summaries, key=lambda c: c.last_modified_ms, reverse=True)
@@ -1099,6 +1183,8 @@ class AntigravitySource:
             if not _within_window(meta.last_modified_ms):
                 continue
             cid = meta.conversation_id
+            if cid in hits_by_cid:
+                continue
             meta_haystack = " ".join((
                 meta.display_title,
                 meta.title,
@@ -1107,21 +1193,21 @@ class AntigravitySource:
                 cid,
             ))
             if all(tok in meta_haystack.lower() for tok in tokens):
-                existing = hits_by_cid.get(cid)
-                if existing is None or existing.last_activity_ms < meta.last_modified_ms:
-                    hits_by_cid[cid] = history_search.HistoryHit(
-                        conversation_id=cid,
-                        last_activity_ms=meta.last_modified_ms,
-                        matched_in="meta",
-                        snippet=history_search.extract_snippet(meta_haystack, tokens),
-                    )
+                hits_by_cid[cid] = history_search.HistoryHit(
+                    conversation_id=cid,
+                    last_activity_ms=meta.last_modified_ms,
+                    matched_in="meta",
+                    snippet=history_search.extract_snippet(meta_haystack, tokens),
+                )
                 continue
 
-            if cid in hits_by_cid:
-                continue
             # Check live turns and brain docs for sessions newer than history.db
             # or among the top 5 most recent conversations.
             if meta.last_modified_ms <= horizon_ms and live_checked >= 5:
+                continue
+            # When Antigravity's FTS index already covers this conversation,
+            # do not parse the full conversation DB on every search request.
+            if fts_available and self._fts_has_conversation(cid):
                 continue
             live_checked += 1
             live_hit = self._search_live_conversation(meta, tokens)
@@ -1144,7 +1230,157 @@ class AntigravitySource:
             ),
             reverse=True,
         )
-        return results
+        return results, used_stage
+
+    def _search_fts(
+        self,
+        tokens: Sequence[str],
+        *,
+        cutoff_ms: Optional[int],
+        by_cid: Dict[str, ConversationMeta],
+        max_results: int = 500,
+    ) -> Optional[List[Tuple[str, history_search.HistoryHit]]]:
+        """Query ``conversations_fts`` for all tokens matching a conversation.
+
+        Returns ``None`` when the FTS table is unavailable (legacy test DBs or
+        an index without MATCH support) so callers fall back to history.db and
+        live tail scanning. Each token may occur in a different chunk of the
+        same conversation.
+        """
+        if not self.summaries_db or not os.path.exists(self.summaries_db):
+            return None
+        try:
+            con = sqlite3.connect(
+                f"file:{self.summaries_db}?mode=ro", uri=True, timeout=1.5
+            )
+            con.execute("PRAGMA query_only=ON")
+        except sqlite3.Error:
+            return None
+        try:
+            if not self._table_exists(con, "conversations_fts"):
+                return None
+            cols = set(self._table_columns(con, "conversations_fts"))
+            if "conversation_id" not in cols:
+                return None
+            candidate_sets: List[set] = []
+            for tok in tokens:
+                quoted = '"' + str(tok).replace('"', '""') + '"'
+                try:
+                    rows = con.execute(
+                        "SELECT DISTINCT conversation_id FROM conversations_fts "
+                        "WHERE conversations_fts MATCH ? LIMIT 4000",
+                        (quoted,),
+                    ).fetchall()
+                except sqlite3.Error:
+                    return None
+                ids = {str(r[0]) for r in rows if r and r[0]}
+                if not ids:
+                    return []
+                candidate_sets.append(ids)
+            if not candidate_sets:
+                return []
+            candidates = set.intersection(*candidate_sets) if len(candidate_sets) > 1 else candidate_sets[0]
+            if not candidates:
+                return []
+
+            # Keep newest conversations first and respect the progressive window.
+            def _meta_ts(cid: str) -> int:
+                meta = by_cid.get(cid)
+                return meta.last_modified_ms if meta is not None else 0
+
+            ordered_candidates = sorted(candidates, key=lambda cid: (_meta_ts(cid), cid), reverse=True)
+            out: List[Tuple[str, history_search.HistoryHit]] = []
+            select_cols = [c for c in (
+                "chunk_index", "title", "workspace", "project", "user_body", "agent_body",
+                "last_modified_time",
+            ) if c in cols]
+            select_sql = (
+                f"SELECT {', '.join(select_cols)} FROM conversations_fts "
+                "WHERE conversation_id=?"
+                + (" ORDER BY chunk_index" if "chunk_index" in cols else "")
+            )
+            idx_map = {name: i for i, name in enumerate(select_cols)}
+            for cid in ordered_candidates:
+                rows = con.execute(select_sql, (cid,)).fetchall()
+                if not rows:
+                    continue
+                pieces: List[str] = []
+                header_ts_ms = 0
+                for row in rows:
+                    for fname in ("title", "workspace", "project", "user_body", "agent_body"):
+                        if fname in idx_map:
+                            val = row[idx_map[fname]]
+                            if val:
+                                pieces.append(str(val))
+                    if "last_modified_time" in idx_map:
+                        raw_ts = row[idx_map["last_modified_time"]]
+                        if isinstance(raw_ts, (int, float)) and raw_ts:
+                            # Header rows store nanoseconds since epoch.
+                            ts_ms = int(raw_ts / 1_000_000) if raw_ts > 10_000_000_000_000 else int(raw_ts)
+                            header_ts_ms = max(header_ts_ms, ts_ms)
+                joined_low = "\n".join(pieces).lower()
+                if not all(tok in joined_low for tok in tokens):
+                    continue
+                ts_ms = _meta_ts(cid) or header_ts_ms
+                if cutoff_ms is not None and ts_ms < cutoff_ms:
+                    continue
+                meta = by_cid.get(cid)
+                if meta is None:
+                    meta = self.meta(cid)
+                    if meta is None:
+                        continue
+                    ts_ms = meta.last_modified_ms or ts_ms
+                    if cutoff_ms is not None and ts_ms < cutoff_ms:
+                        continue
+                # Prefer a snippet from the chunk carrying the query tokens.
+                best_snippet = ""
+                for piece in pieces:
+                    low = piece.lower()
+                    if any(tok in low for tok in tokens):
+                        snippet = history_search.extract_snippet(piece, tokens)
+                        if snippet:
+                            if all(tok in low for tok in tokens):
+                                best_snippet = snippet
+                                break
+                            if not best_snippet:
+                                best_snippet = snippet
+                if not best_snippet:
+                    best_snippet = history_search.extract_snippet(" ".join(pieces), tokens)
+                out.append((cid, history_search.HistoryHit(
+                    conversation_id=cid,
+                    last_activity_ms=ts_ms,
+                    matched_in="fts",
+                    snippet=best_snippet,
+                )))
+                if len(out) >= max_results:
+                    break
+            return out
+        finally:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+
+    def _fts_has_conversation(self, conversation_id: str) -> bool:
+        if not self.summaries_db or not os.path.exists(self.summaries_db):
+            return False
+        try:
+            con = sqlite3.connect(
+                f"file:{self.summaries_db}?mode=ro", uri=True, timeout=1.0
+            )
+            try:
+                con.execute("PRAGMA query_only=ON")
+                if not self._table_exists(con, "conversations_fts"):
+                    return False
+                row = con.execute(
+                    "SELECT 1 FROM conversations_fts WHERE conversation_id=? LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+                return row is not None
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return False
 
     def _search_live_conversation(
         self,
@@ -2066,46 +2302,100 @@ class AntigravitySource:
         """Project raw DB rows onto dialogue turns and (when requested) tool calls."""
         out: List[Dict[str, Any]] = []
         for row in rows:
+            out.extend(self._turns_from_row(row, include_tools=include_tools))
+        return out
+
+    def _turns_from_rows_incremental(
+        self,
+        conversation_id: str,
+        rows: List[Tuple[Any, ...]],
+    ) -> List[Dict[str, Any]]:
+        """Like ``_turns_from_rows(..., include_tools=True)`` but reuses parsed
+        turns for unchanged step rows from the previous snapshot of this
+        conversation.
+
+        Only rows whose content/status/metadata changed (or were appended) are
+        parsed. This keeps the watcher cheap for a streaming session where the
+        DB grows by a few rows every couple of seconds.
+        """
+        cache = self._row_turn_cache.get(conversation_id)
+        if cache is None:
+            cache = {}
+            self._row_turn_cache[conversation_id] = cache
+        out: List[Dict[str, Any]] = []
+        seen_keys = set()
+        for row in rows:
             idx, step_type, status, payload, metadata = row[0], row[1], row[2], row[3], row[4]
             error_details = row[5] if len(row) > 5 else b""
-            if step_type == STEP_TOOL_CALL and include_tools:
-                tool = _tool_from_payload(payload, error_details, status, idx)
-                if tool is None:
-                    continue
-                out.append({
-                    "idx": idx,
-                    "role": "tool",
-                    "text": "",
-                    "tool": tool,
-                    "status": status,
-                    "error": tool["state_status"] == "error",
-                    "time_ms": step_timestamp_ms(metadata, idx),
-                })
-                continue
-            if step_type not in (STEP_USER_MESSAGE, STEP_AGENT_TEXT):
-                continue
-            if step_type == STEP_AGENT_TEXT:
-                exact_agent = _agent_text_from_payload(payload)
-                if exact_agent is not None:
-                    text = exact_agent
-                else:
-                    text = self._message_text(payload)
-            else:
-                exact_user = _user_text_from_payload(payload)
-                text = exact_user if exact_user is not None else self._message_text(payload)
-            if not text:
-                continue
-            # A tool call is framing; only real prose becomes a message.
-            if step_type == STEP_AGENT_TEXT and not _is_dialogue(text):
-                continue
+            key = (
+                idx, step_type, status,
+                len(payload or b""), hashlib.blake2b(payload or b"", digest_size=8).digest(),
+                len(metadata or b""), hashlib.blake2b(metadata or b"", digest_size=8).digest(),
+                len(error_details or b""), hashlib.blake2b(error_details or b"", digest_size=8).digest(),
+            )
+            seen_keys.add(key)
+            turns = cache.get(key)
+            if turns is None:
+                turns = self._turns_from_row(row, include_tools=True)
+                cache[key] = turns
+            out.extend(turns)
+        # Drop entries for rows that disappeared (revert/rewrite).
+        if len(cache) > len(seen_keys):
+            for stale in list(cache):
+                if stale not in seen_keys:
+                    cache.pop(stale, None)
+        # Bound the per-conversation row cache alongside the snapshot budget.
+        if len(cache) > 50000:
+            for stale in list(cache)[: max(1, len(cache) // 4)]:
+                cache.pop(stale, None)
+        return out
+
+    def _turns_from_row(
+        self,
+        row: Tuple[Any, ...],
+        include_tools: bool = False,
+    ) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        idx, step_type, status, payload, metadata = row[0], row[1], row[2], row[3], row[4]
+        error_details = row[5] if len(row) > 5 else b""
+        if step_type == STEP_TOOL_CALL and include_tools:
+            tool = _tool_from_payload(payload, error_details, status, idx)
+            if tool is None:
+                return out
             out.append({
                 "idx": idx,
-                "role": "user" if step_type == STEP_USER_MESSAGE else "assistant",
-                "text": text,
+                "role": "tool",
+                "text": "",
+                "tool": tool,
                 "status": status,
-                "error": status == STATUS_ERROR,
+                "error": tool["state_status"] == "error",
                 "time_ms": step_timestamp_ms(metadata, idx),
             })
+            return out
+        if step_type not in (STEP_USER_MESSAGE, STEP_AGENT_TEXT):
+            return out
+        if step_type == STEP_AGENT_TEXT:
+            exact_agent = _agent_text_from_payload(payload)
+            if exact_agent is not None:
+                text = exact_agent
+            else:
+                text = self._message_text(payload)
+        else:
+            exact_user = _user_text_from_payload(payload)
+            text = exact_user if exact_user is not None else self._message_text(payload)
+        if not text:
+            return out
+        # A tool call is framing; only real prose becomes a message.
+        if step_type == STEP_AGENT_TEXT and not _is_dialogue(text):
+            return out
+        out.append({
+            "idx": idx,
+            "role": "user" if step_type == STEP_USER_MESSAGE else "assistant",
+            "text": text,
+            "status": status,
+            "error": status == STATUS_ERROR,
+            "time_ms": step_timestamp_ms(metadata, idx),
+        })
         return out
 
     @staticmethod
@@ -2135,7 +2425,7 @@ class AntigravitySource:
                         "last_step_type": c["last_step_type"],
                         "active_steps": c["active_steps"],
                         "expects_followup": c["expects_followup"],
-                        "turns": [dict(t) for t in c["turns"]],
+                        "turns": [dict(t) for t in c["items"] if t.get("role") != "tool"],
                         "items": [dict(t) for t in c["items"]],
                     }
         rows = self._step_rows(conversation_id)
@@ -2157,8 +2447,8 @@ class AntigravitySource:
                 elif r_type == STEP_AGENT_TEXT and self._step_requests_tool_call(r_payload):
                     expects_followup = True
                 break
-        snap_turns = self._turns_from_rows(rows, include_tools=False)
-        snap_items = self._turns_from_rows(rows, include_tools=True)
+        snap_items = self._turns_from_rows_incremental(conversation_id, rows)
+        cached_items = tuple(snap_items)
         result = {
             "signature": sig,
             "max_idx": max_idx,
@@ -2166,18 +2456,34 @@ class AntigravitySource:
             "last_step_type": last_step_type,
             "active_steps": active_steps,
             "expects_followup": expects_followup,
-            "turns": snap_turns,
-            "items": snap_items,
+            "items": cached_items,
         }
         if sig is not None:
+            approx_bytes = len(cached_items) * 512
+            for item in cached_items:
+                approx_bytes += len(item.get("text") or "") * 2
+                tool = item.get("tool")
+                if isinstance(tool, dict):
+                    approx_bytes += len(tool.get("output") or "") * 2
+                    approx_bytes += len(str(tool.get("input") or "")) * 2
             with self._cache_lock:
-                self._snapshot_cache[conversation_id] = (sig, result)
+                old = self._snapshot_cache.get(conversation_id)
+                if old is not None:
+                    self._snapshot_bytes = max(0, self._snapshot_bytes - int(old[1].get("_approx_bytes", 0)))
+                cached_payload = dict(result)
+                cached_payload["_approx_bytes"] = approx_bytes
+                self._snapshot_cache[conversation_id] = (sig, cached_payload)
+                self._snapshot_bytes += approx_bytes
                 if conversation_id in self._snapshot_order:
                     self._snapshot_order.remove(conversation_id)
                 self._snapshot_order.append(conversation_id)
-                while len(self._snapshot_order) > 24:
+                while (len(self._snapshot_order) > self._snapshot_max_entries
+                       or (self._snapshot_bytes > self._snapshot_max_bytes and len(self._snapshot_order) > 1)):
                     evict_cid = self._snapshot_order.pop(0)
-                    self._snapshot_cache.pop(evict_cid, None)
+                    evicted = self._snapshot_cache.pop(evict_cid, None)
+                    self._row_turn_cache.pop(evict_cid, None)
+                    if evicted is not None:
+                        self._snapshot_bytes = max(0, self._snapshot_bytes - int(evicted[1].get("_approx_bytes", 0)))
         return {
             "signature": sig,
             "max_idx": max_idx,
@@ -2185,7 +2491,7 @@ class AntigravitySource:
             "last_step_type": last_step_type,
             "active_steps": active_steps,
             "expects_followup": expects_followup,
-            "turns": [dict(t) for t in snap_turns],
+            "turns": [dict(t) for t in snap_items if t.get("role") != "tool"],
             "items": [dict(t) for t in snap_items],
         }
 

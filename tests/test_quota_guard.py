@@ -2163,6 +2163,231 @@ class TestAccountSwitchingReliability(unittest.TestCase):
                 self.assertEqual(wait, 0.0)
                 mset.assert_not_called()
 
+    def test_set_keyring_clears_duplicate_items_before_storing(self):
+        from unittest.mock import patch, MagicMock
+        from agy_modules.infrastruktur import quota_guard as qg
+
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            m = MagicMock()
+            m.returncode = 0
+            m.stdout = ""
+            return m
+
+        payload = {"id_token_email": "new@example.com", "token": {"access_token": "ya29.new"}}
+        with patch.dict(os.environ, {"AGY_KEYRING_LOCK_FILE": os.path.join(tempfile.gettempdir(), "agy-test-keyring.lock")}), \
+             patch("subprocess.run", side_effect=fake_run), \
+             patch("agy_modules.infrastruktur.quota_guard.get_keyring_oauth_data", return_value=None):
+            self.assertTrue(qg.set_keyring_oauth_data(payload))
+
+        cmds = [c[0] for c in calls]
+        clear_idxs = [i for i, c in enumerate(cmds) if c[:2] == ["secret-tool", "clear"]]
+        store_idxs = [i for i, c in enumerate(cmds) if c[:2] == ["secret-tool", "store"]]
+        self.assertEqual(len(clear_idxs), 1, cmds)
+        self.assertEqual(len(store_idxs), 1, cmds)
+        self.assertLess(clear_idxs[0], store_idxs[0])
+        self.assertEqual(cmds[clear_idxs[0]][2:], ["service", "gemini", "username", "antigravity"])
+        self.assertIn("--collection=/org/freedesktop/secrets/collection/login", cmds[store_idxs[0]])
+        self.assertEqual(cmds[store_idxs[0]][-4:], ["service", "gemini", "username", "antigravity"])
+        self.assertEqual(calls[store_idxs[0]][1].get("input"), json.dumps(payload))
+
+    def test_set_keyring_restores_previous_payload_when_store_fails(self):
+        from unittest.mock import patch, MagicMock
+        from agy_modules.infrastruktur import quota_guard as qg
+
+        payload = {"id_token_email": "new@example.com", "token": {"access_token": "ya29.new"}}
+        previous = {"id_token_email": "old@example.com", "token": {"access_token": "ya29.old"}}
+        calls = []
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            m = MagicMock()
+            if cmd[:2] == ["secret-tool", "store"]:
+                m.returncode = 1 if len([c for c in calls if c[0][:2] == ["secret-tool", "store"]]) == 1 else 0
+            else:
+                m.returncode = 0
+            m.stdout = ""
+            return m
+
+        with patch.dict(os.environ, {"AGY_KEYRING_LOCK_FILE": os.path.join(tempfile.gettempdir(), "agy-test-keyring.lock")}), \
+             patch("subprocess.run", side_effect=fake_run), \
+             patch("agy_modules.infrastruktur.quota_guard.get_keyring_oauth_data", return_value=previous):
+            self.assertFalse(qg.set_keyring_oauth_data(payload))
+
+        stores = [c for c in calls if c[0][:2] == ["secret-tool", "store"]]
+        self.assertEqual(len(stores), 2)
+        self.assertEqual(stores[0][1].get("input"), json.dumps(payload))
+        self.assertEqual(stores[1][1].get("input"), json.dumps(previous))
+
+    def test_keyring_integration_clears_duplicates_and_only_login_collection_works(self):
+        from unittest.mock import patch
+        from agy_modules.infrastruktur import quota_guard as qg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            fake_tool = os.path.join(bin_dir, "secret-tool")
+            with open(fake_tool, "w", encoding="utf-8") as f:
+                f.write("""#!/usr/bin/env python3
+import json, os, sys
+state_path = os.environ["FAKE_KEYRING_STATE"]
+try:
+    with open(state_path, "r", encoding="utf-8") as sf:
+        state = json.load(sf)
+except Exception:
+    state = {}
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+def parse_kv(rest):
+    kv = {}
+    i = 0
+    while i + 1 < len(rest):
+        if rest[i].startswith("-"):
+            i += 1
+            continue
+        kv[rest[i]] = rest[i + 1]
+        i += 2
+    return kv
+def save():
+    with open(state_path, "w", encoding="utf-8") as sf:
+        json.dump(state, sf)
+if cmd == "lookup":
+    kv = parse_kv(args[1:])
+    for items in state.values():
+        for item in items:
+            if all(item["attrs"].get(k) == v for k, v in kv.items()):
+                sys.stdout.write(item["secret"])
+                sys.exit(0)
+    sys.exit(1)
+if cmd == "clear":
+    kv = parse_kv(args[1:])
+    for col in list(state):
+        state[col] = [it for it in state[col] if not all(it["attrs"].get(k) == v for k, v in kv.items())]
+    save()
+    sys.exit(0)
+if cmd == "store":
+    collection = "Standard"
+    label = ""
+    rest = []
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a.startswith("--collection="):
+            collection = a.split("=", 1)[1]
+        elif a == "--collection":
+            collection = args[i + 1]; i += 1
+        elif a.startswith("--label="):
+            label = a.split("=", 1)[1]
+        elif a == "--label":
+            label = args[i + 1]; i += 1
+        else:
+            rest.append(a)
+        i += 1
+    payload = sys.stdin.read()
+    state.setdefault(collection, []).append({"attrs": parse_kv(rest), "label": label, "secret": payload})
+    save()
+    sys.exit(0)
+sys.exit(2)
+""")
+            os.chmod(fake_tool, 0o755)
+            state_path = os.path.join(tmp, "secret-state.json")
+            attrs = {"service": "gemini", "username": "antigravity"}
+            stale_default = {"id_token_email": "stale-default@example.com", "token": {"access_token": "ya29.old1"}}
+            stale_login = {"id_token_email": "stale-login@example.com", "token": {"access_token": "ya29.old2"}}
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump({
+                    "Standard": [{"attrs": attrs, "label": "old", "secret": json.dumps(stale_default)}],
+                    "/org/freedesktop/secrets/collection/login": [{"attrs": dict(attrs), "label": "old", "secret": json.dumps(stale_login)}],
+                }, f)
+
+            fresh = {
+                "id_token_email": "switched@example.com",
+                "last_refresh_ts": time.time(),
+                "token": {
+                    "access_token": "ya29.switched",
+                    "refresh_token": "1//switched",
+                    "expiry": "2099-01-01T00:00:00+00:00",
+                    "scope": "https://www.googleapis.com/auth/cloud-platform",
+                },
+            }
+            with patch.dict(os.environ, {
+                "PATH": bin_dir + os.pathsep + os.environ.get("PATH", ""),
+                "FAKE_KEYRING_STATE": state_path,
+                "AGY_KEYRING_LOCK_FILE": os.path.join(tmp, "keyring.lock"),
+            }):
+                self.assertTrue(qg.set_keyring_oauth_data(fresh))
+                with open(state_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertFalse(saved.get("Standard"))
+                login_items = saved.get("/org/freedesktop/secrets/collection/login", [])
+                self.assertEqual(len(login_items), 1)
+                self.assertEqual(json.loads(login_items[0]["secret"]), fresh)
+                self.assertEqual(qg.get_keyring_oauth_data(), fresh)
+
+                # End-to-end: switch active account -> token lands in Login collection.
+                cfg = os.path.join(tmp, "accounts.json")
+                state = os.path.join(tmp, "account_quotas.json")
+                ledger = os.path.join(tmp, "ledger.jsonl")
+                mgr = qg.MultiAccountManager(config_path=cfg, state_path=state, ledger_path=ledger)
+                mgr.accounts = []
+                mgr.add_account(name="one@example.com", provider="google", auth_type="oauth", oauth_data={
+                    "id_token_email": "one@example.com", "last_refresh_ts": time.time(),
+                    "token": {"access_token": "ya29.one", "refresh_token": "1//one",
+                              "expiry": "2099-01-01T00:00:00+00:00",
+                              "scope": "https://www.googleapis.com/auth/cloud-platform"},
+                })
+                mgr.add_account(name="two@example.com", provider="google", auth_type="oauth", oauth_data={
+                    "id_token_email": "two@example.com", "last_refresh_ts": time.time(),
+                    "token": {"access_token": "ya29.two", "refresh_token": "1//two",
+                              "expiry": "2099-01-01T00:00:00+00:00",
+                              "scope": "https://www.googleapis.com/auth/cloud-platform"},
+                })
+                self.assertTrue(mgr.set_active_account(1))
+                with open(state_path, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(len(saved.get("/org/freedesktop/secrets/collection/login", [])), 1)
+                self.assertFalse(saved.get("Standard"))
+                login_payload = json.loads(saved["/org/freedesktop/secrets/collection/login"][0]["secret"])
+                self.assertEqual(login_payload.get("id_token_email"), "two@example.com")
+                self.assertEqual(login_payload["token"].get("access_token"), "ya29.two")
+
+    def test_switch_account_refreshes_expired_token_before_keyring_write(self):
+        from unittest.mock import patch
+        from agy_modules.infrastruktur import quota_guard as qg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "accounts.json")
+            state = os.path.join(tmp, "account_quotas.json")
+            ledger = os.path.join(tmp, "ledger.jsonl")
+            acc = qg.AccountProfile(
+                index=0,
+                name="expired@example.com",
+                provider="google",
+                auth_type="oauth",
+                oauth_data={
+                    "id_token_email": "expired@example.com",
+                    "last_refresh_ts": 0.0,
+                    "token": {
+                        "access_token": "ya29.expired",
+                        "refresh_token": "1//refresh-me",
+                        "expiry": "2020-01-01T00:00:00+00:00",
+                        "scope": "https://www.googleapis.com/auth/cloud-platform",
+                    },
+                },
+            )
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump([acc.to_dict()], f)
+
+            mgr = qg.MultiAccountManager(config_path=cfg, state_path=state, ledger_path=ledger)
+            with patch("agy_modules.infrastruktur.quota_guard.refresh_google_oauth_token",
+                       return_value={"access_token": "ya29.refreshed", "expires_in": 3599}) as mref, \
+                 patch("agy_modules.infrastruktur.quota_guard.set_keyring_oauth_data") as mset:
+                mset.return_value = True
+                self.assertTrue(mgr.set_active_account(0))
+                mref.assert_called_once_with("1//refresh-me")
+                written = [call.args[0] for call in mset.call_args_list]
+                self.assertTrue(any(p["token"].get("access_token") == "ya29.refreshed" for p in written))
+
     def test_cross_provider_env_model_and_non_oauth_active_index_isolation(self):
         from unittest.mock import patch
 

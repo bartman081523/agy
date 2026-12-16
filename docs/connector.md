@@ -227,6 +227,14 @@ Fehler oder älterer CLI), bleibt der Turn als Fallback-Transkript im
 `connector-meta.json` erhalten, damit die Konversation sichtbar und forkbar
 bleibt.
 
+Die App erzeugt beim Anlegen ihre eigene OpenCode-Session-ID
+(`ses_<12hex><14base62>`, keine UUID) und schickt sie als `id` mit. Solange
+noch keine Conversation gebunden ist, adressiert der Connector diese Session
+über einen lokalen Platzhalter-Schlüssel (`bare_conversation_id`), der erst
+nach dem ersten Prompt durch die echte Conversation-UUID in
+`bound_conversation_id` ersetzt wird. Clients erzeugte IDs werden auf
+`[A-Za-z0-9_-]{1,128}` validiert.
+
 Folge-Prompts werden bei laufendem Turn in der Session-Inbox gequeued (`steer`
 rückt einen Eintrag nach vorn); `Stop` beendet die gesamte Prozessgruppe des
 Turns, auch über mehrere Sub-Turns hinweg. Ist vor dem Prompt ein Revert
@@ -364,13 +372,25 @@ Regeln, die der Handler einhält:
 
 ## Suche: progressiv von neu nach alt
 
-`GET /api/session?search=…` fragt zuerst nur die letzten **7 Tage** ab,
-sortiert neueste zuerst. Pollt die App dieselbe Suche weiter, weitet der
-Connector das Fenster auf **90 Tage**, **1 Jahr** und schließlich die gesamte
-Historie aus — frühere Treffer bleiben erhalten, ältere kommen hinzu. Live
-noch nicht in `history.db` indexierte Konversationen (inkl. Brain-Dokumente
-und aktueller Turns) werden mitgeprüft. Voraussetzung ist eine
-stichwortartige Query; leere Queries liefern die normale Session-Liste.
+`GET /api/session?search=…` sucht zuerst in Antigravitys eigener
+`conversations_fts`-Tabelle (schneller Pfad ohne Parsen von
+Konversations-DBs) und fragt nur die letzten **7 Tage** ab, sortiert neueste
+zuerst. Body-Treffer erscheinen mit einem Snippet im Titel (`Titel · …`), damit
+die App-Inhaltssuche sie anzeigen kann. Pollt die App dieselbe Suche weiter
+(ohne Cursor), weitet der Connector das Fenster auf **90 Tage**, **1 Jahr** und
+schließlich die gesamte Historie aus — frühere Treffer bleiben erhalten, ältere
+kommen hinzu. Der App-Suchbildschirm pollt dafür automatisch in Runden
+(`sessionSearchPollInterval`/`sessionSearchPollRounds`) und bricht beim
+Query-Wechsel oder Leeren sofort ab. Live noch nicht in `history.db` oder der
+FTS indexierte Konversationen (inkl. Brain-Dokumente und aktueller Turns)
+werden als Fallback mitgeprüft. Voraussetzung ist eine stichwortartige Query;
+leere Queries liefern die normale Session-Liste.
+
+Beim Blättern über `cursor` trägt der Cursor `search`, Filter und
+`search_stage`, sodass eine Folgeseite exakt dieselbe Treffermenge liest
+(`advance_stage=False`) und die App nur `cursor` + `limit` senden muss.
+FTS-Treffer, die bereits im Index liegen, werden nicht zusätzlich durch
+vollständiges Parsen jeder Konversations-DB geprüft.
 
 ## Projekte, Titel und Watcher-Stabilität
 
@@ -424,8 +444,12 @@ Antigravitys TUI liest Titel und Sichtbarkeit nicht aus
 - **Startup-Reconciliation:** Ältere Connector-Versionen aktualisierten nur
   `connector-meta.json`. Beim Dienststart werden Legacy-Forks ohne Indexzeilen
   nachgetragen, abweichende Titel synchronisiert und alte gestagte Reverts ohne
-  validierte Grenze verworfen, damit ein Prompt nie auf einem veralteten
-  Prä-Fix-Revert arbeitet.
+  validierte Grenze über `resolve_revert_boundary()` aufgelöst (gültige
+  Rücksprünge bleiben erhalten, ungültige werden verworfen), damit ein Prompt
+  nie auf einem veralteten Prä-Fix-Revert arbeitet. Ein neuer Prompt auf einer
+  bestehenden oder geforkten Session wird niemals auf eine von der CLI
+  gemeldete Parent-Conversation zurückgebunden; nur eine brandneue
+  App-Session bindet ihre frisch erzeugte Conversation-UUID.
 
 Die Regressionstests in `tests/test_connector.py`
 (`TestServiceOnlyForkRenameRevert`) fahren diese Pfade ausschließlich über die
@@ -558,6 +582,18 @@ Dialog, und werden verworfen. Ein Transkript aus Kommandozeilen wäre unlesbar.
   `{"id","created","type","data"}` mit `session.inbox.*`,
   `session.execution.*`, `session.step.*`, `session.text.*`, `session.status`
   und `session.revert.committed`.
+- **Speicher-/Kostenbegrenzung:** Geparste Step-Snapshots sind als
+  unveränderliche Tupel gecacht und auf 8 Einträge bzw. 64 MiB begrenzt
+  (LRU-Eviction), damit lange Konversationen mit Tool-Ausgaben nicht hunderte
+  MB im Dienst halten. Innerhalb der letzten 8 Snapshots werden unveränderte
+  Step-Zeilen inkrementell wiederverwendet (nur neue/geänderte Zeilen werden
+  geparst). Fertig gebaute OpenCode-Transkripte liegen signatur- und
+  bindungsgebunden in einem 4-Session-Cache (`ConnectorState`), sodass
+  Watchdog-/App-Polls bei unveränderter Session nicht tausende SQLite-Zeilen
+  neu aufbauen. Die progressive Such-Stage-Map ist auf 512 Queries
+  begrenzt. Es gibt genau einen Zustandsbesitzer (`ConnectorState`); Lookups
+  leiten Overrides frisch aus `connector-meta.json` ab statt Kopien doppelt zu
+  halten.
 - **Peer-Zugriff nur mit Kopplung.** Ohne Peer-Eintrag/Token bleibt eine fremde
   Session unerreichbar; die API gibt keine Secrets aus.
 - **Titel-Fallback.** Fehlen `history.db` und Summary-Titel, greift `preview`,

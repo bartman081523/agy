@@ -340,33 +340,40 @@ class ConnectorState:
         self.plugins_reloaded_at: int = schema.now_ms()
         self.watches: Dict[str, Dict[str, Any]] = {}
         self._sessions: Dict[str, Dict[str, Any]] = {}
-        for cid, entry in self.meta_store.all_sessions().items():
-            if not entry.get("deleted") and isinstance(entry.get("created_meta"), dict):
-                info = copy.deepcopy(entry["created_meta"])
-                self._sessions[info["id"]] = self._apply_session_overrides(info)
         self._lock = threading.Lock()
         self._conv_locks: Dict[str, threading.Lock] = {}
         self._active_runs: Dict[str, _ActiveRun] = {}
         self._external_busy: Dict[str, Tuple[str, float]] = {}
         self._queue_workers: Dict[str, threading.Thread] = {}
         self._pending_inbox_seq = 0
-        # Conversations the App is currently looking at, with the fingerprint
-        # each one had when it was last read. A revert or TUI turn happens in
-        # `agy-full`, i.e. in another process, so `_watch_loop` detects both
-        # rewrites (`session.revert.committed`) and appended turns.
+        self._pending_inbox: Dict[str, List[Dict[str, Any]]] = {}
+        self._user_idx_ids: Dict[Tuple[str, int], str] = {}
+        self._claimed_msg_ids: Dict[str, Set[str]] = {}
         self._watched: Dict[str, Tuple[int, int, str]] = {}
         self._watched_turns: Dict[str, List[Tuple[int, str, str, str, int, str]]] = {}
+        # Built OpenCode message lists keyed by conversation signature + binding
+        # epoch + session selection. The Android client polls the newest page
+        # every watch tick; reusing the built transcript keeps that O(payload)
+        # instead of reparsing thousands of SQLite rows each time.
+        self._transcript_cache: Dict[str, Tuple[Any, List[Dict[str, Any]]]] = {}
+        self._transcript_order: List[str] = []
+        self._transcript_max_entries = 4
+        self._transcript_lock = threading.RLock()
         self._watcher: Optional[threading.Thread] = None
         self._watch_interval = 2.0
         self._tui_poll_interval = 0.25
         self._tui_settle_seconds = 1.5
         self._tui_followup_seconds = 12.0
         self.tui_dir: Optional[str] = None
-        self._pending_inbox: Dict[str, List[Dict[str, Any]]] = {}
-        self._user_idx_ids: Dict[Tuple[str, int], str] = {}
-        self._claimed_msg_ids: Dict[str, Set[str]] = {}
+        # Load bindings and reconcile legacy metadata before materializing
+        # session overrides, so startup reads the repaired state exactly once.
         self._load_persisted_user_idx_bindings()
         self._reconcile_persisted_indexes()
+        for cid, entry in self.meta_store.all_sessions().items():
+            if not entry.get("deleted") and isinstance(entry.get("created_meta"), dict):
+                base = copy.deepcopy(entry["created_meta"])
+                base.pop("revert", None)
+                self._sessions[base["id"]] = base
         self.reload_peers()
 
     def _load_persisted_user_idx_bindings(self) -> None:
@@ -402,12 +409,24 @@ class ConnectorState:
             if entry.get("deleted"):
                 continue
             sid = raw_sid if raw_sid.startswith("ses_") else schema.session_id(raw_sid)
-            if isinstance(entry.get("revert"), dict) and not isinstance(entry.get("revert_boundary"), dict):
-                self.meta_store.set_session_fields(sid, {
-                    "revert": None,
-                    "revert_boundary": None,
-                })
             conv = self.conversation_for_session(sid) or schema.conversation_id(sid)
+            revert = entry.get("revert")
+            if isinstance(revert, dict) and isinstance(revert.get("messageID"), str):
+                boundary = entry.get("revert_boundary")
+                if not isinstance(boundary, dict):
+                    resolved = (self.resolve_revert_boundary(sid, conv, revert["messageID"])
+                                if conv else None)
+                    if isinstance(resolved, dict):
+                        self.meta_store.set_session_fields(sid, {
+                            "revert_boundary": {
+                                "messageID": revert["messageID"], **resolved,
+                            },
+                        })
+                    else:
+                        self.meta_store.set_session_fields(sid, {
+                            "revert": None,
+                            "revert_boundary": None,
+                        })
             if not conv:
                 continue
             fork_meta = entry.get("fork_meta")
@@ -1494,6 +1513,9 @@ class ConnectorState:
             if pid not in ("", "default-cli-project", "outside-of-project", "global", None):
                 return info
         result = copy.deepcopy(info)
+        result.pop("revert", None)
+        if isinstance(info.get("fork"), dict):
+            result["fork"] = copy.deepcopy(info["fork"])
         if needs_agent:
             result["agent"] = def_agent
         elif needs_agent_refresh:
@@ -1559,9 +1581,16 @@ class ConnectorState:
             return [sid for sid in self._sessions if not self.meta_store.is_deleted(sid)]
 
     def register_session(self, info: Dict[str, Any]) -> Dict[str, Any]:
-        enriched = self._apply_session_overrides(info)
+        # When no persisted overrides exist the caller's dict is returned
+        # unchanged (identity contract). Derived overrides are always applied
+        # fresh from meta_store on lookup so clears/renames are visible at once.
+        ov = self.meta_store.get_session(info["id"])
+        base = info if not ov else copy.deepcopy(info)
+        if ov:
+            base.pop("revert", None)
+        enriched = self._apply_session_overrides(base)
         with self._lock:
-            self._sessions[enriched["id"]] = enriched
+            self._sessions[enriched["id"]] = base
         return enriched
 
     def lookup_session(self, session_id_value: str) -> Optional[Dict[str, Any]]:
@@ -1569,7 +1598,12 @@ class ConnectorState:
             return None
         with self._lock:
             found = self._sessions.get(session_id_value)
-            return self._apply_session_overrides(found) if found is not None else None
+        if found is None:
+            return None
+        ov = self.meta_store.get_session(session_id_value)
+        if not ov:
+            return found
+        return self._apply_session_overrides(copy.deepcopy(found))
 
     def _bound_conversation_id(self, session_id_value: str) -> Optional[str]:
         """Actual Antigravity conversation UUID an App session is bound to."""
@@ -1580,12 +1614,28 @@ class ConnectorState:
         return None
 
     def conversation_for_session(self, session_id_value: str) -> Optional[str]:
-        """Conversation UUID to execute/read for a session (real binding wins)."""
-        stripped = schema.conversation_id(session_id_value)
-        if stripped is None:
-            return None
+        """Conversation UUID to execute/read for a session (real binding wins).
+
+        The App mints its own OpenCode-style session IDs (`ses_<time><random>`)
+        that are not UUIDs. Once a headless prompt creates an Antigravity
+        conversation, `bound_conversation_id` is the real UUID. Before that
+        bind, a locally known session still needs a stable placeholder key so
+        prompt admission, fallback transcripts and rebinding all address the
+        same bucket.
+        """
         bound = self._bound_conversation_id(session_id_value)
-        return bound or stripped
+        if bound:
+            return bound
+        stripped = schema.conversation_id(session_id_value)
+        if stripped is not None:
+            return stripped
+        if self.meta_store.is_deleted(session_id_value):
+            return None
+        with self._lock:
+            local_known = session_id_value in self._sessions
+        if local_known or self.meta_store.get_session(session_id_value):
+            return bare_conversation_id(session_id_value)
+        return None
 
     def session_id_for_conversation(self, conversation: str) -> str:
         """Stable App session ID owning an actual Antigravity conversation."""
@@ -2769,10 +2819,13 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         new_title: Optional[str] = None
         if "title" in body and isinstance(body["title"], str):
             stripped = body["title"].strip()
-            if not stripped and conv:
-                stripped = (self.state.source.first_user_message(
-                    self.state.conversation_for_session(session_id_value) or conv
-                ) or "").strip()[:120]
+            if not stripped:
+                resolved_conv = (self.state.conversation_for_session(session_id_value)
+                                 or conv)
+                if resolved_conv:
+                    stripped = (self.state.source.first_user_message(
+                        resolved_conv
+                    ) or "").strip()[:120]
             if stripped:
                 new_title = stripped
                 updates["title"] = stripped
@@ -2920,10 +2973,50 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         message that only exists on page one would vanish the moment the user
         scrolled back.
         """
-        turns = self.state.source.turns(conversation, include_tools=True)
+        source = self.state.source
+        conv_session_id = self.state.session_id_for_conversation(conversation)
+        # Resolve the session's agent/model once per transcript, not once per
+        # assistant/tool message: a long conversation has thousands of turns
+        # and each lookup rebuilds the account/quota catalog.
+        agent_id, model_ref = self.state.session_agent_and_model(conv_session_id)
+
+        # Signatursgebundener Transkript-Cache: Die App pollt die neueste Seite
+        # bei jedem Watch-Tick. Solange DB-Signatur, Client-Bindungen, offene
+        # Inbox-Prompts und Agent/Modell-Auswahl unverändert sind, ist das
+        # fertig gebaute Transkript identisch und muss nicht neu geparst werden.
+        signature_fn = getattr(source, "signature", None)
+        signature = signature_fn(conversation) if callable(signature_fn) else None
+        cache_key: Optional[Tuple[Any, ...]] = None
+        if signature is not None:
+            with self.state._lock:
+                bindings = tuple(sorted(
+                    (idx, msg_id)
+                    for (conv, idx), msg_id in self.state._user_idx_ids.items()
+                    if conv == conversation
+                ))
+                has_unbound_pending = any(
+                    entry.get("conversation") == conversation
+                    and entry.get("bound_idx") is None
+                    for entries in self.state._pending_inbox.values()
+                    for entry in entries
+                )
+            if not has_unbound_pending:
+                cache_key = (
+                    signature,
+                    conv_session_id,
+                    bindings,
+                    agent_id,
+                    model_ref.get("id"),
+                    model_ref.get("providerID"),
+                )
+                with self.state._transcript_lock:
+                    cached = self.state._transcript_cache.get(conversation)
+                if cached is not None and cached[0] == cache_key:
+                    return cached[1]
+
+        turns = source.turns(conversation, include_tools=True)
         self.state.reconcile_user_turns(conversation, turns)
         unbound = self.state.delivered_unbound_prompts(conversation)
-        conv_session_id = self.state.session_id_for_conversation(conversation)
         unbound_pos = 0
         messages: List[Dict[str, Any]] = []
 
@@ -2953,7 +3046,6 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             elif role == "tool":
                 tool = turn["tool"]
                 completed = created if tool["state_status"] != "running" else None
-                agent_id, model_ref = self.state.session_agent_and_model(conv_session_id)
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "t", created),
                     created,
@@ -2974,7 +3066,6 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 ))
             else:
                 completed = created if int(turn.get("status", 3)) >= 3 else None
-                agent_id, model_ref = self.state.session_agent_and_model(conv_session_id)
                 messages.append(schema.assistant_message(
                     schema.message_id(conversation, turn["idx"], "a", created),
                     created,
@@ -2997,6 +3088,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         while unbound_pos < len(unbound):
             _append_unbound(unbound[unbound_pos])
             unbound_pos += 1
+        if cache_key is not None:
+            with self.state._transcript_lock:
+                self.state._transcript_cache[conversation] = (cache_key, messages)
+                if conversation in self.state._transcript_order:
+                    self.state._transcript_order.remove(conversation)
+                self.state._transcript_order.append(conversation)
+                while len(self.state._transcript_order) > self.state._transcript_max_entries:
+                    evicted = self.state._transcript_order.pop(0)
+                    self.state._transcript_cache.pop(evicted, None)
         return messages
 
     def _handle_inbox_list(self, session_id_value: str) -> None:
@@ -4050,21 +4150,31 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         limit: int,
         raw_cursor: Optional[str],
         order: str,
+        *,
+        cursor_extra: Optional[Dict[str, Any]] = None,
     ) -> Tuple[List[Dict[str, Any]], Optional[str], Optional[str], Optional[Tuple[str, str, int]]]:
         """Slice ordered sessions by ``cursor`` and return ``(page, prev, next, err)``."""
         if limit <= 0:
             return ([], None, None, None)
 
+        extra = dict(cursor_extra or {})
+
+        def _encode(item: Dict[str, Any], direction: str, offset: int) -> str:
+            return schema.encode_session_cursor(
+                item["id"],
+                self._session_sort_ms(item),
+                order,
+                direction,
+                offset=offset,
+                search=extra.get("search"),
+                filters=extra.get("filters"),
+                search_stage=extra.get("search_stage"),
+            )
+
         if not raw_cursor:
             page = ordered[:limit]
             next_cur = (
-                schema.encode_session_cursor(
-                    page[-1]["id"],
-                    self._session_sort_ms(page[-1]),
-                    order,
-                    "next",
-                    offset=len(page),
-                )
+                _encode(page[-1], "next", len(page))
                 if len(ordered) > limit and page
                 else None
             )
@@ -4117,24 +4227,12 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
         page = ordered[start:end]
         prev_cur = (
-            schema.encode_session_cursor(
-                page[0]["id"],
-                self._session_sort_ms(page[0]),
-                order,
-                "previous",
-                offset=start,
-            )
+            _encode(page[0], "previous", start)
             if start > 0 and page
             else None
         )
         next_cur = (
-            schema.encode_session_cursor(
-                page[-1]["id"],
-                self._session_sort_ms(page[-1]),
-                order,
-                "next",
-                offset=end,
-            )
+            _encode(page[-1], "next", end)
             if end < len(ordered) and page
             else None
         )
@@ -4152,13 +4250,18 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         order: str,
         limit: int,
         include_peers: bool = True,
-    ) -> List[Dict[str, Any]]:
+        search_stage: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], Optional[int]]:
         """Gather sessions matching filters across summaries, history.db, local runs, and peers."""
         by_id: Dict[str, Dict[str, Any]] = {}
         snippets: Dict[str, str] = {}
+        used_stage: Optional[int] = None
 
         if search:
-            hits = self.state.source.search_conversations(search, limit=max(limit * 4, 300))
+            hits, used_stage = self.state.source.search_conversations_with_stage(
+                search, limit=max(limit * 4, 300),
+                advance_stage=search_stage is None, stage=search_stage,
+            )
             bound_map = self.state.bound_conversation_map()
             for meta, hit in hits:
                 sid = bound_map.get(meta.conversation_id) or schema.session_id(meta.conversation_id)
@@ -4183,11 +4286,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         for raw_local in local_items:
             if self.state.meta_store.is_deleted(raw_local["id"]):
                 continue
+            if search and raw_local["id"] in by_id:
+                # A search hit (especially one with body-match snippet/title)
+                # wins over a stale local created_meta copy.
+                continue
             applied = self.state._apply_session_overrides(raw_local)
             if tokens:
                 local_dir = (applied.get("location") or {}).get("directory") or ""
                 local_hay = f"{applied.get('title') or ''} {local_dir} {applied.get('id') or ''}".lower()
-                if applied["id"] not in by_id and not all(tok in local_hay for tok in tokens):
+                if not all(tok in local_hay for tok in tokens):
                     continue
             by_id[applied["id"]] = applied
 
@@ -4265,7 +4372,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             key=lambda s: (self._session_sort_ms(s), s.get("id") or ""),
             reverse=(order != "asc"),
         )
-        return filtered
+        return filtered, used_stage
 
     def _handle_session_list(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
@@ -4290,9 +4397,33 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         top_level_only = parent_raw in ("null", "", None)
         explicit_parent = None if top_level_only else parent_raw
 
+        # The App sends only `cursor` + `limit` after the first search page.
+        # Reconstruct search, filters and the progressive stage from the cursor.
+        decoded_cursor: Optional[Dict[str, Any]] = None
+        if raw_cursor:
+            decoded_cursor = schema.decode_session_cursor(raw_cursor)
+            if decoded_cursor is None:
+                return self._error("InvalidCursorError", "Invalid cursor", 400)
+            if not search and isinstance(decoded_cursor.get("search"), str):
+                search = decoded_cursor["search"]
+            filters = decoded_cursor.get("filters") if isinstance(decoded_cursor.get("filters"), dict) else {}
+            if workspace is None and isinstance(filters.get("workspace"), str):
+                workspace = filters["workspace"]
+            if project_filter is None and isinstance(filters.get("project_filter"), str):
+                project_filter = filters["project_filter"]
+            if archived_filter is None and isinstance(filters.get("archived_filter"), str):
+                archived_filter = filters["archived_filter"]
+            if parent_raw is None and isinstance(filters.get("parent_raw"), str):
+                parent_raw = filters["parent_raw"]
+                top_level_only = parent_raw in ("null", "", None)
+                explicit_parent = None if top_level_only else parent_raw
+            if raw_order is None and isinstance(decoded_cursor.get("order"), str):
+                order = decoded_cursor["order"]
+
+        cursor_stage = decoded_cursor.get("search_stage") if decoded_cursor else None
         stream_mode = self._wants_session_stream(query)
 
-        filtered = self._collect_filtered_sessions(
+        filtered, used_stage = self._collect_filtered_sessions(
             search=search,
             workspace=workspace,
             project_filter=project_filter,
@@ -4302,12 +4433,27 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             order=order,
             limit=max(limit, 1),
             include_peers=not bool(self.headers.get(PEER_HOP_HEADER)),
+            search_stage=cursor_stage,
         )
+        cursor_filters: Dict[str, Any] = {}
+        if workspace is not None:
+            cursor_filters["workspace"] = workspace
+        if project_filter is not None:
+            cursor_filters["project_filter"] = project_filter
+        if archived_filter is not None:
+            cursor_filters["archived_filter"] = archived_filter
+        if parent_raw is not None:
+            cursor_filters["parent_raw"] = parent_raw
         page, prev_cur, next_cur, cursor_err = self._paginate_session_items(
             filtered,
             limit=limit,
             raw_cursor=raw_cursor,
             order=order,
+            cursor_extra={
+                "search": search,
+                "filters": cursor_filters,
+                "search_stage": used_stage,
+            },
         )
         if cursor_err is not None:
             return self._error(*cursor_err)
@@ -4359,15 +4505,12 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if self.state.meta_store.is_deleted(session_id_value):
             return self._error("SessionNotFoundError", "Session not found", 404)
 
-        conversation = schema.conversation_id(session_id_value)
+        conversation = self.state.conversation_for_session(session_id_value)
         if conversation is None:
             peer_messages = self._messages_from_peer(session_id_value, limit)
             if peer_messages is not None:
                 return self._json(schema.messages_response(peer_messages))
-            if self.state.lookup_session(session_id_value) is None:
-                return self._error("InvalidRequestError", "Malformed session id", 400)
-        else:
-            conversation = self.state.conversation_for_session(session_id_value) or conversation
+            return self._error("InvalidRequestError", "Malformed session id", 400)
 
         has_db = conversation is not None and self.state.source.exists(conversation)
         local = self.state.lookup_session(session_id_value)
@@ -4450,6 +4593,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         requested_id = (body.get("id") or "").strip() if isinstance(body.get("id"), str) else ""
+        if requested_id and not re.match(r"^[A-Za-z0-9_-]{1,128}$", requested_id):
+            return self._error("InvalidRequestError", "Malformed session id", 400)
         if requested_id:
             existing = self.state.lookup_session(requested_id)
             if existing is not None:
@@ -5087,14 +5232,13 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if not text:
             return self._error("InvalidRequestError", "text is required", 400)
 
-        conversation = schema.conversation_id(session_id_value)
+        conversation = self.state.conversation_for_session(session_id_value)
         if conversation is None:
             return self._error("InvalidRequestError", "Malformed session id", 400)
 
         local = self.state.lookup_session(session_id_value)
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
-        conversation = self.state.conversation_for_session(session_id_value) or conversation
 
         # A staged revert settles before admitting new work (OpenCode
         # `Session.prompt` commits the revert right before admission).
@@ -5544,7 +5688,13 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
         if discovered_conversation and discovered_conversation != conversation:
-            self.state.rebind_conversation(session_id_value, conversation, discovered_conversation)
+            # Rebind only a brand-new App session whose placeholder conversation
+            # did not exist yet. An existing conversation (especially a fork) must
+            # never be re-pointed at another UUID if the CLI reports a parent id.
+            if not continue_existing:
+                self.state.rebind_conversation(session_id_value, conversation, discovered_conversation)
+            else:
+                discovered_conversation = conversation
 
         effective_conv = discovered_conversation or conversation
         if not self.state.source.exists(effective_conv):
