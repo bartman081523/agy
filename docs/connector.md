@@ -150,9 +150,9 @@ auf dem PC laufende Konversation auf dem Tablet öffnen und dort fortsetzen.
 | GET | `/api/config` | Leere Dokumentliste (die App nutzt dann ihre Defaults) |
 | GET | `/api/session/active` | `{data:{ses_...: {type:"running"}}}` — live aktive Prompt-/TUI-Ausführungen |
 | POST | `/api/experimental/session/<id>/wait` | Blockiert bis Session idle, antwortet `204 No Content` |
-| GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`); Suche progressiv 7d → 90d → 365d → alle |
+| GET | `/api/session` | Sessions, neueste zuerst (`limit`, `search`, `parentID=null`, `archived`); Suche progressiv 7d → 90d → 365d → alle; leere Antigravity-Konversationen (`step_count=0`, keine DB-Schritte, leerer Titel/Preview) werden ausgeblendet |
 | POST | `/api/session` | Leere Session anlegen; erste Prompt-Ausführung bindet die neue Konversation |
-| GET | `/api/session/<id>` | Eine Session |
+| GET | `/api/session/<id>` | Eine Session; leere Antigravity-Konversationen (ohne Schritte und ohne lokale App-Session) antworten `404 SessionNotFoundError` |
 | PATCH | `/api/session/<id>` | Titel/Archiv/Unarchive (204); Titel wird in `conversation_summaries`, `conversations_fts` und `raw_summary` gespiegelt |
 | DELETE | `/api/session/<id>` | Nur lokal erzeugte Sessions |
 | GET | `/api/session/<id>/message` | Turns einer Session |
@@ -180,6 +180,8 @@ auf dem PC laufende Konversation auf dem Tablet öffnen und dort fortsetzen.
 | GET | `/api/fs/list` | Verzeichnisliste unterhalb der Location |
 | GET | `/api/fs/read/<pfad>` | Bytes einer Datei (`application/octet-stream`) |
 | GET | `/api/fs/find` | Dateisuche per Name, bounded |
+| POST | `/api/experimental/fs/write` | JSON (`{path, content, encoding}` → 204) **oder** Raw-Upload (`Content-Type: application/octet-stream`, Ziel `?path=` unterhalb `location` bzw. `paths.tmp`, z. B. `<tmp>/uploads/<uuid>/<name>` → 200 `{location, data:{path}}`); 403 außerhalb von Location/`tmp`, 413 > 512 MiB |
+| GET | `/api/experimental/media/<sha256>` | Gespeicherter Anhang-Blob aus dem Blob-Store; `ETag` + 304, Inline-`Content-Type` nur für png/jpeg/gif/webp, sonst `application/octet-stream` |
 | GET | `/api/config/shell` | `[]` — Prompts laufen über `agy`, nicht über ein Terminal |
 | GET | `/api/vcs`, `/api/vcs/status`, `/api/vcs/branch`, `/api/vcs/diff` | read-only `git` im Verzeichnis der Location |
 | GET | `/api/permission/request` | `{location, data:[]}` |
@@ -251,6 +253,55 @@ verschachtelt als
 Ein Blick auf `status` auf der obersten Ebene übersieht damit jeden Fehler. Die
 App bekommt in diesem Fall `session.error` plus `session.idle` mit
 `outcome: "failed"`, kein erfundenes Erfolgserlebnis.
+
+## Anhänge: Inline-Dateien, Pfad-Referenzen und Raw-Uploads
+
+Alle Anhang-Arten, die die OpenCode-Android-App im `POST /api/session/<id>/prompt`-Body
+sendet, laufen über **einen** Ort: `agy_modules/connector/attachments.py`
+(`AttachmentStore` / `prepare_prompt`).
+
+| App-Format | Verarbeitung |
+| :--- | :--- |
+| `files[].uri = "data:<mime>;base64,…"` | Base64/URL-dekodiert, Magic-Bytes-MIME-Erkennung (PNG/JPEG/GIF/WebP/PDF), max. 20 MiB pro Datei, `name` fällt auf `image.png`/`attachment.<ext>` zurück |
+| `files[].uri = "media:<sha256>"` | Blob aus dem Store (über frühere Prompts angelegt); unbekannter Hash → 400 |
+| `files[].uri = "file:///abs/pfad"` | Datei (max. 20 MiB) oder Verzeichnisliste wird eingelesen; optional `?start=&end=` für Textzeilen |
+| `metadata.attachments` | Pfad-Referenzen `{name, mime, path}` (hochgeladene Dateien); werden im effektiven Prompt ergänzt |
+| `metadata.displayText/comments/page` | Unverändert gespeichert und im Transkript zurückgegeben (Quote-/Page-/Chip-Rendering) |
+
+Ablauf je Prompt (`msg_id` = Client-ID):
+
+1. Inline-Dateien landen inhaltsadressiert (SHA-256, dedupliziert, 0600) unter
+   `<meta_dir>/attachments/blobs/`; der leichte Prompt-Record (`text`,
+   `metadata`, Datei-Deskriptoren, `model_text`) liegt in
+   `attachments/prompt-records.json` — **nicht** in `connector-meta.json`
+   (das wird häufig neu geschrieben). Ein LRU-Cache (96 MiB, 32 Einträge)
+   vermeidet wiederholtes Base64-Kodieren beim Transkript-Polling.
+2. Inline-Dateien werden einmalig in
+   `<workspace>/.agy-connector-attachments/<hash>/` materialisiert (falls der
+   Workspace existiert/beschreibbar ist), sonst unter
+   `<meta_dir>/attachments/materialized/<hash>/`. `agy --print` bekommt die
+   absoluten Pfade über den effektiven `model_text` (`Attached image: \`…\``,
+   `Attached text file: …`, `Attached file: …` plus Hinweis für Bilder) und bei
+   Materialisierung außerhalb des Workspace `--add-dir <verz.>`; TUI-Bridge und
+   Peer-Proxy erhalten denselben `model_text` (Original-`text` nur ohne Anhänge).
+3. Die App-sichtbare `text` bleibt exakt der gesendete Text (`""` bei reinem
+   Bild), sodass Chips/Quotes unverändert rendern. Transkript-`GET /message`,
+   `/message/<id>`, Inbox-Payloads und SSE `session.inbox.enqueued` enthalten
+   `files: [{data, mime, name, bytes, (mention)}]` bzw. `metadata`.
+4. `reconcile_user_turns` bindet die Client-`msg_id` an den geschriebenen
+   `step_type=14`-Step über `text` **oder** `model_text` (normalisiert) und
+   persistiert die Bindung sofort (`user_idx_ids`), damit sie einen
+   Dienst-Neustart übersteht; `--print` erhält `model_text`. Fallback-Transkripte
+   (ohne DB), Export/Import und Forks hydrieren Records über die Message-ID
+   (Fork mit DB kopiert die Records auf die neuen User-Message-IDs).
+5. `POST /api/experimental/fs/write` nimmt neben dem bisherigen JSON-Modus
+   rohe `application/octet-stream`-Uploads (gestreamt in 64-KiB-Chunks, atomar
+   per Temp-Datei + `os.replace`) für `<paths.tmp>/uploads/<uuid>/<name>` an
+   und antwortet `{"location": {…}, "data": {"path": <absoluter Pfad>}}`.
+
+Limits: 20 MiB pro Anhang, 128 MiB Prompt-Body, 512 MiB Raw-Upload (413 bei
+Überschreitung). Blobs und Records sind restartfest; der Transcript-Cache-Key
+enthält `attachments.revision`.
 
 ## Fehlerpfade müssen den Body lesen
 
@@ -391,6 +442,27 @@ Beim Blättern über `cursor` trägt der Cursor `search`, Filter und
 (`advance_stage=False`) und die App nur `cursor` + `limit` senden muss.
 FTS-Treffer, die bereits im Index liegen, werden nicht zusätzlich durch
 vollständiges Parsen jeder Konversations-DB geprüft.
+
+## Leere Antigravity-Konversationen
+
+Fehlgeschlagene oder abgebrochene `agy`-Läufe können Einträge mit
+`step_count=0`, leerem Titel/Preview und einer Konversations-DB ohne
+`steps`-Zeilen hinterlassen. Antigravitys eigene TUI blendet sie über
+`step_count>0` aus; der Connector tut dasselbe:
+
+- `_summaries()`/`list_conversations()`, Suche, Stats, Projekte und
+  MCP-Listen überspringen solche Konversationen; `GET /api/session/<id>`
+  liefert für sie `404`.
+- Bleibt die Summary-Zählung hinter der DB zurück (`step_count=0`, aber
+  `steps` hat Zeilen), bleibt die Konversation sichtbar (`is_empty_conversation`
+  prüft die DB, gecacht per Datei-Stat).
+- Lokal in der App angelegte Sessions (`POST /api/session`), Session-Overrides,
+  Pending-Inbox-Prompts, Fallback-Transkripte und Forks bleiben unabhängig
+  davon sichtbar, auch vor dem ersten `agy`-Turn.
+- Der Titel-Fallback `proj · Session <8hex>` wird für wirklich leere
+  Konversationen (keine Turns) nicht mehr erfunden; sie bekommen `Konversation <id>`.
+- Nicht-destruktiv: die vorhandenen leeren Konversations-DBs/Summary-Zeilen
+  werden nur ausgeblendet, nicht gelöscht.
 
 ## Projekte, Titel und Watcher-Stabilität
 

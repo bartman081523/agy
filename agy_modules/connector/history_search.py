@@ -391,13 +391,22 @@ class HistorySearchIndex:
         if not is_low_signal_title(h_last):
             return truncate_title(h_last)
 
+        turns: Optional[List[Dict[str, Any]]] = None
         if turns_loader is not None:
             try:
-                turn_candidate = _first_meaningful_turn(turns_loader(conversation_id))
+                turns = turns_loader(conversation_id) or []
+                turn_candidate = _first_meaningful_turn(turns)
                 if turn_candidate:
                     return truncate_title(turn_candidate)
             except Exception:
-                pass
+                turns = None
+
+        # A conversation without any turns is empty (orphan/probe DB). Do not
+        # invent a `project · Session <id>` title for it; keep the neutral
+        # generic label. Conversations with turns (even low-signal ones) keep
+        # their project context fallback.
+        if turns is not None and not turns:
+            return f"Konversation {conversation_id[:8]}"
 
         project = workspace_project_name(workspace) or clean_single_line(h_project)
         if project and project != "outside-of-project":

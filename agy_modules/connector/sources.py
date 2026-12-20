@@ -967,6 +967,10 @@ class AntigravitySource:
             brain_dirs=resolved_brain,
         )
         self._cache_lock = threading.Lock()
+        self._step_count_lock = threading.Lock()
+        # Only zero-step summaries consult the conversation DB; cache by file
+        # stat so listing stays cheap and hidden orphan DBs cost one stat.
+        self._step_count_cache: Dict[str, Tuple[Tuple[int, int], Optional[int]]] = {}
         self._snapshot_cache: Dict[str, Tuple[Tuple[int, int, str], Dict[str, Any]]] = {}
         self._snapshot_order: List[str] = []
         # Incremental parse reuse: map step row key -> extracted turn(s).
@@ -1045,8 +1049,43 @@ class AntigravitySource:
         return out or self._from_files()
 
     def _summaries(self) -> List[ConversationMeta]:
-        items = self._raw_summaries()
+        items = [item for item in self._raw_summaries()
+                 if not self.is_empty_conversation(item)]
         return [self._with_resolved_title(item) for item in items]
+
+    def _db_step_count_cached(self, conversation_id: str) -> Optional[int]:
+        """Conversation-DB step count cached by file stat (None when no DB)."""
+        path = self._db_path(conversation_id)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        key = (stat.st_mtime_ns, stat.st_size)
+        with self._step_count_lock:
+            cached = self._step_count_cache.get(conversation_id)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+        count = self.step_count(conversation_id)
+        with self._step_count_lock:
+            if len(self._step_count_cache) > 4096:
+                self._step_count_cache.clear()
+            self._step_count_cache[conversation_id] = (key, count)
+        return count
+
+    def is_empty_conversation(self, meta: ConversationMeta) -> bool:
+        """True for empty Antigravity conversations that should stay hidden.
+
+        Failed or probe `agy` runs can leave summary rows with ``step_count=0``,
+        blank title/preview and a conversation DB without any steps. The TUI
+        hides these (``step_count>0``); the connector must too. A conversation
+        with actual DB steps stays visible even when the summary index lags.
+        """
+        if meta.step_count > 0:
+            return False
+        if (meta.title or "").strip() or (meta.preview or "").strip():
+            return False
+        db_steps = self._db_step_count_cached(meta.conversation_id)
+        return db_steps is None or db_steps <= 0
 
     def _from_files(self) -> List[ConversationMeta]:
         """Fallback when the summaries DB is missing: use file mtimes."""
@@ -1217,7 +1256,7 @@ class AntigravitySource:
         results: List[Tuple[ConversationMeta, history_search.HistoryHit]] = []
         for cid, hit in hits_by_cid.items():
             meta = by_cid.get(cid) or self.meta(cid)
-            if meta is None:
+            if meta is None or self.is_empty_conversation(meta):
                 continue
             if not _within_window(max(meta.last_modified_ms, hit.last_activity_ms)):
                 continue
@@ -1428,7 +1467,8 @@ class AntigravitySource:
         )
 
     def count(self) -> int:
-        return len(self._raw_summaries())
+        return sum(1 for item in self._raw_summaries()
+                   if not self.is_empty_conversation(item))
 
     def meta(self, conversation_id: str) -> Optional[ConversationMeta]:
         for item in self._raw_summaries():

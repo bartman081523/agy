@@ -3,6 +3,8 @@
 The contract shapes here are the ones read from a live server's `/openapi.json`;
 these tests keep the mapping honest, not the upstream schema.
 """
+import base64
+import hashlib
 import http.client
 import json
 import os
@@ -17,6 +19,7 @@ import urllib.error
 import urllib.request
 from base64 import b64encode
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import quote
 
 from agy_modules.connector import accounts_catalog, schema, tui_bridge
@@ -6085,6 +6088,1110 @@ def _rich_steps_db(path, rows, *, cid=None, trajectory_id=None,
                     (blob,))
     con.commit()
     con.close()
+
+
+class TestPromptAttachments(unittest.TestCase):
+    """End-to-end attachment support for the OpenCode App wire format.
+
+    Covers inline images (with and without a name), pasted text, PDFs,
+    binaries, `media:` refs, `file://` refs, path references with quote/page
+    metadata, raw `fs/write` uploads, transcript/inbox/export/import/fork
+    propagation, restart persistence, the media route, TUI/print execution,
+    peer proxying and size limits.
+    """
+
+    PNG_BYTES = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "conversations")
+        self.ws_dir = os.path.join(self.tmp.name, "workspace")
+        os.makedirs(self.conv_dir)
+        os.makedirs(self.ws_dir)
+        self.summaries = os.path.join(self.tmp.name, "summaries.db")
+        self.log = os.path.join(self.tmp.name, "calls.jsonl")
+        self.db_mode = os.path.join(self.tmp.name, "write-db")
+        Path(self.db_mode).write_text("1", encoding="utf-8")
+        self.fake = os.path.join(self.tmp.name, "fake-agy.py")
+        self._write_fake()
+        self._reset_dbs()
+        self.server = None
+        self._start_server()
+
+    def tearDown(self):
+        self._stop_server()
+        self.tmp.cleanup()
+        self.state_dir.cleanup()
+
+    # -- harness ----------------------------------------------------------
+
+    def _write_fake(self):
+        script = '''#!/usr/bin/env python3
+import json, os, sqlite3, sys
+
+CONV_DIR = __CONV_DIR__
+LOG = __LOG__
+DB_MODE = __DB_MODE__
+CID = __CID__
+
+def varint(value):
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def pb(field, text):
+    data = text.encode("utf-8")
+    return varint((field << 3) | 2) + varint(len(data)) + data
+
+def pb_bytes(field, payload):
+    return varint((field << 3) | 2) + varint(len(payload)) + payload
+
+def pb_ts(seconds):
+    inner = b"\\x08" + varint(int(seconds))
+    return varint((1 << 3) | 2) + varint(len(inner)) + inner
+
+args = sys.argv[1:]
+text = ""
+conv = None
+add_dirs = []
+i = 0
+while i < len(args):
+    if args[i] == "--conversation" and i + 1 < len(args):
+        conv = args[i + 1]
+        i += 2
+    elif args[i] == "--print" and i + 1 < len(args):
+        text = args[i + 1]
+        i += 2
+    elif args[i] == "--add-dir" and i + 1 < len(args):
+        add_dirs.append(args[i + 1])
+        i += 2
+    else:
+        i += 1
+with open(LOG, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": args, "print": text, "conversation": conv, "add_dirs": add_dirs}) + "\\n")
+
+if not os.path.exists(DB_MODE):
+    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "Fallback " + text}}), flush=True)
+    sys.exit(0)
+
+if conv is None:
+    conv = CID
+os.makedirs(CONV_DIR, exist_ok=True)
+path = os.path.join(CONV_DIR, conv + ".db")
+new = not os.path.exists(path)
+con = sqlite3.connect(path)
+if new:
+    con.execute("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)")
+row = con.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()
+base = int(row[0] if row and row[0] is not None else -1) + 1
+now = 1797000000 + base
+reply = "Antwort auf: " + text
+con.execute("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, ?)", (base, pb_bytes(19, pb(2, text)), pb_ts(now)))
+con.execute("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)", (base + 1, pb_bytes(20, pb(1, reply)), pb_ts(now + 1)))
+con.commit()
+con.close()
+print(json.dumps({"event": "init", "init": {"conversation_id": conv}}), flush=True)
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": reply, "conversation_id": conv}}), flush=True)
+'''
+        script = (
+            script
+            .replace("__CONV_DIR__", repr(self.conv_dir))
+            .replace("__LOG__", repr(self.log))
+            .replace("__DB_MODE__", repr(self.db_mode))
+            .replace("__CID__", repr(CID))
+        )
+        with open(self.fake, "w", encoding="utf-8") as handle:
+            handle.write(script)
+
+    def _reset_dbs(self):
+        _rich_steps_db(
+            os.path.join(self.conv_dir, f"{CID}.db"),
+            [
+                (0, 14, _pb_string(1, CID) + _pb_string(5, "Start"),
+                 _pb_timestamp(1_700_000_000)),
+                (1, 15, _pb_string(1, "Bereit"),
+                 _pb_timestamp(1_700_000_001)),
+            ],
+            cid=CID, trajectory_id="traj-attach", workspace=self.ws_dir,
+            last_user_idx=0,
+        )
+        _rich_summaries_db(self.summaries, [
+            _summary_row(
+                CID, "Attach-Test", "Start", 2,
+                "2026-12-13 09:00:00.000000000+00:00",
+                json.dumps([f"file://{self.ws_dir}"]), "proj-attach",
+                last_user_idx=0,
+                raw_summary=_raw_summary_blob(
+                    "Start", 2, "Attach-Test", 0,
+                    workspace=self.ws_dir, project_id="proj-attach"),
+            ),
+        ], _base_fts_rows(
+            CID, "Attach-Test", self.ws_dir, "proj-attach", 2,
+            chunks=[(0, 0, 1, "Start", "Bereit")],
+            header_ns=1_600_000_000_000_000_000,
+        ))
+
+    def _start_server(self, peers=None):
+        if self.server is not None:
+            self._stop_server()
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.conv_dir,
+            summaries_db=self.summaries, state_dir=self.state_dir.name,
+            agy_command=[sys.executable, self.fake], peers=peers,
+            history_db_path="", brain_dirs=[],
+        )
+        self.port = self.server.server_address[1]
+        try:
+            self.server.RequestHandlerClass.log_message = lambda *a, **k: None
+        except Exception:
+            pass
+        threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05}, daemon=True,
+        ).start()
+        time.sleep(0.05)
+
+    def _stop_server(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    def _req(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, method=method)
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, (json.loads(raw) if raw else None)
+
+    def _wait(self, sid):
+        st, payload = self._req(
+            f"/api/experimental/session/{sid}/wait", method="POST", body={})
+        self.assertEqual(st, 204, payload)
+
+    def _messages(self, sid, query="order=asc&limit=100"):
+        st, payload = self._req(f"/api/session/{sid}/message?{query}")
+        self.assertEqual(st, 200, payload)
+        return payload["data"]
+
+    def _last_call(self):
+        with open(self.log, "r", encoding="utf-8") as handle:
+            lines = [line for line in handle if line.strip()]
+        self.assertTrue(lines, "fake agy was never called")
+        return json.loads(lines[-1])
+
+    @staticmethod
+    def _data_uri(data, mime="image/png"):
+        return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+
+    # -- tests ------------------------------------------------------------
+
+    def test_image_only_prompt_is_materialized_and_kept_in_transcript(self):
+        msg_id = "msg_attach_img_1"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={
+                "id": msg_id, "text": "",
+                "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "photo.png"}],
+            },
+        )
+        self.assertEqual(st, 200, queued)
+        payload = queued["data"]["payload"]
+        self.assertEqual(payload["text"], "")
+        self.assertEqual(len(payload["files"]), 1)
+        self.assertEqual(payload["files"][0]["mime"], "image/png")
+        self.assertEqual(payload["files"][0]["name"], "photo.png")
+        self.assertEqual(payload["files"][0]["bytes"], len(self.PNG_BYTES))
+        self.assertEqual(base64.b64decode(payload["files"][0]["data"]), self.PNG_BYTES)
+
+        self._wait(f"ses_{CID}")
+        call = self._last_call()
+        self.assertIn("Attached image: `", call["print"])
+        self.assertIn("photo.png", call["print"])
+        self.assertIn("Use your file-reading tool", call["print"])
+        path = call["print"].split("Attached image: `", 1)[1].split("`", 1)[0]
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(Path(path).read_bytes(), self.PNG_BYTES)
+        self.assertTrue(path.startswith(os.path.realpath(self.ws_dir)), path)
+        self.assertEqual(call["add_dirs"], [])
+
+        msgs = self._messages(f"ses_{CID}")
+        target = next((m for m in msgs if m["id"] == msg_id), None)
+        self.assertIsNotNone(target, msgs)
+        self.assertEqual(target["text"], "")
+        self.assertEqual(len(target["files"]), 1)
+        entry = target["files"][0]
+        self.assertEqual(entry["mime"], "image/png")
+        self.assertEqual(entry["name"], "photo.png")
+        self.assertEqual(entry["bytes"], len(self.PNG_BYTES))
+        self.assertEqual(base64.b64decode(entry["data"]), self.PNG_BYTES)
+
+        st, single = self._req(f"/api/session/ses_{CID}/message/{msg_id}")
+        self.assertEqual(st, 200, single)
+        self.assertEqual(single["data"]["text"], "")
+        self.assertEqual(base64.b64decode(single["data"]["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_image_without_name_gets_default_name_and_magic_mime(self):
+        msg_id = "msg_nameless"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={
+                "id": msg_id, "text": "mit bild",
+                "files": [{"uri": self._data_uri(self.PNG_BYTES, "application/octet-stream")}],
+            },
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        call = self._last_call()
+        self.assertIn("mit bild", call["print"])
+        self.assertIn("Attached image: `", call["print"])
+        self.assertIn("image.png", call["print"])
+        user = next(m for m in self._messages(f"ses_{CID}") if m["id"] == msg_id)
+        self.assertEqual(user["text"], "mit bild")
+        self.assertEqual(user["files"][0]["name"], "image.png")
+        self.assertEqual(user["files"][0]["mime"], "image/png")
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_pasted_text_pdf_and_binary_attachments_roundtrip(self):
+        pasted = b"Notiz aus dem Clipboard\nZeile 2"
+        pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF"
+        binary = bytes(range(256))
+        files = [
+            {"uri": self._data_uri(pasted, "text/plain"), "name": "Pasted Text"},
+            {"uri": self._data_uri(pdf, "application/pdf"), "name": "bericht.pdf"},
+            {"uri": self._data_uri(binary, "application/octet-stream"), "name": "daten.bin"},
+        ]
+        msg_id = "msg_multi"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": msg_id, "text": "Siehe Anhang", "files": files},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        call = self._last_call()
+        self.assertIn("Attached text file: `", call["print"])
+        self.assertIn("Attached file: `", call["print"])
+        self.assertIn("bericht.pdf", call["print"])
+        self.assertIn("daten.bin", call["print"])
+        self.assertNotIn("Use your file-reading tool", call["print"])
+        user = next(m for m in self._messages(f"ses_{CID}") if m["id"] == msg_id)
+        self.assertEqual(user["text"], "Siehe Anhang")
+        self.assertEqual([f["name"] for f in user["files"]],
+                         ["Pasted Text", "bericht.pdf", "daten.bin"])
+        self.assertEqual([f["mime"] for f in user["files"]],
+                         ["text/plain", "application/pdf", "application/octet-stream"])
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), pasted)
+        self.assertEqual(base64.b64decode(user["files"][1]["data"]), pdf)
+        self.assertEqual(base64.b64decode(user["files"][2]["data"]), binary)
+
+    def test_path_reference_metadata_quotes_and_page_roundtrip(self):
+        notes = os.path.join(self.ws_dir, "notizen.txt")
+        Path(notes).write_text("wichtige notiz", encoding="utf-8")
+        attached_line = f"Attached file: `{notes}`"
+        text = f"Bitte lies das\n{attached_line}"
+        metadata = {
+            "displayText": "Bitte lies das",
+            "comments": [{"type": "quote", "text": "Zitat aus dem Text",
+                          "comment": "mein Kommentar"}],
+            "attachments": [{"name": "notizen.txt", "mime": "text/plain", "path": notes}],
+            "page": {"url": "https://example.org/seite", "title": "Beispiel"},
+        }
+        msg_id = "msg_path_ref"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": msg_id, "text": text, "metadata": metadata},
+        )
+        self.assertEqual(st, 200, queued)
+        self.assertEqual(queued["data"]["payload"]["metadata"], metadata)
+        self.assertNotIn("files", queued["data"]["payload"])
+        self._wait(f"ses_{CID}")
+        call = self._last_call()
+        self.assertEqual(call["print"].count(notes), 1)
+        user = next(m for m in self._messages(f"ses_{CID}") if m["id"] == msg_id)
+        self.assertEqual(user["text"], text)
+        self.assertEqual(user["metadata"], metadata)
+        self.assertNotIn("files", user)
+
+    def test_metadata_only_prompt_is_accepted(self):
+        metadata = {
+            "displayText": "",
+            "comments": [{"type": "quote", "text": "Nur ein Zitat"}],
+        }
+        msg_id = "msg_quote_only"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": msg_id, "text": "", "metadata": metadata},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        user = next(m for m in self._messages(f"ses_{CID}") if m["id"] == msg_id)
+        self.assertEqual(user["metadata"], metadata)
+
+    def test_empty_and_invalid_attachment_prompts_are_rejected(self):
+        bad_bodies = [
+            {"text": ""},
+            {"text": 5},
+            {"text": "x", "files": "nope"},
+            {"text": "", "files": [{"uri": "http://example.com/x.png"}]},
+            {"text": "", "files": [{"uri": "data:image/png;base64,@@@@"}]},
+            {"text": "", "files": [{"uri": "media:" + "0" * 64}]},
+            {"text": "x", "metadata": "nope"},
+        ]
+        for body in bad_bodies:
+            st, err = self._req(
+                f"/api/session/ses_{CID}/prompt", method="POST", body=body)
+            self.assertEqual(st, 400, (body, err))
+        self.assertFalse(os.path.exists(self.log))
+
+    def test_media_hash_reference_and_media_route(self):
+        sha = hashlib.sha256(self.PNG_BYTES).hexdigest()
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": "msg_media_1", "text": "erst",
+                  "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "a.png"}]},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        st, queued2 = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": "msg_media_2", "text": "nochmal",
+                  "files": [{"uri": f"media:{sha}", "name": "b.png"}]},
+        )
+        self.assertEqual(st, 200, queued2)
+        self._wait(f"ses_{CID}")
+        second = next(m for m in self._messages(f"ses_{CID}") if m["id"] == "msg_media_2")
+        self.assertEqual(second["files"][0]["name"], "b.png")
+        self.assertEqual(base64.b64decode(second["files"][0]["data"]), self.PNG_BYTES)
+
+        auth = "Basic " + b64encode(b"opencode:pw").decode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", f"/api/experimental/media/{sha}",
+                     headers={"Authorization": auth})
+        resp = conn.getresponse()
+        body = resp.read()
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body, self.PNG_BYTES)
+        self.assertEqual(headers.get("content-type"), "image/png")
+        self.assertEqual(headers.get("etag"), f'"{sha}"')
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", f"/api/experimental/media/{sha}",
+                     headers={"Authorization": auth, "If-None-Match": f'"{sha}"'})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 304)
+
+        st, _ = self._req(f"/api/experimental/media/{'1' * 64}")
+        self.assertEqual(st, 404)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", f"/api/experimental/media/{sha}")
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+
+    def test_attachment_persists_across_server_restart(self):
+        msg_id = "msg_restart_img"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": msg_id, "text": "",
+                  "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "persist.png"}]},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        self._stop_server()
+        self._start_server()
+        st, single = self._req(f"/api/session/ses_{CID}/message/{msg_id}")
+        self.assertEqual(st, 200, single)
+        self.assertEqual(base64.b64decode(single["data"]["files"][0]["data"]), self.PNG_BYTES)
+        self.assertEqual(single["data"]["files"][0]["name"], "persist.png")
+        msgs = self._messages(f"ses_{CID}")
+        user = next(m for m in msgs if m["id"] == msg_id)
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_fallback_transcript_without_db_keeps_attachments(self):
+        os.remove(self.db_mode)
+        client_sid = "ses_attach_fb_1"
+        st, created = self._req(
+            "/api/session", method="POST",
+            body={"id": client_sid, "location": {"directory": self.ws_dir}},
+        )
+        self.assertEqual(st, 200, created)
+        msg_id = "msg_fb_img"
+        st, queued = self._req(
+            f"/api/session/{client_sid}/prompt", method="POST",
+            body={"id": msg_id, "text": "",
+                  "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "fb.png"}]},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(client_sid)
+        call = self._last_call()
+        self.assertIn("Attached image: `", call["print"])
+        self.assertIn("fb.png", call["print"])
+        st, page = self._req(f"/api/session/{client_sid}/message?order=asc&limit=50")
+        self.assertEqual(st, 200, page)
+        user = next(m for m in page["data"] if m["id"] == msg_id)
+        self.assertEqual(user["text"], "")
+        self.assertEqual(len(user["files"]), 1)
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), self.PNG_BYTES)
+        st, single = self._req(f"/api/session/{client_sid}/message/{msg_id}")
+        self.assertEqual(st, 200, single)
+        self.assertEqual(single["data"]["files"][0]["name"], "fb.png")
+
+    def test_resume_false_inbox_payload_and_steer_keeps_attachment(self):
+        msg_id = "msg_queue_attach"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={
+                "id": msg_id, "text": "", "delivery": "queue", "resume": False,
+                "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "spaet.png"}],
+            },
+        )
+        self.assertEqual(st, 200, queued)
+        self.assertEqual(len(queued["data"]["payload"]["files"]), 1)
+        self.assertFalse(os.path.exists(self.log))
+        st, inbox = self._req(f"/api/session/ses_{CID}/inbox")
+        self.assertEqual(st, 200, inbox)
+        item = next(i for i in inbox["data"] if i["id"] == msg_id)
+        self.assertEqual(item["payload"]["files"][0]["name"], "spaet.png")
+        st, _ = self._req(
+            f"/api/session/ses_{CID}/inbox/{msg_id}", method="PATCH",
+            body={"delivery": "steer"},
+        )
+        self.assertEqual(st, 204)
+        self._wait(f"ses_{CID}")
+        call = self._last_call()
+        self.assertIn("spaet.png", call["print"])
+        user = next(m for m in self._messages(f"ses_{CID}") if m["id"] == msg_id)
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_fs_write_raw_upload_and_json_mode(self):
+        st, info = self._req("/api/info")
+        self.assertEqual(st, 200, info)
+        tmp = info["paths"]["tmp"]
+        target = os.path.join(tmp, "uploads", "u1", "notiz.txt")
+        q_path = quote(target, safe="")
+        q_ws = quote(self.ws_dir, safe="")
+        auth = "Basic " + b64encode(b"opencode:pw").decode()
+        payload = b"\x00\x01raw-upload-bytes\xff"
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/experimental/fs/write"
+            f"?location%5Bdirectory%5D={q_ws}&path={q_path}",
+            data=payload, method="POST",
+        )
+        req.add_header("Authorization", auth)
+        req.add_header("Content-Type", "application/octet-stream")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = json.loads(resp.read().decode())
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(body["data"]["path"], os.path.realpath(target))
+        self.assertEqual(Path(target).read_bytes(), payload)
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/experimental/fs/write"
+            f"?location%5Bdirectory%5D={q_ws}&path=raw-rel.txt",
+            data=b"rel-data", method="POST",
+        )
+        req.add_header("Authorization", auth)
+        req.add_header("Content-Type", "application/octet-stream")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(Path(self.ws_dir, "raw-rel.txt").read_bytes(), b"rel-data")
+
+        for bad in ("../escape.txt", "/etc/agy-connector-escape.txt"):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/experimental/fs/write"
+                f"?location%5Bdirectory%5D={q_ws}&path={quote(bad, safe='')}",
+                data=b"no", method="POST",
+            )
+            req.add_header("Authorization", auth)
+            req.add_header("Content-Type", "application/octet-stream")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=10)
+            self.assertEqual(ctx.exception.code, 403)
+
+        st, _ = self._req(
+            f"/api/experimental/fs/write?location%5Bdirectory%5D={q_ws}",
+            method="POST", body={"path": "new.txt", "content": "ok"},
+        )
+        self.assertEqual(st, 204)
+        self.assertEqual(Path(self.ws_dir, "new.txt").read_text(encoding="utf-8"), "ok")
+        st, _ = self._req(
+            f"/api/experimental/fs/write?location%5Bdirectory%5D={q_ws}",
+            method="POST", body={"path": "../escape.txt", "content": "no"},
+        )
+        self.assertEqual(st, 403)
+
+    def test_attachment_and_body_size_limits(self):
+        import agy_modules.connector.attachments as attachment_module
+        import agy_modules.connector.server as server_module
+        old_att = attachment_module.MAX_ATTACHMENT_BYTES
+        old_body = server_module.MAX_PROMPT_BODY_BYTES
+        try:
+            attachment_module.MAX_ATTACHMENT_BYTES = 10
+            st, err = self._req(
+                f"/api/session/ses_{CID}/prompt", method="POST",
+                body={"id": "msg_too_big", "text": "",
+                      "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "big.png"}]},
+            )
+            self.assertEqual(st, 400, err)
+        finally:
+            attachment_module.MAX_ATTACHMENT_BYTES = old_att
+        try:
+            server_module.MAX_PROMPT_BODY_BYTES = 64
+            st, err = self._req(
+                f"/api/session/ses_{CID}/prompt", method="POST",
+                body={"id": "msg_body_big", "text": "x" * 200},
+            )
+            self.assertEqual(st, 413, err)
+        finally:
+            server_module.MAX_PROMPT_BODY_BYTES = old_body
+
+    def test_fork_keeps_user_attachment_records(self):
+        msg_id = "msg_fork_img"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": msg_id, "text": "Bild",
+                  "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "fork.png"}]},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        parent_msgs = self._messages(f"ses_{CID}")
+        st, forked = self._req(
+            f"/api/session/ses_{CID}/fork", method="POST", body={})
+        self.assertEqual(st, 200, forked)
+        fork_sid = forked["data"]["id"]
+        fork_msgs = self._messages(fork_sid)
+        user = next(m for m in fork_msgs if m["type"] == "user" and m["text"] == "Bild")
+        self.assertEqual(len(user["files"]), 1)
+        self.assertEqual(user["files"][0]["name"], "fork.png")
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), self.PNG_BYTES)
+
+        # Partial fork before the assistant reply still keeps the attachment.
+        user_pos = next(i for i, m in enumerate(parent_msgs) if m["id"] == msg_id)
+        reply = next(m for m in parent_msgs[user_pos + 1:] if m["type"] == "assistant")
+        st, forked_part = self._req(
+            f"/api/session/ses_{CID}/fork", method="POST",
+            body={"before": reply["id"]},
+        )
+        self.assertEqual(st, 200, forked_part)
+        part_msgs = self._messages(forked_part["data"]["id"])
+        part_user = next(m for m in part_msgs if m["type"] == "user" and m["text"] == "Bild")
+        self.assertEqual(base64.b64decode(part_user["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_export_import_preserves_attachment_payloads(self):
+        msg_id = "msg_export_img"
+        st, queued = self._req(
+            f"/api/session/ses_{CID}/prompt", method="POST",
+            body={"id": msg_id, "text": "Export Bild",
+                  "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "export.png"}]},
+        )
+        self.assertEqual(st, 200, queued)
+        self._wait(f"ses_{CID}")
+        st, exported = self._req(f"/api/experimental/session/ses_{CID}/export")
+        self.assertEqual(st, 200, exported)
+        exported_user = next(
+            m for m in exported["data"]["messages"]
+            if m["type"] == "user" and m["id"] == msg_id
+        )
+        self.assertEqual(base64.b64decode(exported_user["files"][0]["data"]), self.PNG_BYTES)
+        st, imported = self._req(
+            "/api/experimental/session/import", method="POST",
+            body=exported["data"],
+        )
+        self.assertEqual(st, 200, imported)
+        imp_sid = imported["data"]["id"]
+        st, page = self._req(f"/api/session/{imp_sid}/message?order=asc&limit=50")
+        self.assertEqual(st, 200, page)
+        imp_user = next(m for m in page["data"] if m["type"] == "user" and m["id"] == msg_id)
+        self.assertEqual(imp_user["text"], "Export Bild")
+        self.assertEqual(imp_user["files"][0]["name"], "export.png")
+        self.assertEqual(base64.b64decode(imp_user["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_tui_bridge_receives_effective_prompt_with_attachment(self):
+        from unittest import mock
+        state = self.server.connector_state
+        old_interval = state._tui_poll_interval
+        old_settle = state._tui_settle_seconds
+        state._tui_poll_interval = 0.05
+        state._tui_settle_seconds = 0.2
+        captured = {}
+        db_path = os.path.join(self.conv_dir, f"{CID}.db")
+
+        def fake_send(conversation, text, directory=None):
+            captured["text"] = text
+            con = sqlite3.connect(db_path)
+            base = con.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()[0] + 1
+            now = 1797000000 + base
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, 14, 3, ?, ?)",
+                (base, _pb_bytes(19, _pb_string(2, text)), _pb_timestamp(now)),
+            )
+            con.execute(
+                "INSERT INTO steps (idx, step_type, status, step_payload, metadata) "
+                "VALUES (?, 15, 3, ?, ?)",
+                (base + 1, _pb_bytes(20, _pb_string(1, "TUI Antwort")),
+                 _pb_timestamp(now + 1)),
+            )
+            con.commit()
+            con.close()
+            return True, ""
+
+        msg_id = "msg_tui_img"
+        try:
+            with mock.patch.object(tui_bridge, "has_live_tui", return_value=True), \
+                 mock.patch.object(tui_bridge, "send_tui_prompt", side_effect=fake_send), \
+                 mock.patch.object(tui_bridge, "ping_tui", return_value={"pty_busy": False}):
+                st, queued = self._req(
+                    f"/api/session/ses_{CID}/prompt", method="POST",
+                    body={
+                        "id": msg_id, "text": "TUI Bild",
+                        "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "tui.png"}],
+                    },
+                )
+                self.assertEqual(st, 200, queued)
+                self._wait(f"ses_{CID}")
+        finally:
+            state._tui_poll_interval = old_interval
+            state._tui_settle_seconds = old_settle
+        self.assertIn("Attached image: `", captured["text"])
+        self.assertIn("tui.png", captured["text"])
+        user = next(m for m in self._messages(f"ses_{CID}") if m["id"] == msg_id)
+        self.assertEqual(base64.b64decode(user["files"][0]["data"]), self.PNG_BYTES)
+
+    def test_peer_proxy_forwards_attachment_prompt(self):
+        captured = {}
+
+        class FakePeer:
+            name = "tablet"
+            url = "http://tablet:47800"
+            timeout = 2.5
+
+            def owns(self, sid):
+                return sid.startswith("ses_tablet~")
+
+            def qualify(self, sid):
+                return sid.replace("ses_", "ses_tablet~", 1)
+
+            def unqualify(self, sid):
+                return "ses_" + sid.split("~", 1)[1]
+
+            def forward(self, method, local_path, query_string="", body=None,
+                        content_type=None, timeout=None):
+                captured.update({
+                    "method": method, "path": local_path, "query": query_string,
+                    "body": body, "content_type": content_type, "timeout": timeout,
+                })
+                return 200, json.dumps({"data": {"id": "ses_data"}}).encode(), "application/json"
+
+        self._stop_server()
+        self._start_server(peers=[FakePeer()])
+        body = {
+            "id": "msg_peer_img", "text": "Ueber Peer",
+            "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "peer.png"}],
+        }
+        st, payload = self._req(
+            f"/api/session/ses_tablet~{CID}/prompt", method="POST", body=body)
+        self.assertEqual(st, 200, payload)
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], f"/api/session/ses_{CID}/prompt")
+        self.assertEqual(captured["content_type"], "application/json")
+        self.assertGreaterEqual(captured["timeout"], 60.0)
+        forwarded = json.loads(captured["body"].decode("utf-8"))
+        self.assertEqual(forwarded["files"][0]["name"], "peer.png")
+        self.assertTrue(forwarded["files"][0]["uri"].startswith("data:image/png;base64,"))
+
+    def test_materialization_outside_workspace_uses_add_dir(self):
+        from agy_modules.connector.attachments import AttachmentStore
+        store = AttachmentStore(Path(self.state_dir.name) / "direct-store")
+        prepared = store.prepare_prompt(
+            {"text": "Direkt",
+             "files": [{"uri": self._data_uri(self.PNG_BYTES), "name": "outside.png"}]},
+            msg_id="msg_direct", conversation=CID, workspace_dir=None,
+        )
+        self.assertFalse(prepared.materialized_in_workspace)
+        self.assertTrue(prepared.materialized_dir and os.path.isdir(prepared.materialized_dir))
+        self.assertTrue(os.path.isfile(os.path.join(prepared.materialized_dir, "outside.png")))
+        self.assertTrue(prepared.model_text.startswith("Direkt\nAttached image: `"))
+        self.assertEqual(store.add_dirs_for_record("msg_direct"), [prepared.materialized_dir])
+        tricky = store.prepare_prompt(
+            {"text": "Pfad", "files": [{"uri": self._data_uri(self.PNG_BYTES),
+                                        "name": "../../evil.png"}]},
+            msg_id="msg_tricky", conversation=CID, workspace_dir=None,
+        )
+        self.assertTrue(os.path.isfile(os.path.join(tricky.materialized_dir, "evil.png")))
+        self.assertEqual(os.path.dirname(tricky.materialized_dir), os.path.realpath(
+            str(store.materialized_root)))
+
+
+class TestEmptyConversationVisibility(unittest.TestCase):
+    """Empty Antigravity conversations must not show up as ``agy · Session ...``.
+
+    Real failure: leftover empty conversation DBs (``step_count=0``, zero rows
+    in ``steps``, blank title/preview) were listed by the connector as many
+    untitled ``<project> · Session <8hex>`` sessions although Antigravity's own
+    TUI hides them (``step_count>0``). The connector must hide them while
+    keeping real conversations and freshly created local App sessions visible.
+    """
+
+    REAL = "f0000001-1111-4000-8000-000000000001"
+    EMPTY_DB = "f0000002-2222-4000-8000-000000000002"
+    EMPTY_NO_DB = "f0000003-3333-4000-8000-000000000003"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "conversations")
+        self.ws_real = os.path.join(self.tmp.name, "workspace-real")
+        self.ws_empty = os.path.join(self.tmp.name, "agy")
+        os.makedirs(self.conv_dir)
+        os.makedirs(self.ws_real)
+        os.makedirs(self.ws_empty)
+        self.summaries = os.path.join(self.tmp.name, "conversation_summaries.db")
+        self.server = None
+        self.port = 0
+
+    def tearDown(self):
+        self._stop()
+        self.tmp.cleanup()
+        self.state_dir.cleanup()
+
+    def _start(self, agy_command=None):
+        self._stop()
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.conv_dir,
+            summaries_db=self.summaries, state_dir=self.state_dir.name,
+            agy_command=agy_command or ["true"],
+            history_db_path="", brain_dirs=[],
+        )
+        self.port = self.server.server_address[1]
+        threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05}, daemon=True,
+        ).start()
+        time.sleep(0.08)
+
+    def _stop(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+    def _req(self, path, method="GET", body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=data, method=method,
+        )
+        req.add_header("Authorization", "Basic " + b64encode(b"opencode:pw").decode())
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as err:
+            raw = err.read()
+            return err.code, (json.loads(raw) if raw else None)
+
+    def test_list_search_stats_projects_and_get_hide_empty_conversations(self):
+        _rich_steps_db(os.path.join(self.conv_dir, f"{self.REAL}.db"), [
+            (0, 14, _pb_string(1, self.REAL) + _pb_string(5, "Echte Frage")),
+            (1, 15, _pb_string(1, "Echte Antwort")),
+        ], cid=self.REAL, workspace=self.ws_real, last_user_idx=0)
+        # Exactly what the failed/probe `agy` runs left behind: a DB with 0 steps.
+        _rich_steps_db(os.path.join(self.conv_dir, f"{self.EMPTY_DB}.db"), [],
+                       cid=self.EMPTY_DB, workspace=self.ws_empty, last_user_idx=0)
+        real_ws = json.dumps([f"file://{self.ws_real}"])
+        empty_ws = json.dumps([f"file://{self.ws_empty}"])
+        _rich_summaries_db(
+            self.summaries,
+            [
+                _summary_row(self.REAL, "Echte Unterhaltung", "Echte Frage", 2,
+                             "2026-12-13 09:00:00+00:00", real_ws, "p-real"),
+                _summary_row(self.EMPTY_DB, "", "", 0,
+                             "2026-12-17 20:35:45+00:00", empty_ws, "p-empty"),
+                _summary_row(self.EMPTY_NO_DB, "", "", 0,
+                             "2026-12-17 20:35:46+00:00", empty_ws, "p-empty"),
+            ],
+            _base_fts_rows(self.EMPTY_DB, "", self.ws_empty, "agyprobe", 0,
+                           header_ns=1_797_206_400_000_000_000)
+            + _base_fts_rows(
+                self.REAL, "Echte Unterhaltung", self.ws_real, "workspace-real", 2,
+                chunks=[(0, 0, 1, "Echte Frage", "Echte Antwort")],
+                header_ns=1_797_206_300_000_000_000,
+            ),
+        )
+        self._start()
+        try:
+            st, listing = self._req("/api/session?limit=50")
+            self.assertEqual(st, 200, listing)
+            ids = [item["id"] for item in listing["data"]]
+            self.assertEqual(ids, [f"ses_{self.REAL}"],
+                             f"empty conversations leaked into session list: {listing['data']}")
+            self.assertNotIn("· Session", listing["data"][0]["title"])
+
+            # FTS for the empty conversation (project/workspace match) must be filtered too.
+            st, searched = self._req("/api/session?search=agyprobe&limit=50")
+            self.assertEqual(st, 200, searched)
+            self.assertEqual(searched["data"], [],
+                             f"empty conversation matched search: {searched['data']}")
+
+            st, stats = self._req("/api/experimental/session/stats")
+            self.assertEqual(st, 200, stats)
+            self.assertEqual(stats["data"]["sessions"], 1, stats)
+
+            st, projects = self._req("/api/project")
+            self.assertEqual(st, 200, projects)
+            canonical_dirs = {os.path.abspath(p.get("canonical") or "") for p in projects}
+            self.assertIn(os.path.abspath(self.ws_real), canonical_dirs)
+            self.assertNotIn(os.path.abspath(self.ws_empty), canonical_dirs,
+                             f"project created only by empty conversation: {projects}")
+
+            st, got = self._req(f"/api/session/ses_{self.EMPTY_DB}")
+            self.assertEqual(st, 404, got)
+        finally:
+            self._stop()
+
+    def test_new_app_session_and_summary_lag_stay_visible_while_empty_is_hidden(self):
+        lag = "f0000004-4444-4000-8000-000000000004"
+        empty = "f0000005-5555-4000-8000-000000000005"
+        _steps_db(os.path.join(self.conv_dir, f"{lag}.db"), [
+            (0, 14, _pb_string(1, lag) + _pb_string(5, "Späte Frage")),
+            (1, 15, _pb_string(1, "Späte Antwort")),
+        ])
+        _steps_db(os.path.join(self.conv_dir, f"{empty}.db"), [])
+        _summaries_db(self.summaries, [
+            # Summary index lagged behind the conversation DB (step_count still 0).
+            (lag, "", "", 0, "2026-12-18 09:00:00+00:00",
+             json.dumps([f"file://{self.ws_real}"]), "p-lag"),
+            (empty, "", "", 0, "2026-12-18 09:01:00+00:00",
+             json.dumps([f"file://{self.ws_empty}"]), "p-empty"),
+        ])
+        self._start()
+        try:
+            st, created = self._req("/api/session", method="POST", body={
+                "title": "Neue App-Session",
+                "location": {"directory": self.ws_real},
+            })
+            self.assertEqual(st, 200, created)
+            sid = created["data"]["id"]
+
+            # resume:false queues a prompt without starting agy; the fresh local
+            # App session must still be visible before any Antigravity turn exists.
+            st, queued = self._req(
+                f"/api/session/{sid}/prompt", method="POST",
+                body={"id": "msg_pending", "text": "Warten",
+                      "delivery": "queue", "resume": False},
+            )
+            self.assertEqual(st, 200, queued)
+
+            st, listing = self._req("/api/session?limit=50")
+            self.assertEqual(st, 200, listing)
+            ids = {item["id"] for item in listing["data"]}
+            self.assertIn(sid, ids,
+                          f"new local App session hidden before first turn: {listing['data']}")
+            self.assertIn(f"ses_{lag}", ids,
+                          f"conversation with DB steps but lagging summary hidden: {listing['data']}")
+            self.assertNotIn(f"ses_{empty}", ids,
+                             f"empty conversation leaked into listing: {listing['data']}")
+            by_id = {item["id"]: item for item in listing["data"]}
+            self.assertEqual(by_id[sid]["title"], "Neue App-Session")
+            self.assertNotIn("· Session", by_id[sid]["title"])
+        finally:
+            self._stop()
+
+    def test_empty_conversation_title_never_uses_project_session_fallback(self):
+        empty = "f0000006-6666-4000-8000-000000000006"
+        low = "f0000007-7777-4000-8000-000000000007"
+        _steps_db(os.path.join(self.conv_dir, f"{empty}.db"), [])
+        _steps_db(os.path.join(self.conv_dir, f"{low}.db"), [
+            (0, 14, _pb_string(1, low) + _pb_string(5, "Antworte nur mit: OK")),
+        ])
+        ws = json.dumps([f"file://{self.ws_empty}"])
+        _summaries_db(self.summaries, [
+            (empty, "", "", 0, "2026-12-17 20:35:45+00:00", ws, "p-empty"),
+            (low, "", "Antworte nur mit: OK", 1, "2026-12-17 20:35:46+00:00", ws, "p-low"),
+        ])
+        source = AntigravitySource(
+            self.conv_dir, self.summaries, history_db_path="", brain_dirs=[],
+        )
+        meta = source.meta(empty)
+        self.assertIsNotNone(meta)
+        title = meta.display_title
+        self.assertNotIn("· Session", title,
+                         f"empty conversation got invented project·Session title: {title!r}")
+        self.assertTrue(title.startswith("Konversation "), title)
+
+        listed = source.list_conversations(limit=10)
+        self.assertEqual([m.conversation_id for m in listed], [low],
+                         f"empty conversation listed: {[m.conversation_id for m in listed]}")
+        low_meta = source.meta(low)
+        self.assertIn("agy", low_meta.display_title,
+                      f"non-empty low-signal conversation lost project context: "
+                      f"{low_meta.display_title!r}")
+        self.assertEqual(source.count(), 1)
+
+    def test_failed_prompt_orphan_empty_conversation_stays_hidden_and_untitled(self):
+        orphan = "f0000008-8888-4000-8000-000000000008"
+        log = os.path.join(self.tmp.name, "calls.jsonl")
+        _summaries_db(self.summaries, [])
+        fake = os.path.join(self.tmp.name, "fake-agy.py")
+        script = """#!/usr/bin/env python3
+import json, os, sqlite3, sys
+args = sys.argv[1:]
+text = args[args.index('--print') + 1]
+conv = args[args.index('--conversation') + 1] if '--conversation' in args else None
+open(%(log)r, 'a').write(json.dumps({'argv': args, 'conversation': conv}) + chr(10))
+cid = conv or %(orphan)r
+if conv is None:
+    path = os.path.join(%(conv_dir)r, cid + '.db')
+    con = sqlite3.connect(path)
+    con.execute('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)')
+    con.commit()
+    con.close()
+    s = sqlite3.connect(%(summaries)r)
+    s.execute('INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, project_id) VALUES (?,?,?,?,?,?,?)',
+              (cid, '', '', 0, '2026-12-18 10:00:00+00:00', json.dumps(['file://' + %(ws_empty)r]), 'p-empty'))
+    s.commit()
+    s.close()
+print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)
+print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'quota wall', 'conversation_id': cid}}), flush=True)
+""" % {"log": log, "orphan": orphan, "conv_dir": self.conv_dir,
+       "summaries": self.summaries, "ws_empty": self.ws_empty}
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(fake, 0o755)
+        self._start(agy_command=[sys.executable, fake])
+        try:
+            st, created = self._req("/api/session", method="POST", body={
+                "location": {"directory": self.ws_real},
+            })
+            self.assertEqual(st, 200, created)
+            sid = created["data"]["id"]
+            st, _ = self._req(
+                f"/api/session/{sid}/prompt", method="POST",
+                body={"id": "msg_fail", "text": "Bitte antworten"},
+            )
+            self.assertEqual(st, 200)
+            st, _ = self._req(f"/api/experimental/session/{sid}/wait", method="POST", body={})
+            self.assertEqual(st, 204)
+
+            st, listing = self._req("/api/session?limit=50")
+            self.assertEqual(st, 200, listing)
+            ids = [item["id"] for item in listing["data"]]
+            self.assertEqual(ids, [sid],
+                             f"orphan empty conversation surfaced as separate session: "
+                             f"{listing['data']}")
+            self.assertNotIn("· Session", listing["data"][0]["title"],
+                             f"empty bound conversation got project·Session title: "
+                             f"{listing['data'][0]}")
+            self.assertEqual(listing["data"][0]["title"], "Neue Antigravity-Session")
+        finally:
+            self._stop()
+
+    def test_service_only_prompts_do_not_surface_orphan_empty_conversations(self):
+        created_cid = "f0000009-9999-4000-8000-000000000009"
+        log = os.path.join(self.tmp.name, "calls.jsonl")
+        _summaries_db(self.summaries, [])
+        fake = os.path.join(self.tmp.name, "fake-agy-ok.py")
+        script = """#!/usr/bin/env python3
+import json, os, sqlite3, sys
+args = sys.argv[1:]
+prompt = args[args.index('--print') + 1]
+conv = args[args.index('--conversation') + 1] if '--conversation' in args else None
+open(%(log)r, 'a').write(json.dumps({'argv': args, 'conversation': conv}) + chr(10))
+cid = conv or %(created)r
+path = os.path.join(%(conv_dir)r, cid + '.db')
+new = not os.path.exists(path)
+con = sqlite3.connect(path)
+if new:
+    con.execute('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0)')
+def varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7f
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+def pb(field, text):
+    data = text.encode('utf-8')
+    return varint((field << 3) | 2) + varint(len(data)) + data
+row = con.execute('SELECT COALESCE(MAX(idx), -1) FROM steps').fetchone()
+base = int(row[0] if row and row[0] is not None else -1) + 1
+con.execute('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)',
+            (base, pb(1, cid) + pb(5, prompt)))
+con.execute('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)',
+            (base + 1, pb(1, 'Antwort: ' + prompt)))
+con.commit()
+con.close()
+print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)
+print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'Antwort: ' + prompt, 'conversation_id': cid}}), flush=True)
+""" % {"log": log, "created": created_cid, "conv_dir": self.conv_dir}
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(fake, 0o755)
+        self._start(agy_command=[sys.executable, fake])
+        try:
+            st, created = self._req("/api/session", method="POST", body={
+                "location": {"directory": self.ws_real},
+            })
+            self.assertEqual(st, 200, created)
+            sid = created["data"]["id"]
+            for msg_id, text in (("msg_one", "Erste App-Frage"),
+                                 ("msg_two", "Zweite App-Frage")):
+                st, _ = self._req(
+                    f"/api/session/{sid}/prompt", method="POST",
+                    body={"id": msg_id, "text": text},
+                )
+                self.assertEqual(st, 200)
+                st, _ = self._req(
+                    f"/api/experimental/session/{sid}/wait", method="POST", body={},
+                )
+                self.assertEqual(st, 204)
+
+            with open(log, encoding="utf-8") as fh:
+                calls = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIsNone(calls[0]["conversation"])
+            self.assertEqual(calls[1]["conversation"], created_cid)
+
+            db_files = [n for n in os.listdir(self.conv_dir) if n.endswith(".db")]
+            self.assertEqual(db_files, [f"{created_cid}.db"],
+                             f"prompts created extra conversation DBs: {db_files}")
+
+            st, listing = self._req("/api/session?limit=50")
+            self.assertEqual(st, 200, listing)
+            self.assertEqual([item["id"] for item in listing["data"]], [sid],
+                             f"service-only prompts surfaced extra sessions: {listing['data']}")
+            self.assertNotIn("· Session", listing["data"][0]["title"])
+            self.assertEqual(listing["data"][0]["title"], "Erste App-Frage")
+        finally:
+            self._stop()
 
 
 if __name__ == "__main__":

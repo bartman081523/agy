@@ -65,6 +65,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -77,7 +78,12 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 def URL_HOST(url: str) -> str:
     return urlparse(url).hostname or url
 
-from . import accounts_catalog, history_search, schema, tui_bridge
+from . import accounts_catalog, attachments as attachment_store, history_search, schema, tui_bridge
+from .attachments import (
+    AttachmentError,
+    MAX_PROMPT_BODY_BYTES,
+    MAX_UPLOAD_BYTES,
+)
 from .lan import PEER_HOP_HEADER, Peer, PeerRegistry, PeerStore
 from .meta_store import (
     DEFAULT_CONV_DIR,
@@ -327,6 +333,7 @@ class ConnectorState:
         self.credentials = CredentialStore(directory=state_dir)
         resolved_meta = Path(meta_dir) if meta_dir else resolve_meta_dir(state_dir, str(source.conv_dir))
         self.meta_store = ConnectorMetaStore(directory=resolved_meta)
+        self.attachments = attachment_store.AttachmentStore(directory=resolved_meta)
         self.shells = ShellManager(tmp_dir=self.tmp_dir)
         self.mcp_config_path = mcp_config_path
         self.skill_dirs = list(skill_dirs) if skill_dirs is not None else []
@@ -655,7 +662,10 @@ class ConnectorState:
     def admit_inbox_prompt(self, session_id_value: str, conversation: str,
                            msg_id: str, text: str, queued_item: Dict[str, Any],
                            min_idx: int, hide_from_inbox: bool = False,
-                           auto_run: bool = True) -> None:
+                           auto_run: bool = True,
+                           model_text: Optional[str] = None,
+                           files: Optional[List[Dict[str, Any]]] = None,
+                           metadata: Optional[Dict[str, Any]] = None) -> None:
         """Record a prompt submitted by the App so its SQLite step keeps `msg_id`."""
         with self._lock:
             self._pending_inbox_seq += 1
@@ -664,6 +674,9 @@ class ConnectorState:
                 "item": queued_item,
                 "conversation": conversation,
                 "text": text,
+                "model_text": model_text,
+                "files": list(files or []),
+                "metadata": dict(metadata) if metadata else None,
                 "min_idx": min_idx,
                 "delivered": False,
                 "cancelled": False,
@@ -784,10 +797,18 @@ class ConnectorState:
                 if entry["conversation"] == conversation and entry["bound_idx"] is None
             ]
             for _sid, entry in entries_for_conv:
-                want = " ".join(entry["text"].split())
-                match_idx = self._find_matching_user_idx_locked(
-                    conversation, user_turns, entry["min_idx"], want, exact=True
-                )
+                candidates: List[str] = []
+                for raw in (entry.get("model_text"), entry.get("text")):
+                    norm_candidate = " ".join(str(raw or "").split())
+                    if norm_candidate and norm_candidate not in candidates:
+                        candidates.append(norm_candidate)
+                match_idx = None
+                for want in candidates:
+                    match_idx = self._find_matching_user_idx_locked(
+                        conversation, user_turns, entry["min_idx"], want, exact=True
+                    )
+                    if match_idx is not None:
+                        break
                 if match_idx is not None:
                     self._user_idx_ids[(conversation, match_idx)] = entry["item"]["id"]
                     entry["bound_idx"] = match_idx
@@ -798,10 +819,18 @@ class ConnectorState:
             for _sid, entry in entries_for_conv:
                 if entry["bound_idx"] is not None or not entry["delivered"]:
                     continue
-                want = " ".join(entry["text"].split())
-                match_idx = self._find_matching_user_idx_locked(
-                    conversation, user_turns, entry["min_idx"], want, exact=False
-                )
+                candidates = []
+                for raw in (entry.get("model_text"), entry.get("text")):
+                    norm_candidate = " ".join(str(raw or "").split())
+                    if norm_candidate and norm_candidate not in candidates:
+                        candidates.append(norm_candidate)
+                match_idx = None
+                for want in candidates:
+                    match_idx = self._find_matching_user_idx_locked(
+                        conversation, user_turns, entry["min_idx"], want, exact=False
+                    )
+                    if match_idx is not None:
+                        break
                 if match_idx is not None:
                     self._user_idx_ids[(conversation, match_idx)] = entry["item"]["id"]
                     entry["bound_idx"] = match_idx
@@ -854,6 +883,8 @@ class ConnectorState:
                             "id": msg_id,
                             "created": int(time_obj.get("created") or 0),
                             "text": str(entry.get("text") or ""),
+                            "files": list(entry.get("files") or []),
+                            "metadata": dict(entry["metadata"]) if entry.get("metadata") else None,
                         })
         out.sort(key=lambda row: (row["min_idx"], row["seq"]))
         return out
@@ -1227,13 +1258,22 @@ class ConnectorState:
             if role == "user":
                 user_id = self.user_message_id(conversation, turn["idx"], created)
                 if not self.was_inbox_admitted(conversation, user_id):
+                    payload: Dict[str, Any] = {"text": turn["text"]}
+                    fields = self.attachments.user_message_fields(user_id)
+                    if fields is not None:
+                        ui_text, metadata, files = fields
+                        payload = {"text": ui_text}
+                        if metadata:
+                            payload["metadata"] = metadata
+                        if files:
+                            payload["files"] = files
                     self.events.publish("session.inbox.enqueued", {
                         "sessionID": session_id_value,
                         "inboxID": user_id,
                         "item": {
                             "type": "user",
                             "delivery": "steer",
-                            "payload": {"text": turn["text"]},
+                            "payload": payload,
                         },
                     })
                     self.events.publish("session.inbox.delivered", {
@@ -2101,6 +2141,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("NotFoundError", "Automation not found", 404)
         if path == "/api/experimental/blob" or path.startswith("/api/experimental/blob/"):
             return self._error("NotFoundError", "Blob not found", 404)
+        if path == "/api/experimental/media" or path.startswith("/api/experimental/media/"):
+            return self._handle_experimental_media(path[len("/api/experimental/media/"):])
         if path == "/api/experimental/artifacts":
             return self._handle_authorized_empty_list(query, wrapped=False)
         if path.startswith("/api/experimental/artifacts/"):
@@ -2370,7 +2412,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self.state.reload_peers()
         self._json({}, 204)
 
-    def _read_raw_body(self) -> Optional[bytes]:
+    def _read_raw_body(self, max_bytes: int = 4 * 1024 * 1024) -> Optional[bytes]:
         try:
             length = int(self.headers.get("content-length") or 0)
         except ValueError:
@@ -2378,7 +2420,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if length <= 0:
             self._body_consumed = True
             return b""
-        if length > 4 * 1024 * 1024:
+        if length > max_bytes:
             self._body_consumed = True
             self.close_connection = True
             self._error("InvalidRequestError", "Body too large", 413)
@@ -2426,19 +2468,21 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if peer is None:
             self._error("SessionNotFoundError", "Session not found", 404)
             return True
-        body = self._read_raw_body()
+        body = self._read_raw_body(max_bytes=MAX_PROMPT_BODY_BYTES)
         if body is None:
             return True
         local_id = peer.unqualify(sid)
         prefix = "/api/experimental/session" if match.group(1) == "api/experimental" else "/api/session"
         rest = match.group(3) or ""
         remote_path = f"{prefix}/{quote(local_id, safe='')}{rest}"
+        forward_timeout = max(float(getattr(peer, "timeout", 2.5) or 2.5), 60.0) if body else None
         status, raw, content_type = peer.forward(
             method,
             remote_path,
             query_string=raw_query,
             body=body if method in ("POST", "PUT", "PATCH", "DELETE") else None,
             content_type=self.headers.get("content-type"),
+            timeout=forward_timeout,
         )
         if status == 0:
             self._error("BadGatewayError", f"Peer {peer.name} is unreachable", 502)
@@ -2893,6 +2937,37 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self.state.events.publish("session.deleted", {"sessionID": session_id_value})
         self._json({}, 204)
 
+    def _hydrate_fallback_messages(self, session_id_value: str) -> List[Dict[str, Any]]:
+        """Copy fallback transcript and attach prompt-record files/metadata."""
+        raw = self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
+        out = copy.deepcopy(raw)
+        for message in out:
+            if not isinstance(message, dict) or message.get("type") != "user":
+                continue
+            fields = self.state.attachments.user_message_fields(str(message.get("id") or ""))
+            if fields is None:
+                continue
+            text, metadata, files = fields
+            message["text"] = text
+            if metadata:
+                message["metadata"] = metadata
+            if files:
+                message["files"] = files
+        return out
+
+    @staticmethod
+    def _strip_message_files(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep connector-meta.json small; prompt records hold the blobs."""
+        cleaned: List[Dict[str, Any]] = []
+        for message in messages:
+            if isinstance(message, dict) and "files" in message:
+                entry = copy.deepcopy(message)
+                entry.pop("files", None)
+                cleaned.append(entry)
+            else:
+                cleaned.append(message)
+        return cleaned
+
     def _handle_message_get(self, session_id_value: str, message_id: str) -> None:
         """`GET /api/session/<id>/message/<msgID>` — one message by ID."""
         if not self._authorized():
@@ -2904,9 +2979,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if self.state.source.exists(conversation):
             messages = self._conversation_messages(conversation)
         else:
-            messages = copy.deepcopy(
-                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
-            )
+            messages = self._hydrate_fallback_messages(session_id_value)
         for message in messages:
             if message["id"] == message_id:
                 return self._json({"data": message})
@@ -3008,6 +3081,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     agent_id,
                     model_ref.get("id"),
                     model_ref.get("providerID"),
+                    self.state.attachments.revision,
                 )
                 with self.state._transcript_lock:
                     cached = self.state._transcript_cache.get(conversation)
@@ -3027,7 +3101,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 ts = prev_ts + 1
             if upper_bound is not None and ts >= upper_bound and (prev_ts is None or upper_bound - 1 > prev_ts):
                 ts = upper_bound - 1
-            messages.append(schema.user_message(entry["id"], ts, entry["text"]))
+            messages.append(schema.user_message(
+                entry["id"], ts, entry["text"],
+                metadata=entry.get("metadata"), files=entry.get("files"),
+            ))
 
         for turn in turns:
             created = turn.get("time_ms")
@@ -3038,11 +3115,19 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 unbound_pos += 1
             role = turn["role"]
             if role == "user":
-                messages.append(schema.user_message(
-                    self.state.user_message_id(conversation, turn["idx"], created),
-                    created,
-                    turn["text"],
-                ))
+                uid = self.state.user_message_id(conversation, turn["idx"], created)
+                fields = self.state.attachments.user_message_fields(uid)
+                if fields is not None:
+                    ui_text, metadata, files = fields
+                    messages.append(schema.user_message(
+                        uid, created, ui_text, metadata=metadata, files=files,
+                    ))
+                else:
+                    messages.append(schema.user_message(
+                        uid,
+                        created,
+                        turn["text"],
+                    ))
             elif role == "tool":
                 tool = turn["tool"]
                 completed = created if tool["state_status"] != "running" else None
@@ -3635,27 +3720,131 @@ class ConnectorHandler(BaseHTTPRequestHandler):
     def _handle_fs_write(self, query: Dict[str, List[str]]) -> None:
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        body = self._read_json()
-        if body is None:
-            return
         root = self._fs_root(query)
-        rel = str(body.get("path") or "")
-        if not rel:
+        content_type = (self.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        is_json = content_type == "application/json" or content_type.endswith("+json")
+        if is_json:
+            body = self._read_json()
+            if body is None:
+                return
+            rel = str(body.get("path") or "")
+            if not rel:
+                return self._error("InvalidRequestError", "path is required", 400)
+            target = self._fs_resolve(root, rel)
+            if target is None:
+                return self._error("ForbiddenError", "Path must stay inside the location directory", 403)
+            content = body.get("content")
+            if not isinstance(content, str):
+                return self._error("InvalidRequestError", "content must be a string", 400)
+            encoding = body.get("encoding") or "utf-8"
+            try:
+                raw = base64.b64decode(content) if encoding == "base64" else content.encode("utf-8")
+                Path(target).parent.mkdir(parents=True, exist_ok=True)
+                Path(target).write_bytes(raw)
+            except Exception as exc:
+                return self._error("InvalidRequestError", str(exc), 400)
+            return self._json({}, 204)
+
+        # Raw octet-stream upload: the App streams local files to
+        # `<paths.tmp>/uploads/<uuid>/<name>` with the target in `?path=`.
+        rel = ((query.get("path") or [""])[0] or "").strip()
+        if not rel or "\x00" in rel:
+            self._drain_body()
             return self._error("InvalidRequestError", "path is required", 400)
-        target = self._fs_resolve(root, rel)
-        if target is None:
-            return self._error("ForbiddenError", "Path must stay inside the location directory", 403)
-        content = body.get("content")
-        if not isinstance(content, str):
-            return self._error("InvalidRequestError", "content must be a string", 400)
-        encoding = body.get("encoding") or "utf-8"
+        if os.path.isabs(rel):
+            target = os.path.realpath(rel)
+        else:
+            target = self._fs_resolve(root, rel)
+        allowed_roots = [os.path.realpath(root), os.path.realpath(self.state.tmp_dir)]
+        if target is None or not any(
+            target == allowed or target.startswith(allowed + os.sep)
+            for allowed in allowed_roots
+        ):
+            self._drain_body()
+            return self._error(
+                "ForbiddenError",
+                "Path must stay inside the location or temporary directory",
+                403,
+            )
         try:
-            raw = base64.b64decode(content) if encoding == "base64" else content.encode("utf-8")
-            Path(target).parent.mkdir(parents=True, exist_ok=True)
-            Path(target).write_bytes(raw)
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._body_consumed = True
+            self.close_connection = True
+            return self._error("InvalidRequestError", "Invalid Content-Length", 400)
+        if length > MAX_UPLOAD_BYTES:
+            self._body_consumed = True
+            self.close_connection = True
+            return self._error("InvalidRequestError", "Body too large", 413)
+        tmp_name: Optional[str] = None
+        try:
+            parent = os.path.dirname(target)
+            os.makedirs(parent, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".upload-", dir=parent)
+            remaining = length
+            with os.fdopen(fd, "wb") as handle:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        raise OSError("Unexpected end of request body")
+                    handle.write(chunk)
+                    remaining -= len(chunk)
+            self._body_consumed = True
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, target)
+            tmp_name = None
         except Exception as exc:
-            return self._error("InvalidRequestError", str(exc), 400)
-        self._json({}, 204)
+            self._body_consumed = True
+            self.close_connection = True
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            return self._error("InvalidRequestError", f"Could not write file: {exc}", 400)
+        self._json({"location": {"directory": root}, "data": {"path": target}})
+
+    def _handle_experimental_media(self, raw_hash: str) -> None:
+        """`GET /api/experimental/media/<hash>` — serve a stored attachment blob."""
+        if not self._authorized():
+            return self._error("UnauthorizedError", "Authentication required", 401)
+        blob_hash = unquote(raw_hash or "").strip()
+        data = self.state.attachments.read_blob(blob_hash) if blob_hash else None
+        if data is None:
+            return self._error("FileNotFoundError", f"Media blob not found: {blob_hash}", 404)
+        etag = f'"{blob_hash}"'
+        if_none_match = self.headers.get("If-None-Match") or ""
+        cache_headers = {
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "ETag": etag,
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Access-Control-Allow-Origin": "*",
+        }
+        if any(
+            tag.strip() == "*" or tag.strip().removeprefix("W/").removeprefix("w/") == etag
+            for tag in if_none_match.split(",")
+        ):
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            for key, value in cache_headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            return
+        mime = attachment_store.detect_mime(data, "", "")
+        inline_mimes = ("image/png", "image/jpeg", "image/gif", "image/webp")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime if mime in inline_mimes else "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        for key, value in cache_headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _handle_fs_watch(self, query: Dict[str, List[str]], *, stop: bool) -> None:
         if not self._authorized():
@@ -4488,7 +4677,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         conversation = self.state.conversation_for_session(session_id_value) or conversation
 
         meta = self.state.source.meta(conversation)
-        if meta is None:
+        if meta is None or self.state.source.is_empty_conversation(meta):
             return self._error("SessionNotFoundError", "Session not found", 404)
         self._json({"data": self.state.session_from_meta(meta)})
 
@@ -4541,9 +4730,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if has_db and conversation is not None:
             messages: List[Dict[str, Any]] = self._conversation_messages(conversation)
         else:
-            messages = copy.deepcopy(
-                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
-            )
+            messages = self._hydrate_fallback_messages(session_id_value)
         full_messages = messages
 
         effective = order
@@ -4737,6 +4924,24 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         new_sid = schema.session_id(new_cid)
         if has_db and conv is not None:
             self.state.source.fork_conversation_db(conv, new_cid, max_step_idx=cutoff_step_idx)
+            # Clone attachment records onto the fork's user-message IDs so the
+            # forked transcript renders images/files/quotes exactly like the parent.
+            for turn in turns:
+                if turn.get("role") != "user":
+                    continue
+                if cutoff_step_idx is not None and int(turn["idx"]) >= int(cutoff_step_idx):
+                    continue
+                created = turn.get("time_ms")
+                if created is None:
+                    created = turn["idx"]
+                old_uid = self.state.user_message_id(conv, turn["idx"], created)
+                rec = self.state.attachments.get_record(old_uid)
+                if rec is None:
+                    continue
+                new_uid = self.state.user_message_id(new_cid, turn["idx"], created)
+                copied = dict(rec)
+                copied["conversation"] = new_cid
+                self.state.attachments.save_record(new_uid, copied)
         now = schema.now_ms()
         directory = (parent.get("location") or {}).get("directory") or self._default_workspace_dir()
         project_id = _canonical_project_id(directory, parent.get("projectID"))
@@ -4788,7 +4993,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             "model": model_block,
         }
         if not has_db and fallback_slice is not None:
-            store_fields["fallback_messages"] = fallback_slice
+            store_fields["fallback_messages"] = self._strip_message_files(fallback_slice)
         if parent_env:
             store_fields["environment"] = parent_env
         self.state.meta_store.set_session_fields(new_sid, store_fields)
@@ -5086,9 +5291,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if conv and self.state.source.exists(conv):
             msgs = self._conversation_messages(conv)
         else:
-            msgs = copy.deepcopy(
-                self.state.meta_store.get_session(session_id_value).get("fallback_messages") or []
-            )
+            msgs = self._hydrate_fallback_messages(session_id_value)
         self._json({"data": {"info": info, "messages": msgs}})
 
     def _handle_session_import(self, query: Dict[str, List[str]]) -> None:
@@ -5103,6 +5306,38 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         new_sid = schema.session_id(new_cid)
         now = schema.now_ms()
         directory = (raw_info.get("location") or {}).get("directory") or self._location_dir(query)
+        for message in raw_msgs:
+            if not isinstance(message, dict) or message.get("type") != "user":
+                continue
+            msg_id = str(message.get("id") or "")
+            if not msg_id:
+                continue
+            raw_files = message.get("files") if isinstance(message.get("files"), list) else []
+            message_meta = message.get("metadata") if isinstance(message.get("metadata"), dict) else None
+            if not raw_files and not message_meta:
+                continue
+            prompt_body: Dict[str, Any] = {
+                "text": str(message.get("text") or ""),
+                "metadata": message_meta,
+                "files": [
+                    {
+                        "uri": f"data:{f.get('mime') or 'application/octet-stream'};base64,{f.get('data') or ''}",
+                        "name": f.get("name") or "attachment",
+                        **({"mention": f["mention"]} if "mention" in f else {}),
+                    }
+                    for f in raw_files
+                    if isinstance(f, dict) and isinstance(f.get("data"), str)
+                ],
+            }
+            try:
+                prepared = self.state.attachments.prepare_prompt(
+                    prompt_body, msg_id=msg_id, conversation=new_cid,
+                    workspace_dir=directory,
+                )
+                message.pop("files", None)
+            except AttachmentError:
+                # Keep the inline payload rather than losing it on import.
+                pass
         root, vcs = self._git_vcs_root(directory)
         project_id = _project_id_for(root)
         if os.path.isdir(directory):
@@ -5225,12 +5460,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         """
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
-        body = self._read_json()
+        body = self._read_json(max_bytes=MAX_PROMPT_BODY_BYTES)
         if body is None:
             return
-        text = (body.get("text") or "").strip()
-        if not text:
-            return self._error("InvalidRequestError", "text is required", 400)
 
         conversation = self.state.conversation_for_session(session_id_value)
         if conversation is None:
@@ -5239,6 +5471,41 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         local = self.state.lookup_session(session_id_value)
         if local is None and not self.state.source.exists(conversation):
             return self._error("SessionNotFoundError", "Session not found", 404)
+
+        raw_id = body.get("id")
+        msg_id = (
+            raw_id.strip()
+            if isinstance(raw_id, str) and raw_id.strip()
+            else schema.message_id(
+                conversation, int(time.time() * 1000) % 1_000_000, "p", schema.now_ms()
+            )
+        )
+        delivery = body.get("delivery") if body.get("delivery") in ("steer", "queue") else "steer"
+
+        # Idempotent retries must not re-parse / re-materialize a large body.
+        existing = self.state.get_admitted_prompt(session_id_value, msg_id)
+        if existing is not None:
+            return self._json({"data": existing})
+
+        snapshot = self.state._snapshot(session_id_value, conversation)
+        workspace_dir = (snapshot.get("location") or {}).get("directory") or ""
+        try:
+            prepared = self.state.attachments.prepare_prompt(
+                body,
+                msg_id=msg_id,
+                conversation=conversation,
+                workspace_dir=workspace_dir or None,
+            )
+        except AttachmentError as exc:
+            return self._error("InvalidRequestError", str(exc), 400)
+        if not prepared.has_content:
+            return self._error("InvalidRequestError", "text is required", 400)
+        text = prepared.text
+        model_text = prepared.model_text
+        transcript_files = prepared.files_payload
+        metadata = prepared.metadata
+        # `prepare_prompt` already persisted the prompt record (text, metadata,
+        # file descriptors); nothing to write here.
 
         # A staged revert settles before admitting new work (OpenCode
         # `Session.prompt` commits the revert right before admission).
@@ -5270,23 +5537,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if override_fields:
             self.state.meta_store.set_session_fields(session_id_value, override_fields)
 
-        raw_id = body.get("id")
-        msg_id = (
-            raw_id.strip()
-            if isinstance(raw_id, str) and raw_id.strip()
-            else schema.message_id(
-                conversation, int(time.time() * 1000) % 1_000_000, "p", schema.now_ms()
-            )
-        )
-        delivery = body.get("delivery") if body.get("delivery") in ("steer", "queue") else "steer"
-        existing = self.state.get_admitted_prompt(session_id_value, msg_id)
-        if existing is not None:
-            return self._json({"data": existing})
         if self.state.was_inbox_admitted(conversation, msg_id):
             return self._json({"data": schema.inbox_user(
                 msg_id, session_id_value, schema.now_ms(), text, delivery=delivery,
+                metadata=metadata, files=transcript_files,
             )})
-        queued = schema.inbox_user(msg_id, session_id_value, schema.now_ms(), text, delivery=delivery)
+        queued = schema.inbox_user(
+            msg_id, session_id_value, schema.now_ms(), text, delivery=delivery,
+            metadata=metadata, files=transcript_files,
+        )
         # `resume: false` means "queue it, do not run" — honoured by not
         # starting the worker, so the item really does wait.
         resume = body.get("resume", True) is not False
@@ -5298,16 +5557,24 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             session_id_value, conversation, msg_id, text, queued, min_idx,
             hide_from_inbox=hide_from_inbox,
             auto_run=resume,
+            model_text=model_text,
+            files=transcript_files,
+            metadata=metadata,
         )
         # Publish `enqueued` before launching the worker so `delivered` never races ahead.
         self._json({"data": queued})
+        enqueued_payload: Dict[str, Any] = {"text": text}
+        if metadata:
+            enqueued_payload["metadata"] = metadata
+        if transcript_files:
+            enqueued_payload["files"] = transcript_files
         self.state.events.publish("session.inbox.enqueued", {
             "sessionID": session_id_value,
             "inboxID": msg_id,
             "item": {
                 "type": "user",
                 "delivery": delivery,
-                "payload": {"text": text},
+                "payload": enqueued_payload,
             },
         })
         if resume:
@@ -5571,6 +5838,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             command = list(self.state.agy_command) + list(exec_flags)
             if continue_existing:
                 command += ["--conversation", conversation]
+            for add_dir in self.state.attachments.add_dirs_for_record(msg_id):
+                command += ["--add-dir", add_dir]
             command += [
                 "--print", text,
                 "--output-format", "stream-json",
@@ -5741,7 +6010,12 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         stored = self.state.meta_store.get_session(session_id_value)
         msgs = [m for m in (stored.get("fallback_messages") or [])
                 if m.get("type") != "idle"]
-        msgs.append(schema.user_message(msg_id, now, text))
+        fields = self.state.attachments.user_message_fields(msg_id)
+        if fields is not None:
+            ui_text, metadata, _files = fields
+            msgs.append(schema.user_message(msg_id, now, ui_text, metadata=metadata))
+        else:
+            msgs.append(schema.user_message(msg_id, now, text))
         if reply:
             agent_id, model_ref = self.state.session_agent_and_model(session_id_value)
             msgs.append(schema.assistant_message(
@@ -5793,7 +6067,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 interrupted = self._run_prompt(
                     session_id_value,
                     conversation,
-                    entry["text"],
+                    entry.get("model_text") or entry["text"],
                     entry["item"]["id"],
                 )
                 if interrupted:
@@ -5884,6 +6158,15 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 self.state.refresh_watched(conversation)
                 if current_conv != conversation:
                     self.state.refresh_watched(current_conv)
+                # Persist the client msg_id -> step idx binding right away so
+                # it survives a service restart even without a later transcript read.
+                try:
+                    self.state.reconcile_user_turns(
+                        current_conv,
+                        self.state.source.turns(current_conv, include_tools=True),
+                    )
+                except Exception:
+                    pass
                 return bool(run.interrupted)
             finally:
                 self.state.finish_run(session_id_value, run)
@@ -5932,7 +6215,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             self.state.events.unsubscribe(channel)
 
     # -- helpers ----------------------------------------------------------
-    def _read_json(self, allow_empty: bool = False) -> Optional[Dict[str, Any]]:
+    def _read_json(self, allow_empty: bool = False,
+                   max_bytes: int = 4 * 1024 * 1024) -> Optional[Dict[str, Any]]:
         try:
             length = int(self.headers.get("content-length") or 0)
         except ValueError:
@@ -5943,7 +6227,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 return {}
             self._error("InvalidRequestError", "Body required", 400)
             return None
-        if length > 4 * 1024 * 1024:
+        if length > max_bytes:
             self._body_consumed = True
             self.close_connection = True
             self._error("InvalidRequestError", "Body too large", 413)

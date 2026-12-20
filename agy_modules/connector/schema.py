@@ -309,7 +309,8 @@ def session_info(session_id_value: str, directory: str, created: int, updated: i
 
 
 def user_message(msg_id: str, created: int, text: str,
-                 metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                 metadata: Optional[Dict[str, Any]] = None,
+                 files: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Session.Message.User — required: id, time, text, type."""
     message: Dict[str, Any] = {
         "id": msg_id,
@@ -319,6 +320,8 @@ def user_message(msg_id: str, created: int, text: str,
     }
     if metadata:
         message["metadata"] = metadata
+    if files:
+        message["files"] = files
     return message
 
 
@@ -525,11 +528,14 @@ def command_info(name: str, description: Optional[str] = None) -> Dict[str, Any]
 
 def inbox_user(message_id: str, session_id_value: str, created: int,
                text: str, delivery: str = "queue",
-               metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+               metadata: Optional[Dict[str, Any]] = None,
+               files: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Session.Inbox.User — what `session.prompt` returns and the inbox lists."""
     payload: Dict[str, Any] = {"text": text}
     if metadata:
         payload["metadata"] = metadata
+    if files:
+        payload["files"] = files
     return {
         "id": message_id,
         "sessionID": session_id_value,
