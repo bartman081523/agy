@@ -2457,6 +2457,157 @@ sys.exit(2)
                 self.assertEqual(mgr.get_active_account_index(), 1)
 
 
+class TestOpenCodeGoStaleCooldownRecovery(unittest.TestCase):
+    """Regression tests: a stale OpenCode Go cooldown must not block auto-switch.
+
+    The Go gateway can lift a weekly limit or switch billing to balance while
+    the persisted exhausted_until still sits hours in the future. is_available()
+    previously returned False before consulting the usage API, so the guard
+    treated Go as dead even though live traffic returned HTTP 200 and the usage
+    endpoint reported 100% remaining. Rotation then ended in wait-aborted and
+    killed the session.
+    """
+
+    def _go(self, index=1, exhausted_until=0.0, last_used_ts=0.0):
+        return AccountProfile(
+            index=index,
+            name="opencode-go",
+            provider="custom",
+            model="deepseek-v4.1-flash",
+            base_url="http://127.0.0.1:8849/v1",
+            exhausted_until=exhausted_until,
+            last_reset_duration=max(0.0, exhausted_until - time.time()) if exhausted_until else 0.0,
+            last_used_ts=last_used_ts,
+            auth_type="api_key",
+        )
+
+    @staticmethod
+    def _fresh_go_rt(now, pct):
+        return {
+            "ts": now,
+            "pct": pct,
+            "is_licensed": True,
+            "buckets": [
+                {"window": "rolling", "pct": pct},
+                {"window": "weekly", "pct": pct},
+                {"window": "monthly", "pct": pct},
+            ],
+        }
+
+    def test_go_stale_cooldown_clears_when_usage_api_reports_quota(self):
+        now = time.time()
+        acc = self._go(index=4, exhausted_until=now + 12 * 3600, last_used_ts=now - 4 * 3600)
+        acc._realtime_quota_cache = self._fresh_go_rt(now, 100.0)
+        self.assertTrue(acc.is_available(now))
+        self.assertEqual(acc.exhausted_until, 0.0)
+        self.assertEqual(acc.last_reset_duration, 0.0)
+        # remaining_quota_pct must also report the recovered quota
+        self.assertAlmostEqual(acc.remaining_quota_pct(now), 100.0, places=3)
+
+    def test_go_stale_positive_cache_before_mark_does_not_clear_cooldown(self):
+        now = time.time()
+        acc = self._go(index=4, exhausted_until=now + 3600, last_used_ts=now)
+        stale = self._fresh_go_rt(now - 1800, 100.0)
+        acc._realtime_quota_cache = stale
+        self.assertFalse(acc.is_available(now, allow_network=False))
+        self.assertGreater(acc.exhausted_until, now)
+
+    def test_go_zero_live_quota_keeps_cooldown_and_extends_to_reset(self):
+        now = time.time()
+        acc = self._go(index=4, exhausted_until=now + 1000, last_used_ts=now)
+        rt = self._fresh_go_rt(now, 0.0)
+        rt["reset_ts"] = now + 7200
+        acc._realtime_quota_cache = rt
+        self.assertFalse(acc.is_available(now, allow_network=False))
+        self.assertGreaterEqual(acc.exhausted_until, now + 7200)
+
+    def test_select_best_account_picks_go_despite_stale_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "accounts.json")
+            state = os.path.join(tmp, "account_quotas.json")
+            ledger = os.path.join(tmp, "ledger.jsonl")
+            now = time.time()
+            google = AccountProfile(
+                index=0,
+                name="exhausted@gmail.com",
+                provider="google",
+                auth_type="oauth",
+                exhausted_until=now + 9000,
+                last_used_ts=now,
+                oauth_data={
+                    "token": {
+                        "access_token": "ya29.mock",
+                        "scope": "https://www.googleapis.com/auth/cloud-platform",
+                    }
+                },
+            )
+            google._realtime_quota_cache = {
+                "ts": now,
+                "pct": 0.0,
+                "is_licensed": True,
+                "buckets": [{"window": "weekly", "pct": 0.0}],
+            }
+            go = self._go(index=1, exhausted_until=now + 27000, last_used_ts=now - 4 * 3600)
+            go._realtime_quota_cache = self._fresh_go_rt(now, 100.0)
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump([google.to_dict(), go.to_dict()], f)
+            with open(state, "w", encoding="utf-8") as f:
+                json.dump({"_active": 0, "0": google.to_dict(), "1": go.to_dict()}, f)
+
+            mgr = MultiAccountManager(config_path=cfg, state_path=state, ledger_path=ledger)
+            best, wait, reason = mgr.select_best_account(exclude_index=0)
+            self.assertEqual(best, 1)
+            self.assertEqual(wait, 0.0)
+            self.assertTrue(reason.startswith("available"))
+            self.assertEqual(mgr.accounts[1].exhausted_until, 0.0)
+            # The cleared cooldown must survive persistence so the next guard
+            # session / ticker does not resurrect the stale disk value.
+            reloaded = MultiAccountManager(config_path=cfg, state_path=state, ledger_path=ledger)
+            self.assertEqual(reloaded.accounts[1].exhausted_until, 0.0)
+
+    def test_quota_event_rotates_to_go_instead_of_aborting(self):
+        from agy_modules.infrastruktur.quota_guard import _handle_quota_event_smart
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "accounts.json")
+            state = os.path.join(tmp, "account_quotas.json")
+            ledger = os.path.join(tmp, "ledger.jsonl")
+            now = time.time()
+            google = AccountProfile(
+                index=0,
+                name="exhausted@gmail.com",
+                provider="google",
+                auth_type="oauth",
+                oauth_data={
+                    "token": {
+                        "access_token": "ya29.mock",
+                        "scope": "https://www.googleapis.com/auth/cloud-platform",
+                    }
+                },
+            )
+            go = self._go(index=1, exhausted_until=now + 27000, last_used_ts=now - 4 * 3600)
+            go._realtime_quota_cache = self._fresh_go_rt(now, 100.0)
+            with open(cfg, "w", encoding="utf-8") as f:
+                json.dump([google.to_dict(), go.to_dict()], f)
+            with open(state, "w", encoding="utf-8") as f:
+                json.dump({"_active": 0, "0": google.to_dict(), "1": go.to_dict()}, f)
+
+            mgr = MultiAccountManager(config_path=cfg, state_path=state, ledger_path=ledger)
+            mgr.accounts[0]._realtime_quota_cache = {
+                "ts": now,
+                "pct": 0.0,
+                "is_licensed": True,
+                "buckets": [{"window": "weekly", "pct": 0.0}],
+            }
+            guard = QuotaGuard(buffer_seconds=0.0, state=_tmp_state(tmp))
+            action, next_idx = _handle_quota_event_smart(
+                guard, 10800.0, now, mgr, 0, is_pty=True, master_fd=None
+            )
+            self.assertEqual(action, "rotate-account")
+            self.assertEqual(next_idx, 1)
+            self.assertFalse(mgr.accounts[0].is_available(now, allow_network=False))
+            self.assertTrue(mgr.accounts[1].is_available(now, allow_network=False))
+
 class TestQuotaRetrievalAndPersistence(unittest.TestCase):
     """Regression tests for realtime quota parsing, persistence, cooldown reset_ts, and statusline."""
 

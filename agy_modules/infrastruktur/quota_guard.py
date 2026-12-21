@@ -1210,6 +1210,42 @@ class AccountProfile:
 
     def is_available(self, now: Optional[float] = None, allow_network: bool = True) -> bool:
         now = time.time() if now is None else now
+        if self.is_opencode_go():
+            # OpenCode Go's own usage endpoint is authoritative: the gateway can
+            # lift a weekly/rolling limit (or billing switches to balance) well
+            # before a locally persisted cooldown expires. Never let a stale
+            # cooldown pin the slot while a fresh provider snapshot reports
+            # remaining quota. Only a snapshot captured after the last exhaustion
+            # mark (rt.ts >= last_used_ts) may clear the cooldown, so an old
+            # cached positive value can never erase a real 429 cooldown offline.
+            rt = self.fetch_realtime_quota(allow_network=allow_network)
+            if isinstance(rt, dict):
+                if not rt.get("is_licensed", True):
+                    return False
+                try:
+                    pct = float(rt.get("pct", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    pct = 0.0
+                if pct > 0.0:
+                    try:
+                        rt_ts = float(rt.get("ts") or 0.0)
+                    except (TypeError, ValueError):
+                        rt_ts = 0.0
+                    if rt_ts > 0.0 and rt_ts >= float(self.last_used_ts or 0.0):
+                        if self.exhausted_until > now:
+                            self.exhausted_until = 0.0
+                            self.last_reset_duration = 0.0
+                            self.recent_tokens = 0
+                            self._cooldown_cleared_rt_ts = max(
+                                float(getattr(self, "_cooldown_cleared_rt_ts", 0.0)), rt_ts
+                            )
+                    if now < self.exhausted_until:
+                        return False
+                    return True
+                reset_ts = rt.get("reset_ts")
+                if reset_ts and float(reset_ts) > now:
+                    self.exhausted_until = float(reset_ts)
+                return False
         if now < self.exhausted_until:
             return False
         if self.is_oauth():
@@ -1220,16 +1256,6 @@ class AccountProfile:
                 if not rt.get("is_licensed", True):
                     return False
                 if rt.get("pct", 0.0) <= 0.0:
-                    return False
-        elif self.is_opencode_go():
-            rt = self.fetch_realtime_quota(allow_network=allow_network)
-            if rt:
-                if not rt.get("is_licensed", True):
-                    return False
-                if rt.get("pct", 0.0) <= 0.0:
-                    reset_ts = rt.get("reset_ts")
-                    if reset_ts and reset_ts > now:
-                        self.exhausted_until = float(reset_ts)
                     return False
         return True
 
@@ -1597,6 +1623,28 @@ class MultiAccountManager:
                 disk_tokens = int(disk_item.get("recent_tokens", 0)) if isinstance(disk_item, dict) else 0
                 disk_last_used = float(disk_item.get("last_used_ts", 0.0)) if isinstance(disk_item, dict) else 0.0
 
+                # For OpenCode Go, a cooldown cleared in memory because a fresh
+                # provider snapshot proved the limit lifted must not be
+                # resurrected by the stale disk entry. Respect a *newer* disk
+                # cooldown (marked by another guard session after the snapshot).
+                cleared_rt_ts = float(getattr(acc, "_cooldown_cleared_rt_ts", 0.0))
+                if (
+                    acc.is_opencode_go()
+                    and acc.exhausted_until <= 0.0
+                    and disk_ex > 0.0
+                    and cleared_rt_ts > 0.0
+                ):
+                    disk_rt = disk_item.get("rt_quota") if isinstance(disk_item, dict) else None
+                    disk_rt_ts = 0.0
+                    if isinstance(disk_rt, dict):
+                        try:
+                            disk_rt_ts = float(disk_rt.get("ts") or 0.0)
+                        except (TypeError, ValueError):
+                            disk_rt_ts = 0.0
+                    if disk_rt_ts <= cleared_rt_ts and disk_last_used <= cleared_rt_ts:
+                        disk_ex = 0.0
+                        disk_dur = 0.0
+
                 # Merge: protect against clearing concurrent cooldowns set by other agent instances
                 effective_ex = max(disk_ex, acc.exhausted_until)
                 if effective_ex > 0 and effective_ex <= now:
@@ -1874,6 +1922,7 @@ class MultiAccountManager:
                 acc._realtime_quota_cache["pct"] = 0.0
                 acc._realtime_quota_cache["ts"] = now
                 acc._realtime_quota_cache["reset_ts"] = acc.exhausted_until
+            acc._cooldown_cleared_rt_ts = 0.0
             self.persist_quota_state()
             self.record_quota_ledger(trigger=f"exhausted_acc_{index + 1}")
 
