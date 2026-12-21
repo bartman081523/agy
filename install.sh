@@ -42,6 +42,8 @@ INSTALL_MCP=1
 INSTALL_CONNECTOR=0
 CONNECTOR_HOST=""
 CONNECTOR_PORT=""
+INSTALL_GO_PROXY=0
+GO_PROXY_PORT=""
 
 show_help() {
     cat << EOF
@@ -58,6 +60,8 @@ Options:
   --with-connector    Install the agy-connector service (App access, always on)
   --connector-host H  Bind address for the service (default 0.0.0.0)
   --connector-port P  Port for the service (default 47800)
+  --with-go-proxy     Install the OpenCode Go proxy service (Gemini bridge on 127.0.0.1:8849)
+  --go-proxy-port P   Port for the Go proxy service (default 8849)
   --help, -h          Show this help message
 EOF
 }
@@ -105,6 +109,22 @@ while [ "$#" -gt 0 ]; do
             CONNECTOR_PORT="$2"
             shift
             INSTALL_CONNECTOR=1
+            ;;
+        --with-go-proxy)
+            INSTALL_GO_PROXY=1
+            ;;
+        --go-proxy-port=*)
+            GO_PROXY_PORT="${arg#*=}"
+            INSTALL_GO_PROXY=1
+            ;;
+        --go-proxy-port)
+            if [ "$#" -lt 2 ]; then
+                echo "${RED}Error: --go-proxy-port requires a value${RESET}" >&2
+                exit 2
+            fi
+            GO_PROXY_PORT="$2"
+            shift
+            INSTALL_GO_PROXY=1
             ;;
         --help|-h)
             show_help
@@ -425,6 +445,34 @@ if [ "$INSTALL_CONNECTOR" = "1" ]; then
         else
             echo "${YELLOW}    Notice: the connector service could not be installed.${RESET}"
             echo "    Run 'agy-connector service install' manually to see why."
+        fi
+    fi
+fi
+
+# 9b. Optional: run the OpenCode Go proxy as a background service
+# The Go account slot points agy at http://127.0.0.1:8849; without this bridge
+# the CLI retries "Model unavailable" and the App only sees a single fallback
+# model. A connector install therefore enables it unless explicitly disabled.
+if [ "$INSTALL_CONNECTOR" = "1" ] && [ "$INSTALL_GO_PROXY" = "0" ]; then
+    INSTALL_GO_PROXY=1
+fi
+if [ "$INSTALL_GO_PROXY" = "1" ]; then
+    echo "${CYAN}--> Setting up the OpenCode Go proxy service...${RESET}"
+    GO_PROXY_PORT="${GO_PROXY_PORT:-${OPENCODE_GO_PORT:-8849}}"
+    GO_PROXY_SCRIPT="${TARGET_REPO_DIR}/scripts/install_opencode_go_service.sh"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo "    [dry-run] would run: OPENCODE_GO_PORT=${GO_PROXY_PORT} ${GO_PROXY_SCRIPT}"
+        echo "    [dry-run] writes systemd user unit opencode-go-proxy.service and listens on 127.0.0.1:${GO_PROXY_PORT}"
+    elif [ ! -f "${GO_PROXY_SCRIPT}" ]; then
+        echo "${YELLOW}    Notice: ${GO_PROXY_SCRIPT} not found; skipping Go proxy service.${RESET}"
+    else
+        chmod +x "${GO_PROXY_SCRIPT}" 2>/dev/null || true
+        if OPENCODE_GO_PORT="${GO_PROXY_PORT}" "${GO_PROXY_SCRIPT}"; then
+            echo "    ✓ OpenCode Go proxy service installed on http://127.0.0.1:${GO_PROXY_PORT}."
+            echo "    It reads the active OpenCode credential from ~/.local/share/opencode/opencode.db per request."
+        else
+            echo "${YELLOW}    Notice: the OpenCode Go proxy service could not be installed.${RESET}"
+            echo "    Run '${GO_PROXY_SCRIPT}' manually to see why."
         fi
     fi
 fi

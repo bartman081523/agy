@@ -281,6 +281,70 @@ class TestInstallScriptServiceSetup(unittest.TestCase):
         self.assertIn("127.0.0.1", out)
         self.assertIn("47999", out)
 
+    def test_install_script_wires_go_proxy_service(self):
+        """The OpenCode Go slot talks to 127.0.0.1:8849; install.sh must start that bridge."""
+        import os
+        import subprocess
+        import tempfile
+        install = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "install.sh")
+        proc = subprocess.run(
+            [
+                "bash", install, "--dry-run", "--no-skills", "--no-prompts", "--no-mcp",
+                "--with-go-proxy", "--go-proxy-port", "8851",
+            ],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, "HOME": tempfile.mkdtemp(prefix="agy-install-home-")},
+        )
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("opencode-go-proxy.service", out)
+        self.assertIn("8851", out)
+
+        # --with-connector implies the Go proxy bridge (the App's Go agent needs it)
+        proc2 = subprocess.run(
+            [
+                "bash", install, "--dry-run", "--no-skills", "--no-prompts", "--no-mcp",
+                "--with-connector", "--connector-host", "127.0.0.1", "--connector-port", "47999",
+            ],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, "HOME": tempfile.mkdtemp(prefix="agy-install-home-")},
+        )
+        out2 = proc2.stdout + proc2.stderr
+        self.assertEqual(proc2.returncode, 0, out2)
+        self.assertIn("opencode-go-proxy.service", out2)
+
+    def test_go_proxy_installer_writes_unit_for_checkout_path(self):
+        """install_opencode_go_service.sh must point the unit at this repo checkout."""
+        import os
+        import subprocess
+        import tempfile
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = os.path.join(repo, "scripts", "install_opencode_go_service.sh")
+        tmp = tempfile.mkdtemp(prefix="agy-go-proxy-home-")
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        # Stub systemctl so the test never touches the real user bus.
+        stub = os.path.join(bindir, "systemctl")
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(stub, 0o755)
+        proc = subprocess.run(
+            ["bash", script],
+            capture_output=True, text=True, timeout=30,
+            env={
+                **os.environ,
+                "HOME": tmp,
+                "PATH": f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "OPENCODE_GO_PORT": "8851",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        unit = os.path.join(tmp, ".config", "systemd", "user", "opencode-go-proxy.service")
+        self.assertTrue(os.path.exists(unit), f"missing unit: {unit}")
+        text = open(unit, "r", encoding="utf-8").read()
+        self.assertIn(os.path.join(repo, "scripts", "opencode_go_proxy.py"), text)
+        self.assertIn("--port 8851", text)
+
 
 if __name__ == "__main__":
     unittest.main()

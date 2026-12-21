@@ -94,6 +94,15 @@ akzeptiert; fehlt der Wert, bricht das Skript mit Exit 2 ab. Ohne die Option
 wird nichts am Dienst geändert; `--dry-run` zeigt nur, was passieren würde
 (einschließlich Dienst-Installation und Pairing-Hinweis).
 
+Der OpenCode-Go-Account spricht `http://127.0.0.1:8849`; `--with-connector`
+installiert deshalb automatisch auch `opencode-go-proxy.service` (separat:
+`--with-go-proxy`, Port via `--go-proxy-port` bzw. `OPENCODE_GO_PORT`,
+Default 8849). Fehlt der Proxy, wiederholt `agy` `Model unavailable` und der
+Connector zeigt nur das Fallback-Modell `deepseek-v4.1-flash` an. Der Proxy
+liest den aktiven OAuth-Token aus `~/.local/share/opencode/opencode.db`
+(`integration_id='opencode'`, `active=1`); auf Geräten ohne OpenCode muss diese
+Zeile vorliegen.
+
 ## Koppeln (Pairing)
 
 Der Weg, ein Gerät zu verbinden, ohne ein Passwort auf dem Handy zu tippen:

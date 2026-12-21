@@ -115,6 +115,8 @@ Verifiziert: `agy --settings … --model deepseek-v4.1-flash -p "Reply with exac
 
 Betrieb als user-Service: `./scripts/install_opencode_go_service.sh` erzeugt `~/.config/systemd/user/opencode-go-proxy.service` mit dem **absoluten Pfad dieses Checkouts** (funktioniert damit auch aus `~/.local/share/agy-mod`), aktiviert und startet ihn; `--uninstall` entfernt ihn wieder. Port via `OPENCODE_GO_PORT` (Default 8849). Der Account-API-Key ist ein Dummy (`local-proxy`); die echte Auth kommt immer aus der DB. Ablauf des Tokens (OpenCode muss ihn gelegentlich erneuern) zeigt sich als `401` im Proxy-Log.
 
+Auf Geräten ohne lokale OpenCode-Installation (z. B. dem Tablet) muss die aktive `credential`-Zeile zusätzlich in `~/.local/share/opencode/opencode.db` liegen (Tabelle `credential`, `integration_id='opencode'`, `active=1`, Ordner `0700`, Datei `0600`). Fehlt der Proxy oder die DB, meldet `agy` `Model unavailable (attempt …)` und `/api/model` fällt auf ein einziges Fallback-Modell zurück. `install.sh --with-go-proxy` richtet den Dienst ein (bei `--with-connector` automatisch mit); `--go-proxy-port` überschreibt den Port.
+
 **Quota & Auto-Switch:** `AccountProfile.fetch_opencode_quota()` fragt `https://opencode.ai/zen/go/v1/usage` ab (rolling/weekly/monthly `percent` + `resetsAt`, 60 s Cache) und liefert den Rest-Prozentsatz an denselben Mechanismus, den die Google-Accounts nutzen:
 
 - `is_available()` / `remaining_quota_pct()` verstehen Go-Accounts (bei 100 % in einem Fenster wird `exhausted_until` auf das jeweilige `resetsAt` gesetzt).
