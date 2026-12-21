@@ -20,3 +20,7 @@ credentials*
 *.jsonl
 
 
+.env
+*.env
+!.env.example
+!example.env

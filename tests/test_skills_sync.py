@@ -133,35 +133,44 @@ description: 'A completely clean description.'
             self.assertEqual(res2["total_skills"], 2)
 
     def test_sanitize_skills_strips_leaks_and_preserves_whitelist(self):
+        import re
         from scripts.sanitize_skills import export_sanitized_skills, sanitize_text, verify_skills_dir
 
         raw = (
-            "Path /home/user/secret/file and /run/media/user/ML6/agy/work "
-            "plus Mustermann Mustermann and Julian Mustermann.\n"
+            "Path /home/tester/secret/file and /run/media/tester/ML6/project/work "
+            "plus Example Family Name and Tester Person Name.\n"
         )
-        cleaned = sanitize_text(raw, "other-skill/SKILL.md")
-        self.assertNotIn("Julian Mustermann", cleaned)
-        self.assertNotIn("Mustermann Mustermann", cleaned)
-        self.assertNotIn("/home/user", cleaned)
+        rules = [
+            (re.compile(r"Example Family Name", re.I), "Mustermann"),
+            (re.compile(r"Tester Person Name", re.I), "Dev User"),
+            (re.compile(r"/run/media/[^/]+/ML[0-9]+/"), "~/projects/"),
+            (re.compile(r"/home/[^/]+/"), "~/"),
+        ]
+        forbidden = [p for p, _ in rules]
+
+        cleaned = sanitize_text(raw, "other-skill/SKILL.md", rules=rules)
+        self.assertNotIn("Tester Person Name", cleaned)
+        self.assertNotIn("Example Family Name", cleaned)
+        self.assertNotIn("/home/tester", cleaned)
         self.assertIn("~/projects", cleaned)
 
         # Whitelisted StoryWriter files preserve Mustermann-mapped character names but strip paths & dev user
-        sw_cleaned = sanitize_text(raw, "StoryWriterMind.json.txt")
-        self.assertIn("Mustermann Mustermann", sw_cleaned)
-        self.assertNotIn("/home/user", sw_cleaned)
-        self.assertNotIn("Julian Mustermann", sw_cleaned)
+        sw_cleaned = sanitize_text(raw, "StoryWriterMind.json.txt", rules=rules)
+        self.assertIn("Example Family Name", sw_cleaned)
+        self.assertNotIn("/home/tester", sw_cleaned)
+        self.assertNotIn("Tester Person Name", sw_cleaned)
 
         with tempfile.TemporaryDirectory() as tmp:
             src = os.path.join(tmp, "src")
             dst = os.path.join(tmp, "dst")
             os.makedirs(os.path.join(src, "demo"))
-            with open(os.path.join(src, "demo", "SKILL.md"), "w", encoding="utf-8") as f:
+            with open(os.path.join(src, "demo", "SKILL.md"), "w") as f:
                 f.write(raw)
 
-            self.assertTrue(len(verify_skills_dir(src)) > 0)
-            count = export_sanitized_skills(src, dst)
+            self.assertTrue(len(verify_skills_dir(src, forbidden_patterns=forbidden)) > 0)
+            count = export_sanitized_skills(src, dst, rules=rules)
             self.assertEqual(count, 1)
-            self.assertEqual(verify_skills_dir(dst), [])
+            self.assertEqual(verify_skills_dir(dst, forbidden_patterns=forbidden), [])
 
 
 if __name__ == "__main__":
