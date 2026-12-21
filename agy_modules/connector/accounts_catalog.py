@@ -105,6 +105,19 @@ def canonical_agent_id(agent_id: Optional[str]) -> str:
     return m.group(1).strip() if m else raw
 
 
+def _slot_remaining_pct(slot: Dict[str, Any]) -> Optional[float]:
+    """Effective remaining quota of a slot: rt_quota.pct, else the lowest bucket pct."""
+    rt = slot.get("rt_quota") if isinstance(slot.get("rt_quota"), dict) else {}
+    if not rt:
+        return None
+    pct = rt.get("pct")
+    if isinstance(pct, (int, float)):
+        return float(pct)
+    buckets = [b for b in (rt.get("buckets") or []) if isinstance(b, dict)]
+    vals = [float(b["pct"]) for b in buckets if isinstance(b.get("pct"), (int, float))]
+    return min(vals) if vals else None
+
+
 def _format_slot_quota_badge(slot: Dict[str, Any], now_ts: float) -> Tuple[str, str]:
     """Return `(short_badge, long_description)` from non-secret `rt_quota` metadata."""
     rt = slot.get("rt_quota")
@@ -287,8 +300,7 @@ class AccountsCatalog:
         best_slot: Optional[Dict[str, Any]] = None
         if active_name and active_name in quota_map:
             cand = quota_map[active_name]
-            rt = cand.get("rt_quota") or {}
-            if rt.get("is_licensed", False) and float(cand.get("exhausted_until") or 0.0) <= now_ts:
+            if not _is_opencode_go_slot(cand) and self._slot_eligible(cand, now_ts):
                 best_slot = cand
         if best_slot is None:
             scored: List[Tuple[float, Dict[str, Any]]] = []
@@ -297,14 +309,10 @@ class AccountsCatalog:
                 q_entry = quota_map.get(name, slot)
                 if _is_opencode_go_slot(q_entry):
                     continue
-                rt = q_entry.get("rt_quota") or {}
-                if not rt.get("is_licensed", False):
+                if not self._slot_eligible(q_entry, now_ts):
                     continue
-                if float(q_entry.get("exhausted_until") or 0.0) > now_ts:
-                    continue
-                buckets = [b for b in (rt.get("buckets") or []) if isinstance(b, dict)]
-                five_h = next((float(b["pct"]) for b in buckets if str(b.get("window") or "").lower() == "5h" and isinstance(b.get("pct"), (int, float))), float(rt.get("pct") or 0.0))
-                scored.append((five_h, q_entry))
+                pct = _slot_remaining_pct(q_entry)
+                scored.append((pct if pct is not None else 0.0, q_entry))
             if scored:
                 scored.sort(key=lambda pair: pair[0], reverse=True)
                 best_slot = scored[0][1]
@@ -663,6 +671,11 @@ class AccountsCatalog:
                 return False
         except (TypeError, ValueError):
             pass
+        # A slot at 0% (e.g. Gemini weekly exhausted while a disabled/other
+        # model-group 5h bucket still reads ~100%) is NOT eligible for auto.
+        pct = _slot_remaining_pct(slot)
+        if pct is not None and pct <= 0.0:
+            return False
         return True
 
     def _select_auto_slot(
@@ -688,14 +701,8 @@ class AccountsCatalog:
                 continue
             if name and active_name and name == active_name:
                 return slot
-            rt = q_entry.get("rt_quota") if isinstance(q_entry.get("rt_quota"), dict) else {}
-            buckets = [b for b in (rt.get("buckets") or []) if isinstance(b, dict)]
-            five_h = next((
-                float(b["pct"]) for b in buckets
-                if str(b.get("window") or "").lower() == "5h"
-                and isinstance(b.get("pct"), (int, float))
-            ), float(rt.get("pct") or 0.0))
-            eligible.append((five_h, slot))
+            pct = _slot_remaining_pct(q_entry)
+            eligible.append((pct if pct is not None else 0.0, slot))
         if eligible:
             eligible.sort(key=lambda pair: pair[0], reverse=True)
             return eligible[0][1]

@@ -3247,6 +3247,109 @@ class TestAutoAccountSelectionAndModelNormalization(unittest.TestCase):
         self.assertIn("--settings", flags_auto_go)
 
 
+class TestAutoAccountQuotaExhaustion(unittest.TestCase):
+    """Auto account selection must never pick a Google slot at 0% remaining quota.
+
+    Regression: a slot whose Gemini weekly bucket was 0% (with a disabled 5h
+    bucket ~100% or a second 3P model group at 100%) was considered eligible and
+    scored by its first 5h bucket, so the OpenCode App's "auto" agent selected
+    the exhausted account and hit HTTP 429 instead of the healthy one.
+    """
+
+    def _catalog(self, active_idx=4):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        accounts = os.path.join(tmp.name, "accounts.json")
+        quotas = os.path.join(tmp.name, "account_quotas.json")
+        settings = os.path.join(tmp.name, "settings.json")
+        with open(accounts, "w", encoding="utf-8") as fh:
+            json.dump({"accounts": [
+                {"index": 0, "name": "exhausted@example.com", "provider": "google",
+                 "env": {"TEST_ACCOUNT": "exhausted"}},
+                {"index": 1, "name": "healthy@example.com", "provider": "google",
+                 "env": {"TEST_ACCOUNT": "healthy"}},
+                {"index": 2, "name": "opencode-go", "provider": "custom",
+                 "model": "deepseek-v4.1-flash", "base_url": "http://127.0.0.1:8849",
+                 "env": {"TEST_ACCOUNT": "go"}},
+            ]}, fh)
+        with open(quotas, "w", encoding="utf-8") as fh:
+            json.dump({
+                "_active": active_idx,
+                "0": {"index": 0, "name": "exhausted@example.com", "provider": "google",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": True, "pct": 0.0, "buckets": [
+                          {"window": "weekly", "pct": 0.0},
+                          {"window": "5h", "pct": 99.98},
+                          {"window": "weekly", "pct": 100.0},
+                          {"window": "5h", "pct": 100.0},
+                      ]}},
+                "1": {"index": 1, "name": "healthy@example.com", "provider": "google",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": True, "pct": 82.0, "buckets": [
+                          {"window": "weekly", "pct": 93.1},
+                          {"window": "5h", "pct": 82.0},
+                          {"window": "weekly", "pct": 100.0},
+                          {"window": "5h", "pct": 100.0},
+                      ]}},
+                "2": {"index": 2, "name": "opencode-go", "provider": "custom",
+                      "exhausted_until": 0.0,
+                      "rt_quota": {"is_licensed": True, "pct": 91.0, "buckets": [
+                          {"window": "rolling", "pct": 91.0},
+                          {"window": "weekly", "pct": 95.0},
+                          {"window": "monthly", "pct": 96.0},
+                      ]}},
+            }, fh)
+        with open(settings, "w", encoding="utf-8") as fh:
+            json.dump({"model": "gemini-4-hydrogen-medium"}, fh)
+        return accounts_catalog.AccountsCatalog(
+            accounts_path=accounts,
+            quotas_path=quotas,
+            settings_path=settings,
+            enable_live_probes=False,
+        )
+
+    def test_auto_skips_zero_pct_slot_even_with_high_5h_bucket(self):
+        catalog = self._catalog(active_idx=2)  # active state is OpenCode Go
+        flags, env = catalog.resolve_execution(
+            agent_id="auto",
+            model_id="gemini-4-hydrogen-medium",
+            provider_id="google",
+            base_env={},
+        )
+        self.assertEqual(env.get("TEST_ACCOUNT"), "healthy", env)
+        self.assertEqual(flags[flags.index("--model") + 1], "gemini-4-hydrogen-medium")
+
+        # The auto badge must advertise the same healthy account.
+        agents = catalog.list_agents()
+        auto_id = agents[0]["id"]
+        self.assertIn("healthy", auto_id)
+        self.assertNotIn("exhausted", auto_id)
+
+    def test_auto_skips_exhausted_active_slot(self):
+        catalog = self._catalog(active_idx=0)  # active points at the 0% account
+        _, env = catalog.resolve_execution(
+            agent_id="auto",
+            model_id="gemini-4-hydrogen-medium",
+            provider_id="google",
+            base_env={},
+        )
+        self.assertEqual(env.get("TEST_ACCOUNT"), "healthy", env)
+        auto_id = catalog.list_agents()[0]["id"]
+        self.assertIn("healthy", auto_id)
+        self.assertNotIn("exhausted", auto_id)
+
+    def test_bucket_fallback_detects_zero_weekly_without_pct_field(self):
+        slot = {
+            "name": "bucket-only@example.com",
+            "rt_quota": {"is_licensed": True, "buckets": [
+                {"window": "weekly", "pct": 0.0},
+                {"window": "5h", "pct": 100.0},
+            ]},
+        }
+        self.assertEqual(accounts_catalog._slot_remaining_pct(slot), 0.0)
+        self.assertFalse(accounts_catalog.AccountsCatalog._slot_eligible(slot, time.time()))
+
+
 class TestSessionInboxQueueCancelAndSteer(unittest.TestCase):
     """Queueing (`delivery=queue`), cancel (`DELETE`), and Send-Now (`PATCH delivery=steer`)."""
 
