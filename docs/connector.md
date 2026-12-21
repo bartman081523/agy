@@ -35,7 +35,7 @@ agy-connector --print-password
 agy-connector --host 0.0.0.0 --password 'mein-geheimnis'
 
 # Mit Peer: eine andere Maschine mitfragen
-agy-connector --peer http://192.0.2.x:47800#tablet --token http://192.0.2.x:47800=passwort
+agy-connector --peer http://192.0.2.96:47800#tablet --token http://192.0.2.96:47800=passwort
 ```
 
 Der Dienst ist die primäre Instanz: er besitzt Queue, Ausführung und
@@ -116,7 +116,7 @@ Das gibt einen Einmal-Link aus, 5 Minuten gültig:
 ```
   Open a link to connect. Links work once and expire in 5 minutes.
 
-  http://192.0.2.x:47800/auth/connect/8Kj2-xQ...
+  http://192.0.2.21:47800/auth/connect/8Kj2-xQ...
 ```
 
 Link auf dem Handy öffnen oder in der App einfügen — der Connector tauscht den
@@ -137,7 +137,7 @@ Jede Instanz (PC, Tablet) läuft als eigener Dienst. Koppeln ohne Passwort-Kopie
 1. Zielinstanz erzeugt einen Einmal-Code: `POST /api/connector/peer/invite`
    (authentifiziert) → `{"code": "…", "expires_in": 300}`.
 2. Die andere Instanz löst ihn ein: `POST /api/connector/peer/claim` mit
-   `{"code": "…", "url": "http://192.0.2.x:47800", "name": "tablet"}`.
+   `{"code": "…", "url": "http://192.0.2.96:47800", "name": "tablet"}`.
    Der Eintrag landet in `~/.gemini/antigravity-cli/connector/peers.json`
    (0600) und die Antwort enthält ein Session-Token für die Gegenrichtung.
 3. `GET /api/connector/peers` listet Peers **ohne** Tokens/Secrets;
@@ -252,6 +252,22 @@ Turns, auch über mehrere Sub-Turns hinweg. Ist vor dem Prompt ein Revert
 gestaggt, committet der Dienst ihn vor der Admission (wie OpenCode
 `Session.prompt`) — der neue Turn setzt am Rücksprungpunkt fort statt am alten
 Ende anzuhängen.
+
+### Headless: persistenter `stream-json`-Prozess pro Session
+
+Für echte `agy`-/`agy-full`-Executables hält der Dienst pro Session einen
+langlebigen `agy`-Prozess mit `--input-format stream-json --output-format
+stream-json` (und `--dangerously-skip-permissions`, sofern nicht
+`AGY_CONNECTOR_SKIP_PERMISSIONS=0`). Ein Prompt wird als NDJSON-Zeile an stdin
+geschickt, danach bleibt der Prozess für weitere Turns, Hintergrund-Tasks und
+Timer am Leben — ohne geöffnete TUI und ohne `--server` (das nur für
+interaktive lokale Sessions erlaubt ist). Idle-Sessions werden nach
+`AGY_CONNECTOR_HEADLESS_IDLE_SECONDS` (Default 900) beendet, maximal
+`AGY_CONNECTOR_HEADLESS_MAX_SESSIONS` (Default 4) parallel gehalten. Für
+Fake-/ältere CLIs bleibt der One-Shot-Fallback (`--print`); mit
+`AGY_CONNECTOR_STREAM_JSON=0`/`1` lässt sich der Modus explizit aus- bzw.
+einschalten. Beim Herunterfahren werden offene stdins geschlossen, laufende
+Turns noch bis `result` sauber beendet.
 
 Der Erfolg wird **aus der Ausgabe** entschieden, nie aus dem Exit-Code: `agy`
 beendet sich bei einer Quota-Wand mal mit 0, mal mit 3, und meldet den Fehler

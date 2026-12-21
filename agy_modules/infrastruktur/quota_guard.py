@@ -3717,11 +3717,15 @@ def _launch_once(
         cmd, session_log_path = _inject_session_log_arg(cmd, _build_session_log_path(relaunch_idx))
         env["AGY_SESSION_LOG_FILE"] = session_log_path
 
+    wants_stream_stdin = any(
+        arg == "--input-format" and i + 1 < len(cmd) and cmd[i + 1] == "stream-json"
+        for i, arg in enumerate(cmd)
+    ) or "--input-format=stream-json" in cmd
     proc_start_time = time.time()
     proc = _popen_with_io_retry(lambda: subprocess.Popen(
         cmd,
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=None if wants_stream_stdin else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

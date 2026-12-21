@@ -257,6 +257,18 @@ class TestServiceUnit(unittest.TestCase):
     def test_unit_name_and_path(self):
         self.assertEqual(service.UNIT_NAME, "agy-connector.service")
         self.assertTrue(service.unit_path().endswith(service.UNIT_NAME))
+        self.assertEqual(service.SOCKET_UNIT_NAME, "agy-connector.socket")
+        self.assertTrue(service.socket_unit_path().endswith(service.SOCKET_UNIT_NAME))
+
+    def test_zero_downtime_socket_and_kill_mode(self):
+        unit = service.render_unit("0.0.0.0", 47800, "/repo/bin/agy-connector",
+                                   python="/usr/bin/python3")
+        sock = service.render_socket_unit("0.0.0.0", 47800, "/repo/bin/agy-connector")
+        self.assertIn("Requires=agy-connector.socket", unit)
+        self.assertIn("KillMode=process", unit)
+        self.assertIn("ListenStream=0.0.0.0:47800", sock)
+        self.assertIn("ReusePort=yes", sock)
+        self.assertIn("Service=agy-connector.socket".replace("socket", "service"), sock)
 
 
 class TestInstallScriptServiceSetup(unittest.TestCase):

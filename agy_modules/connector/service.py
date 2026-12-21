@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .pairing import DEFAULT_STATE_DIR, resolve_password, store_password
 
 UNIT_NAME = "agy-connector.service"
+SOCKET_UNIT_NAME = "agy-connector.socket"
 PID_FILE = os.path.join(DEFAULT_STATE_DIR, "connector.pid")
 LOG_FILE = os.path.join(DEFAULT_STATE_DIR, "connector.log")
 
@@ -45,6 +46,10 @@ def _unit_dir() -> str:
 
 def unit_path() -> str:
     return os.path.join(_unit_dir(), UNIT_NAME)
+
+
+def socket_unit_path() -> str:
+    return os.path.join(_unit_dir(), SOCKET_UNIT_NAME)
 
 
 def _systemctl(*args: str) -> Tuple[int, str]:
@@ -100,6 +105,27 @@ def _service_path() -> str:
     ])
 
 
+def render_socket_unit(host: str, port: int, launcher: str) -> str:
+    """Socket unit so systemd holds the listening port across service restarts."""
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(launcher)))
+    listen = f"{host}:{port}" if host and host not in ("::",) else str(port)
+    return "\n".join([
+        "[Unit]",
+        "Description=Antigravity connector socket (zero-downtime listener)",
+        f"Documentation=file://{os.path.join(repo_dir, 'docs', 'connector.md')}",
+        "",
+        "[Socket]",
+        f"ListenStream={listen}",
+        "ReusePort=yes",
+        "Backlog=128",
+        f"Service={UNIT_NAME}",
+        "",
+        "[Install]",
+        "WantedBy=sockets.target",
+        "",
+    ])
+
+
 def render_unit(host: str, port: int, launcher: str,
                 python: Optional[str] = None) -> str:
     """The unit file text. No password, no token, no secret of any kind.
@@ -113,7 +139,8 @@ def render_unit(host: str, port: int, launcher: str,
         "[Unit]",
         "Description=Antigravity connector (serve sessions to the OpenCode App)",
         f"Documentation=file://{os.path.join(repo_dir, 'docs', 'connector.md')}",
-        "After=network-online.target",
+        f"Requires={SOCKET_UNIT_NAME}",
+        f"After=network-online.target {SOCKET_UNIT_NAME}",
         # A tight restart loop must not hammer the disk or the CPU. These two
         # keys belong to [Unit]; in [Service] systemd ignores them silently.
         "StartLimitIntervalSec=60",
@@ -134,6 +161,10 @@ def render_unit(host: str, port: int, launcher: str,
             interpreter, "-m", "agy_modules.connector.service",
             "--run", "--host", host, "--port", str(port),
         ]),
+        # Only stop the Python HTTP process on restart so in-flight `agy`
+        # sessions and `agy server` children survive connector replacements.
+        "KillMode=process",
+        "TimeoutStopSec=10",
         "Restart=always",
         "RestartSec=3",
         "",
@@ -190,16 +221,27 @@ def install(host: str, port: int, password: Optional[str] = None,
         directory = _unit_dir()
         os.makedirs(directory, exist_ok=True)
         path = unit_path()
+        sock_path = socket_unit_path()
+        with open(sock_path, "w", encoding="utf-8") as handle:
+            handle.write(render_socket_unit(host, port, launcher))
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(render_unit(host, port, launcher))
         _systemctl("daemon-reload")
         if enable:
+            _systemctl("enable", SOCKET_UNIT_NAME)
             _systemctl("enable", UNIT_NAME)
+        sock_code, _ = _systemctl("is-active", SOCKET_UNIT_NAME)
+        if sock_code != 0:
+            # First-time transition from non-socket-activated service: release
+            # the port so systemd can bind the persistent socket unit.
+            _systemctl("stop", UNIT_NAME)
+            _systemctl("start", SOCKET_UNIT_NAME)
         code, output = _systemctl("restart", UNIT_NAME)
         listening = _wait_until_listening(port, host)
         return {
             "mode": "systemd",
             "unit": path,
+            "socket_unit": sock_path,
             "enabled": enable,
             "started": code == 0 and listening,
             "listening": listening,
@@ -270,14 +312,17 @@ def uninstall() -> Dict[str, Any]:
     """Stop the service and remove the unit. Credentials are left alone."""
     removed: List[str] = []
     stopped = False
-    if os.path.exists(unit_path()):
+    if os.path.exists(unit_path()) or os.path.exists(socket_unit_path()):
         _systemctl("stop", UNIT_NAME)
+        _systemctl("stop", SOCKET_UNIT_NAME)
         _systemctl("disable", UNIT_NAME)
-        try:
-            os.unlink(unit_path())
-            removed.append(unit_path())
-        except OSError:
-            pass
+        _systemctl("disable", SOCKET_UNIT_NAME)
+        for p in (unit_path(), socket_unit_path()):
+            try:
+                os.unlink(p)
+                removed.append(p)
+            except OSError:
+                pass
         _systemctl("daemon-reload")
         stopped = True
     if _stop_pidfile():

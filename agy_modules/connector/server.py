@@ -60,7 +60,6 @@ import os
 from pathlib import Path
 import queue
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -114,6 +113,30 @@ EVENT_CONNECTED = "server.connected"
 # opencode derives from the host, kept fixed here because the connector
 # serves one address per process.
 SESSION_COOKIE = "opencode_session"
+
+_REAL_AGY_EXECUTABLES = frozenset({
+    "agy",
+    "agy-full",
+    "agy-modular",
+    "agy-epistemic",
+    "agy-symbolic",
+    "agy-socratic",
+    "agy-symcomp",
+    "agy-symbolic-epistemic",
+    "agy-infrastruktur",
+})
+
+
+def _should_use_stream_json(agy_cmd: Optional[List[str]]) -> bool:
+    """Enable multi-turn `--input-format stream-json` for real `agy` binaries."""
+    mode = os.environ.get("AGY_CONNECTOR_STREAM_JSON", "").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if not agy_cmd:
+        return False
+    return os.path.basename(str(agy_cmd[0])) in _REAL_AGY_EXECUTABLES
 
 
 def default_version() -> str:
@@ -289,6 +312,25 @@ class _ActiveRun:
     interrupted: bool = False
 
 
+@dataclass
+class _HeadlessStreamSession:
+    """One long-lived `agy --input-format stream-json` process for a session."""
+
+    session_id: str
+    profile_key: Tuple[Any, ...]
+    bound_conversation: Optional[str]
+    proc: subprocess.Popen
+    events: "queue.Queue[Optional[Dict[str, Any]]]" = field(default_factory=queue.Queue)
+    stdin_lock: threading.Lock = field(default_factory=threading.Lock)
+    close_lock: threading.Lock = field(default_factory=threading.Lock)
+    stderr_lock: threading.Lock = field(default_factory=threading.Lock)
+    stderr_tail: List[str] = field(default_factory=list)
+    eof: threading.Event = field(default_factory=threading.Event)
+    last_used: float = field(default_factory=time.monotonic)
+    turn_count: int = 0
+    closed: bool = False
+
+
 class ConnectorState:
     """Everything a request handler needs, built once."""
 
@@ -350,6 +392,10 @@ class ConnectorState:
         self._lock = threading.Lock()
         self._conv_locks: Dict[str, threading.Lock] = {}
         self._active_runs: Dict[str, _ActiveRun] = {}
+        self._headless_sessions: Dict[str, _HeadlessStreamSession] = {}
+        self._headless_lock = threading.Lock()
+        self._headless_reaper: Optional[threading.Thread] = None
+        self._headless_reaper_stop = threading.Event()
         self._external_busy: Dict[str, Tuple[str, float]] = {}
         self._queue_workers: Dict[str, threading.Thread] = {}
         self._pending_inbox_seq = 0
@@ -657,6 +703,269 @@ class ConnectorState:
                 self.refresh_watched(conv)
             return True
         return False
+
+    # -- persistent headless stream-json sessions --------------------------
+    def _headless_idle_seconds(self) -> float:
+        try:
+            return max(1.0, float(os.environ.get("AGY_CONNECTOR_HEADLESS_IDLE_SECONDS", "900")))
+        except (TypeError, ValueError):
+            return 900.0
+
+    def _headless_max_sessions(self) -> int:
+        try:
+            return max(1, int(os.environ.get("AGY_CONNECTOR_HEADLESS_MAX_SESSIONS", "4")))
+        except (TypeError, ValueError):
+            return 4
+
+    @staticmethod
+    def _close_headless_session_obj(session: _HeadlessStreamSession,
+                                    terminate: bool = True) -> None:
+        with session.close_lock:
+            if session.closed:
+                return
+            session.closed = True
+            proc = session.proc
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            if terminate and proc.poll() is None:
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except (OSError, ProcessLookupError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+
+                def _force_kill() -> None:
+                    time.sleep(0.75)
+                    try:
+                        if proc.poll() is None:
+                            if hasattr(os, "killpg"):
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            else:
+                                proc.kill()
+                    except (OSError, ProcessLookupError):
+                        pass
+
+                threading.Thread(target=_force_kill, daemon=True).start()
+
+    def _start_headless_stdout_reader(self, session: _HeadlessStreamSession) -> None:
+        proc = session.proc
+        if proc.stdout is None:
+            session.eof.set()
+            session.events.put(None)
+            return
+
+        def _read() -> None:
+            try:
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        event = {"_raw": line}
+                    if isinstance(event, dict):
+                        session.events.put(event)
+                    else:
+                        session.events.put({"_raw": line})
+            except (OSError, ValueError):
+                pass
+            finally:
+                session.eof.set()
+                session.events.put(None)
+
+        threading.Thread(
+            target=_read, daemon=True,
+            name=f"HeadlessOut-{session.session_id[-8:]}",
+        ).start()
+
+    def _start_headless_stderr_reader(self, session: _HeadlessStreamSession) -> None:
+        proc = session.proc
+        if proc.stderr is None:
+            return
+
+        def _read() -> None:
+            try:
+                for raw_line in proc.stderr:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        continue
+                    with session.stderr_lock:
+                        session.stderr_tail.append(line)
+                        if len(session.stderr_tail) > 80:
+                            del session.stderr_tail[:-80]
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(
+            target=_read, daemon=True,
+            name=f"HeadlessErr-{session.session_id[-8:]}",
+        ).start()
+
+    def _ensure_headless_reaper_locked(self) -> None:
+        if self._headless_reaper is not None and self._headless_reaper.is_alive():
+            return
+        self._headless_reaper_stop.clear()
+        thread = threading.Thread(
+            target=self._headless_reaper_loop, daemon=True,
+            name="ConnectorHeadlessReaper",
+        )
+        self._headless_reaper = thread
+        thread.start()
+
+    def _headless_reaper_loop(self) -> None:
+        while not self._headless_reaper_stop.wait(timeout=5.0):
+            idle = self._headless_idle_seconds()
+            now = time.monotonic()
+            to_close: List[_HeadlessStreamSession] = []
+            with self._headless_lock:
+                for sid, sess in list(self._headless_sessions.items()):
+                    if sid in self._active_runs:
+                        continue
+                    dead = sess.proc.poll() is not None
+                    stale = (now - sess.last_used) > idle
+                    if dead or stale:
+                        self._headless_sessions.pop(sid, None)
+                        to_close.append(sess)
+            for sess in to_close:
+                self._close_headless_session_obj(sess, terminate=True)
+
+    @staticmethod
+    def stderr_tail_for(session: _HeadlessStreamSession) -> str:
+        with session.stderr_lock:
+            return "\n".join(session.stderr_tail[-40:])[:4000]
+
+    def get_or_start_headless_session(
+        self,
+        session_id_value: str,
+        *,
+        profile_key: Tuple[Any, ...],
+        bound_conversation: Optional[str],
+        command: List[str],
+        cwd: Optional[str],
+        env: Dict[str, str],
+    ) -> _HeadlessStreamSession:
+        to_close: List[_HeadlessStreamSession] = []
+        with self._headless_lock:
+            existing = self._headless_sessions.get(session_id_value)
+            if existing is not None:
+                if (
+                    not existing.closed
+                    and existing.proc.poll() is None
+                    and existing.profile_key == profile_key
+                    and existing.bound_conversation == bound_conversation
+                ):
+                    existing.last_used = time.monotonic()
+                    return existing
+                self._headless_sessions.pop(session_id_value, None)
+                to_close.append(existing)
+
+            max_sessions = self._headless_max_sessions()
+            while len(self._headless_sessions) >= max_sessions:
+                candidates = [
+                    (sess.last_used, sid, sess)
+                    for sid, sess in self._headless_sessions.items()
+                    if sid != session_id_value and sid not in self._active_runs
+                ]
+                if not candidates:
+                    break
+                candidates.sort(key=lambda item: item[0])
+                _, victim_sid, victim = candidates[0]
+                self._headless_sessions.pop(victim_sid, None)
+                to_close.append(victim)
+
+            proc = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=True,
+            )
+            session = _HeadlessStreamSession(
+                session_id=session_id_value,
+                profile_key=profile_key,
+                bound_conversation=bound_conversation,
+                proc=proc,
+            )
+            self._start_headless_stdout_reader(session)
+            self._start_headless_stderr_reader(session)
+            self._headless_sessions[session_id_value] = session
+            self._ensure_headless_reaper_locked()
+
+        for old in to_close:
+            self._close_headless_session_obj(old, terminate=True)
+        return session
+
+    def write_headless_prompt(self, session: _HeadlessStreamSession,
+                              payload_line: str) -> bool:
+        with session.stdin_lock:
+            if session.closed or session.proc.poll() is not None:
+                return False
+            stdin = session.proc.stdin
+            if stdin is None:
+                return False
+            try:
+                stdin.write(payload_line)
+                stdin.flush()
+                session.turn_count += 1
+                session.last_used = time.monotonic()
+                return True
+            except (OSError, ValueError):
+                return False
+
+    @staticmethod
+    def drain_headless_events(session: _HeadlessStreamSession) -> None:
+        """Drop autonomous/leftover events queued after the previous result."""
+        while True:
+            try:
+                session.events.get_nowait()
+            except queue.Empty:
+                return
+
+    @staticmethod
+    def touch_headless_session(session: _HeadlessStreamSession) -> None:
+        session.last_used = time.monotonic()
+
+    def bind_headless_conversation(self, session_id_value: str,
+                                   session: _HeadlessStreamSession,
+                                   conversation: str) -> None:
+        """Teach a fresh-process session the UUID it just created."""
+        with self._headless_lock:
+            if self._headless_sessions.get(session_id_value) is session:
+                session.bound_conversation = conversation
+
+    def drop_headless_session(self, session_id_value: str,
+                              session: Optional[_HeadlessStreamSession] = None,
+                              terminate: bool = True) -> None:
+        removed: Optional[_HeadlessStreamSession] = None
+        with self._headless_lock:
+            current = self._headless_sessions.get(session_id_value)
+            if current is not None and (session is None or current is session):
+                removed = self._headless_sessions.pop(session_id_value, None)
+        if removed is not None:
+            self._close_headless_session_obj(removed, terminate=terminate)
+
+    def shutdown_headless(self, terminate: bool = False) -> None:
+        self._headless_reaper_stop.set()
+        with self._headless_lock:
+            sessions = list(self._headless_sessions.values())
+            self._headless_sessions.clear()
+        for session in sessions:
+            self._close_headless_session_obj(session, terminate=terminate)
 
     # -- inbox / user-turn reconciliation ---------------------------------
     def admit_inbox_prompt(self, session_id_value: str, conversation: str,
@@ -2934,6 +3243,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         with self.state._lock:
             self.state._sessions.pop(session_id_value, None)
         self.state.meta_store.mark_deleted(session_id_value)
+        self.state.drop_headless_session(session_id_value)
         self.state.events.publish("session.deleted", {"sessionID": session_id_value})
         self._json({}, 204)
 
@@ -3397,6 +3707,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 str(result.get("message") or "Revert failed"),
                 400,
             )
+        self.state.drop_headless_session(session_id_value)
         self._json({}, 204)
 
     def _handle_revert_clear(self, session_id_value: str) -> None:
@@ -5083,6 +5394,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 new_model_ref = target_model
 
         self.state.meta_store.set_session_fields(session_id_value, fields)
+        self.state.drop_headless_session(session_id_value)
         self.state.events.publish("session.agent.selected", {
             "sessionID": session_id_value,
             "agent": display_agent,
@@ -5109,7 +5421,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             "providerID": str(model.get("providerID") or def_prov),
         }
         prev = self.state.meta_store.get_session(session_id_value).get("model")
-        self.state.meta_store.set_session_fields(session_id_value, {"model": model_ref})
+        self.state.meta_store.set_session_fields(session_id_value, {
+            "model": model_ref,
+        })
+        self.state.drop_headless_session(session_id_value)
         payload: Dict[str, Any] = {"sessionID": session_id_value, "model": model_ref}
         if prev:
             payload["previous"] = prev
@@ -5136,6 +5451,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             "directory": directory,
             "project_id": project_id,
         })
+        self.state.drop_headless_session(session_id_value)
         self.state.events.publish("session.moved", {
             "sessionID": session_id_value,
             "projectID": project_id,
@@ -5265,6 +5581,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             replace=(variables if replace else None),
             set_vars=(None if replace else variables),
         )
+        self.state.drop_headless_session(session_id_value)
         self._json({"data": env})
 
     def _handle_session_env_delete(self, session_id_value: str) -> None:
@@ -5278,6 +5595,7 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             env = self.state.meta_store.update_environment(session_id_value, unset_keys=[str(k) for k in keys])
         else:
             env = self.state.meta_store.update_environment(session_id_value, replace={})
+        self.state.drop_headless_session(session_id_value)
         self._json({"data": env})
 
     def _handle_session_export(self, session_id_value: str) -> None:
@@ -5773,14 +6091,113 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         _close_open_asst()
         return "Timed out waiting for TUI turn", True
 
+    @staticmethod
+    def _capture_conversation_id_from(source: Any,
+                                      current: Optional[str]) -> Optional[str]:
+        if current or not isinstance(source, dict):
+            return current
+        for key in ("conversation_id", "conversationID", "conversationId"):
+            raw = source.get(key)
+            if isinstance(raw, str):
+                parsed = schema.conversation_id(raw.strip())
+                if parsed:
+                    return parsed
+        conv = source.get("conversation")
+        if isinstance(conv, dict):
+            return ConnectorHandler._capture_conversation_id_from(conv, current)
+        return None
+
+    def _consume_headless_event(
+        self,
+        event: Dict[str, Any],
+        *,
+        session_id_value: str,
+        conversation: str,
+        assistant_id: str,
+        step_open: List[bool],
+        collected: List[str],
+        discovered: List[Optional[str]],
+    ) -> Tuple[Optional[str], bool]:
+        """Fold one NDJSON event from `agy --input-format stream-json` into state.
+
+        Returns `(result_error, is_result_event)`.
+        """
+        raw_line = event.get("_raw")
+        if isinstance(raw_line, str):
+            if not step_open[0]:
+                step_open[0] = True
+                self._emit_step_start(session_id_value, assistant_id)
+            collected.append(raw_line)
+            self.state.events.publish("session.text.delta", {
+                "sessionID": session_id_value,
+                "assistantMessageID": assistant_id,
+                "ordinal": 0,
+                "delta": raw_line,
+            })
+            return None, False
+
+        kind = event.get("event")
+        if kind == "init":
+            init_payload = event.get("init") if isinstance(event.get("init"), dict) else event
+            discovered[0] = self._capture_conversation_id_from(init_payload, discovered[0])
+            discovered[0] = self._capture_conversation_id_from(event, discovered[0])
+
+        result_payload = event.get("result") if isinstance(event.get("result"), dict) else None
+        if result_payload is None and isinstance(event.get("status"), str):
+            # Some older/fake `agy` outputs emit a flat top-level result
+            # (no `event`/`result` wrapper); treat that as a completed turn.
+            result_payload = event
+
+        if result_payload is not None:
+            discovered[0] = self._capture_conversation_id_from(result_payload, discovered[0])
+            discovered[0] = self._capture_conversation_id_from(event, discovered[0])
+            status = result_payload.get("status")
+            result_error: Optional[str] = None
+            if status == "ERROR":
+                result_error = str(result_payload.get("error") or "agy reported an error")[:2000]
+            else:
+                response = str(result_payload.get("response") or "").strip()
+                if response and not collected:
+                    collected.append(response)
+            return result_error, True
+
+        if kind == "init":
+            return None, False
+
+        payload = event.get("step_update")
+        if not isinstance(payload, dict):
+            payload = {}
+        step_type = payload.get("step_type")
+        if step_type in ("agent_response", "agent_text"):
+            chunk = (
+                payload.get("text_delta")
+                or payload.get("text")
+                or payload.get("delta")
+                or ""
+            )
+            if chunk:
+                if not step_open[0]:
+                    step_open[0] = True
+                    self._emit_step_start(session_id_value, assistant_id)
+                collected.append(chunk)
+                self.state.events.publish("session.text.delta", {
+                    "sessionID": session_id_value,
+                    "assistantMessageID": assistant_id,
+                    "ordinal": 0,
+                    "delta": chunk,
+                })
+        return None, False
+
     def _run_prompt_print(self, session_id_value: str, conversation: str,
                           text: str, run: _ActiveRun,
                           msg_id: Optional[str] = None) -> Tuple[str, Optional[str]]:
-        """Run headless `agy --print --output-format stream-json`.
+        """Run headless `agy` (`--input-format stream-json` or one-shot `--print`).
 
+        Persistently driving one `stream-json` process per session lets
+        detached/headless conversation keep more than a single turn alive
+        without an open TUI, including autonomous timers and background tasks.
         Existing Antigravity conversations are continued with `--conversation`.
-        A brand-new App session has no Antigravity SQLite database yet; current
-        `agy` rejects an unknown `--conversation` with a non-zero error, so the
+        A brand-new App session has no Antigravity SQLite database yet; the
         first turn starts a fresh conversation and binds its real UUID to the
         stable App session ID afterwards.
         """
@@ -5798,28 +6215,30 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 conv_before = {name for name in os.listdir(conv_dir) if name.endswith(".db")}
             except OSError:
                 conv_before = set()
-        discovered_conversation: Optional[str] = None
+        discovered: List[Optional[str]] = [None]
         assistant_id = schema.message_id(
             conversation, int(time.time() * 1000) % 1_000_000, "r", schema.now_ms()
         )
-        step_open = False
+        step_open = [False]
+        use_stream_json = _should_use_stream_json(self.state.agy_command)
 
-        def _capture_conversation_id(source: Any) -> Optional[str]:
-            nonlocal discovered_conversation
-            if discovered_conversation or not isinstance(source, dict):
-                return discovered_conversation
-            for key in ("conversation_id", "conversationID", "conversationId"):
-                raw = source.get(key)
-                if isinstance(raw, str):
-                    parsed = schema.conversation_id(raw.strip())
-                    if parsed:
-                        discovered_conversation = parsed
-                        return parsed
-            conv = source.get("conversation")
-            if isinstance(conv, dict):
-                return _capture_conversation_id(conv)
-            return None
+        def _proved_unavailable() -> None:
+            nonlocal error
+            error = (error or "agy not found in PATH") if not error else error + "\nagy not found in PATH"
+            if discovered[0] and discovered[0] != conversation and not continue_existing:
+                self.state.rebind_conversation(session_id_value, conversation, discovered[0])
+            effective_conv = discovered[0] or conversation
+            if msg_id is not None and not self.state.source.exists(effective_conv):
+                self._append_fallback_turn(
+                    session_id_value, effective_conv, msg_id, text, "", error
+                )
+            self._emit_step_start(session_id_value, assistant_id, with_text=False)
+            self._emit_step_finish(
+                session_id_value, assistant_id, "", error=error, with_text=False
+            )
+            return "", error
 
+        stream_session: Optional[_HeadlessStreamSession] = None
         try:
             snap = self.state._snapshot(session_id_value, conversation)
             cwd = (snap.get("location") or {}).get("directory") or ""
@@ -5835,119 +6254,218 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 base_env=merged_env,
                 settings_dir=settings_dir,
             )
-            command = list(self.state.agy_command) + list(exec_flags)
-            if continue_existing:
-                command += ["--conversation", conversation]
-            for add_dir in self.state.attachments.add_dirs_for_record(msg_id):
-                command += ["--add-dir", add_dir]
-            command += [
-                "--print", text,
-                "--output-format", "stream-json",
-            ]
-            proc = subprocess.Popen(
-                command,
-                cwd=popen_cwd,
-                env=merged_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                start_new_session=True,
-            )
-            with run.lock:
-                run.proc = proc
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    if not step_open:
-                        step_open = True
-                        self._emit_step_start(session_id_value, assistant_id)
-                    collected.append(line)
-                    self.state.events.publish("session.text.delta", {
-                        "sessionID": session_id_value,
-                        "assistantMessageID": assistant_id,
-                        "ordinal": 0,
-                        "delta": line,
-                    })
-                    continue
 
-                # A finished turn arrives as `{"event":"result","result":{...}}`.
-                # `status` is ERROR even when the exit code is 0, and the error
-                # text is the only signal a quota wall produces.
-                if event.get("event") == "init":
-                    init_payload = event.get("init") if isinstance(event.get("init"), dict) else event
-                    _capture_conversation_id(init_payload)
-                    _capture_conversation_id(event)
-                    continue
+            if use_stream_json:
+                add_dirs = tuple(self.state.attachments.add_dirs_for_record(msg_id))
+                profile_env = tuple(sorted(
+                    (k, v) for k, v in merged_env.items()
+                    if k.startswith("AGY_")
+                    or k.startswith("OPENCODE_GO_")
+                    or k == "MODEL"
+                    or k.endswith("_API_KEY")
+                ))
+                profile_key = (
+                    tuple(self.state.agy_command),
+                    tuple(exec_flags),
+                    popen_cwd or "",
+                    add_dirs,
+                    hashlib.sha256(json.dumps(profile_env, sort_keys=True).encode("utf-8")).hexdigest(),
+                )
+                stream_session = self.state.get_or_start_headless_session(
+                    session_id_value,
+                    profile_key=profile_key,
+                    bound_conversation=conversation if continue_existing else None,
+                    command=self._build_headless_stream_json_command(
+                        exec_flags=exec_flags,
+                        continue_existing=continue_existing,
+                        conversation=conversation,
+                        add_dirs=add_dirs,
+                    ),
+                    cwd=popen_cwd,
+                    env=merged_env,
+                )
+                prompt_line = self._encode_headless_stream_prompt(text)
+                if stream_session.closed or stream_session.proc.poll() is not None:
+                    # Process exited between turns (e.g. after an idle/TTL exit);
+                    # restart once transparently with the same conversation.
+                    self.state.drop_headless_session(session_id_value, stream_session, terminate=False)
+                    stream_session = self.state.get_or_start_headless_session(
+                        session_id_value,
+                        profile_key=profile_key,
+                        bound_conversation=conversation if continue_existing else None,
+                        command=self._build_headless_stream_json_command(
+                            exec_flags=exec_flags,
+                            continue_existing=continue_existing,
+                            conversation=conversation,
+                            add_dirs=add_dirs,
+                        ),
+                        cwd=popen_cwd,
+                        env=merged_env,
+                    )
+                if stream_session.turn_count > 0:
+                    self.state.drain_headless_events(stream_session)
+                if not self.state.write_headless_prompt(stream_session, prompt_line):
+                    if run.interrupted:
+                        return "", None
+                    self.state.drop_headless_session(session_id_value, stream_session, terminate=True)
+                    stream_session = self.state.get_or_start_headless_session(
+                        session_id_value,
+                        profile_key=profile_key,
+                        bound_conversation=conversation if continue_existing else None,
+                        command=self._build_headless_stream_json_command(
+                            exec_flags=exec_flags,
+                            continue_existing=continue_existing,
+                            conversation=conversation,
+                            add_dirs=add_dirs,
+                        ),
+                        cwd=popen_cwd,
+                        env=merged_env,
+                    )
+                    if not self.state.write_headless_prompt(stream_session, prompt_line):
+                        self.state.drop_headless_session(session_id_value, stream_session, terminate=True)
+                        return _proved_unavailable()
 
-                result = event.get("result") if isinstance(event.get("result"), dict) else None
-                if result is not None:
-                    _capture_conversation_id(result)
-                    _capture_conversation_id(event)
-                    status = result.get("status")
-                    if status == "ERROR":
-                        error = (result.get("error") or "agy reported an error")[:2000]
-                    else:
-                        response = (result.get("response") or "").strip()
-                        if response and not collected:
-                            collected.append(response)
-                    continue
+                proc = stream_session.proc
+                with run.lock:
+                    run.proc = proc
 
-                _capture_conversation_id(event)
+                saw_result = False
+                while True:
+                    if run.interrupted:
+                        break
+                    try:
+                        event = stream_session.events.get(timeout=0.5)
+                    except queue.Empty:
+                        if stream_session.eof.is_set() and proc.poll() is not None:
+                            break
+                        continue
+                    if event is None:
+                        # stdout EOF: one final drain happens naturally because
+                        # the reader puts EOF after every parsed event.
+                        break
+                    result_error, is_result = self._consume_headless_event(
+                        event,
+                        session_id_value=session_id_value,
+                        conversation=conversation,
+                        assistant_id=assistant_id,
+                        step_open=step_open,
+                        collected=collected,
+                        discovered=discovered,
+                    )
+                    self.state.touch_headless_session(stream_session)
+                    if result_error:
+                        error = result_error
+                    if is_result:
+                        saw_result = True
+                        break
 
-                payload = event.get("step_update") or {}
-                step_type = payload.get("step_type")
-                if step_type in ("agent_response", "agent_text"):
-                    chunk = (payload.get("text_delta")
-                             or payload.get("text")
-                             or payload.get("delta")
-                             or "")
-                    if chunk:
-                        if not step_open:
-                            step_open = True
-                            self._emit_step_start(session_id_value, assistant_id)
-                        collected.append(chunk)
-                        self.state.events.publish("session.text.delta", {
-                            "sessionID": session_id_value,
-                            "assistantMessageID": assistant_id,
-                            "ordinal": 0,
-                            "delta": chunk,
-                        })
+                if run.interrupted:
+                    # The process may still be in the middle of a tool call;
+                    # drop it so the next prompt starts cleanly in the same
+                    # conversation instead of queueing behind the killed turn.
+                    self.state.drop_headless_session(session_id_value, stream_session, terminate=True)
+                elif not saw_result and (proc.poll() is not None or stream_session.eof.is_set()):
+                    # Process died mid-turn without a result event; discard it
+                    # so the next prompt starts a fresh process.
+                    err_tail = self.state.stderr_tail_for(stream_session)
+                    self.state.drop_headless_session(session_id_value, stream_session, terminate=False)
+                    if not error:
+                        rc = proc.poll()
+                        if rc not in (0, None):
+                            error = (err_tail or "").strip()[:2000] or f"exit {rc}"
+                        elif "AGY_ERROR" in err_tail:
+                            error = err_tail.strip()[:2000]
+                        else:
+                            error = "agy stream-json process exited before result"
+            else:
+                command = list(self.state.agy_command) + list(exec_flags)
+                if (
+                    os.environ.get("AGY_CONNECTOR_SKIP_PERMISSIONS", "1") != "0"
+                    and "--dangerously-skip-permissions" not in command
+                ):
+                    command.append("--dangerously-skip-permissions")
+                if continue_existing:
+                    command += ["--conversation", conversation]
+                for add_dir in self.state.attachments.add_dirs_for_record(msg_id):
+                    command += ["--add-dir", add_dir]
+                command += [
+                    "--print", text,
+                    "--output-format", "stream-json",
+                ]
+                proc = subprocess.Popen(
+                    command,
+                    cwd=popen_cwd,
+                    env=merged_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                with run.lock:
+                    run.proc = proc
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        self._consume_headless_event(
+                            {"_raw": line},
+                            session_id_value=session_id_value,
+                            conversation=conversation,
+                            assistant_id=assistant_id,
+                            step_open=step_open,
+                            collected=collected,
+                            discovered=discovered,
+                        )
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    result_error, _ = self._consume_headless_event(
+                        event,
+                        session_id_value=session_id_value,
+                        conversation=conversation,
+                        assistant_id=assistant_id,
+                        step_open=step_open,
+                        collected=collected,
+                        discovered=discovered,
+                    )
+                    if result_error:
+                        error = result_error
 
-            stderr = proc.stderr.read() if proc.stderr else ""
-            try:
-                proc.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                try:
-                    if hasattr(os, "killpg"):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                stderr = proc.stderr.read() if proc.stderr else ""
                 try:
                     proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
+                    try:
+                        if hasattr(os, "killpg"):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                if run.interrupted:
                     pass
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
-            if run.interrupted:
-                pass
-            elif proc.returncode not in (0, None) and not error:
-                error = (stderr or "").strip()[:2000] or f"exit {proc.returncode}"
-            elif not error and "AGY_ERROR" in (stderr or ""):
-                # The quota path writes the reason to stderr and still exits 0.
-                error = stderr.strip()[:2000]
+                elif proc.returncode not in (0, None) and not error:
+                    error = (stderr or "").strip()[:2000] or f"exit {proc.returncode}"
+                elif not error and "AGY_ERROR" in (stderr or ""):
+                    # The quota path writes the reason to stderr and still exits 0.
+                    error = stderr.strip()[:2000]
         except FileNotFoundError:
-            error = "agy not found in PATH"
+            return _proved_unavailable()
         except Exception as exc:  # pragma: no cover - defensive
             error = f"{type(exc).__name__}: {exc}"
 
         reply = "".join(collected).strip()
+        discovered_conversation = discovered[0]
         if not conv_exists_at_start and not discovered_conversation and conv_dir and os.path.isdir(conv_dir):
             try:
                 after = {name for name in os.listdir(conv_dir) if name.endswith(".db")}
@@ -5964,6 +6482,10 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 self.state.rebind_conversation(session_id_value, conversation, discovered_conversation)
             else:
                 discovered_conversation = conversation
+        if use_stream_json and stream_session is not None:
+            bound_for_session = discovered_conversation or (conversation if continue_existing else None)
+            if bound_for_session:
+                self.state.bind_headless_conversation(session_id_value, stream_session, bound_for_session)
 
         effective_conv = discovered_conversation or conversation
         if not self.state.source.exists(effective_conv):
@@ -5976,14 +6498,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 )
 
         if run.interrupted:
-            if step_open:
+            if step_open[0]:
                 self._emit_step_finish(session_id_value, assistant_id, reply)
             return reply, None
 
         if error:
-            had_text = step_open
-            if not step_open:
-                step_open = True
+            had_text = step_open[0]
+            if not step_open[0]:
+                step_open[0] = True
                 self._emit_step_start(session_id_value, assistant_id, with_text=False)
             self._emit_step_finish(
                 session_id_value, assistant_id, reply, error=error, with_text=had_text
@@ -5991,7 +6513,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return reply, error
 
         if reply:
-            if not step_open:
+            if not step_open[0]:
+                step_open[0] = True
                 self._emit_step_start(session_id_value, assistant_id)
                 self.state.events.publish("session.text.delta", {
                     "sessionID": session_id_value,
@@ -6001,6 +6524,29 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 })
             self._emit_step_finish(session_id_value, assistant_id, reply)
         return reply, None
+
+    def _build_headless_stream_json_command(self, *, exec_flags: List[str],
+                                            continue_existing: bool, conversation: str,
+                                            add_dirs: Tuple[str, ...]) -> List[str]:
+        command = list(self.state.agy_command) + list(exec_flags)
+        if (
+            os.environ.get("AGY_CONNECTOR_SKIP_PERMISSIONS", "1") != "0"
+            and "--dangerously-skip-permissions" not in command
+        ):
+            command.append("--dangerously-skip-permissions")
+        if continue_existing:
+            command += ["--conversation", conversation]
+        for add_dir in add_dirs:
+            command += ["--add-dir", add_dir]
+        command += ["--input-format", "stream-json", "--output-format", "stream-json"]
+        return command
+
+    @staticmethod
+    def _encode_headless_stream_prompt(text: str) -> str:
+        return json.dumps({
+            "event": "user",
+            "message": {"content": text},
+        }, ensure_ascii=False) + "\n"
 
     def _append_fallback_turn(self, session_id_value: str, conversation: str,
                               msg_id: str, text: str, reply: str,
@@ -6274,6 +6820,55 @@ def is_loopback(host: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1", "")
 
 
+class _ConnectorHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that can adopt a systemd-activated listening socket."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: Tuple[str, int],
+                 RequestHandlerClass: Any,
+                 inherited_socket: Optional[socket.socket] = None) -> None:
+        if inherited_socket is not None:
+            super().__init__(server_address, RequestHandlerClass, bind_and_activate=False)
+            self.socket = inherited_socket
+            self.server_address = inherited_socket.getsockname()
+        else:
+            super().__init__(server_address, RequestHandlerClass)
+
+    def server_close(self) -> None:
+        state = getattr(self, "connector_state", None)
+        if state is not None:
+            try:
+                # Close stdin so each headless `agy` process finishes its
+                # current turn cleanly before exiting (same as `--print` EOF).
+                state.shutdown_headless(terminate=False)
+            except Exception:
+                pass
+        super().server_close()
+
+
+def _adopt_systemd_socket() -> Optional[socket.socket]:
+    """Adopt fd 3 when launched via systemd socket activation (`LISTEN_FDS`)."""
+    listen_pid = os.environ.get("LISTEN_PID", "").strip()
+    listen_fds = os.environ.get("LISTEN_FDS", "").strip()
+    if not listen_pid or not listen_fds:
+        return None
+    try:
+        if int(listen_pid) != os.getpid() or int(listen_fds) < 1:
+            return None
+    except ValueError:
+        return None
+    for key in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+        os.environ.pop(key, None)
+    try:
+        sock = socket.socket(fileno=3)
+        sock.set_inheritable(False)
+        return sock
+    except OSError:
+        return None
+
+
 def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
           password: Optional[str] = None, conv_dir: Optional[str] = None,
           summaries_db: Optional[str] = None,
@@ -6335,8 +6930,8 @@ def serve(host: str = "127.0.0.1", port: int = DEFAULT_PORT,
     )
 
     handler = type("BoundConnectorHandler", (ConnectorHandler,), {"state": state})
-    server = ThreadingHTTPServer((host, port), handler)
-    server.daemon_threads = True
+    inherited = _adopt_systemd_socket()
+    server = _ConnectorHTTPServer((host, port), handler, inherited_socket=inherited)
     server.connector_state = state  # type: ignore[attr-defined]
     return server
 
@@ -6555,11 +7150,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         print("no password (loopback only)", flush=True)
 
+    def _graceful_shutdown(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _graceful_shutdown)
+
     try:
         server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
         server.server_close()
     return 0
 

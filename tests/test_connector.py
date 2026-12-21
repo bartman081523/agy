@@ -9,12 +9,14 @@ import http.client
 import json
 import os
 import pty
+import shutil
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from base64 import b64encode
@@ -22,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
-from agy_modules.connector import accounts_catalog, schema, tui_bridge
+from agy_modules.connector import accounts_catalog, schema, server, tui_bridge
 from agy_modules.connector.dialogue import score_turn, query_peer
 from agy_modules.connector.lan import Peer, PeerRegistry
 from agy_modules.connector.server import ConnectorState, serve
@@ -7295,6 +7297,225 @@ print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response':
             self.assertEqual(listing["data"][0]["title"], "Erste App-Frage")
         finally:
             self._stop()
+
+
+class HeadlessPrintFlagsTests(unittest.TestCase):
+    """Verify headless flags (`--dangerously-skip-permissions`, no `--server`, stream-json)."""
+
+    def test_stream_json_mode_detection_and_opt_out(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGY_CONNECTOR_STREAM_JSON", None)
+            self.assertTrue(server._should_use_stream_json(["agy"]))
+            self.assertTrue(server._should_use_stream_json(["agy-full"]))
+            self.assertFalse(server._should_use_stream_json([sys.executable, "/tmp/fake-agy"]))
+            self.assertFalse(server._should_use_stream_json(["/tmp/fake-agy"]))
+        with mock.patch.dict(os.environ, {"AGY_CONNECTOR_STREAM_JSON": "0"}):
+            self.assertFalse(server._should_use_stream_json(["agy"]))
+        with mock.patch.dict(os.environ, {"AGY_CONNECTOR_STREAM_JSON": "1"}):
+            self.assertTrue(server._should_use_stream_json([sys.executable, "/tmp/fake-agy"]))
+
+    def test_stream_json_command_never_passes_server_flag(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            srv = serve(
+                host="127.0.0.1", port=0, password="pw",
+                conv_dir=os.path.join(tmp, "conv"), summaries_db=os.path.join(tmp, "sum.db"),
+                state_dir=os.path.join(tmp, "state"), agy_command=["agy"],
+                history_db_path="", brain_dirs=[],
+            )
+            try:
+                handler = server.ConnectorHandler.__new__(server.ConnectorHandler)
+                handler.state = srv.connector_state
+                cmd = handler._build_headless_stream_json_command(
+                    exec_flags=["--model", "gemini-3.8-flash"],
+                    continue_existing=True,
+                    conversation=CID,
+                    add_dirs=("/tmp",),
+                )
+                self.assertIn("--dangerously-skip-permissions", cmd)
+                self.assertNotIn("--server", cmd)
+                self.assertIn("--input-format", cmd)
+                self.assertEqual(cmd[cmd.index("--input-format") + 1], "stream-json")
+                self.assertIn("--output-format", cmd)
+                self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
+                self.assertIn("--conversation", cmd)
+                self.assertIn(CID, cmd)
+                self.assertIn("--add-dir", cmd)
+                self.assertIn("/tmp", cmd)
+                self.assertNotIn("--print", cmd)
+            finally:
+                srv.server_close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_persistent_stream_json_multiturn_reuses_one_process(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            log = os.path.join(tmp, "argv.jsonl")
+            fake = os.path.join(tmp, "agy")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    f"with open({log!r}, 'a', encoding='utf-8') as out:\n"
+                    "    out.write(json.dumps({'argv': sys.argv[1:], 'pid': os.getpid()}) + '\\n')\n"
+                    "print(json.dumps({'event': 'init', 'conversation_id': '11111111-2222-3333-4444-555555555555'}), flush=True)\n"
+                    "for line in sys.stdin:\n"
+                    "    line = line.strip()\n"
+                    "    if not line:\n"
+                    "        continue\n"
+                    "    msg = json.loads(line)\n"
+                    "    assert msg.get('event') == 'user', msg\n"
+                    "    content = msg.get('message', {}).get('content', '')\n"
+                    "    assert isinstance(content, str) and content, msg\n"
+                    "    print(json.dumps({'event': 'step_update', 'step_update': {"
+                    "        'step_type': 'agent_response', 'text_delta': 'OK:' + content}}), flush=True)\n"
+                    "    print(json.dumps({'event': 'result', 'result': {"
+                    "        'status': 'SUCCESS', 'response': 'OK:' + content, "
+                    "        'conversation_id': '11111111-2222-3333-4444-555555555555'}}), flush=True)\n"
+                )
+            os.chmod(fake, 0o755)
+            conv_dir = os.path.join(tmp, "conversations")
+            brain_dir = os.path.join(tmp, "brain")
+            state_dir = os.path.join(tmp, "state")
+            ws_dir = os.path.join(tmp, "ws")
+            os.makedirs(conv_dir, exist_ok=True)
+            os.makedirs(brain_dir, exist_ok=True)
+            os.makedirs(ws_dir, exist_ok=True)
+            srv = serve(
+                host="127.0.0.1", port=0, password="pw",
+                conv_dir=conv_dir, summaries_db=os.path.join(tmp, "summaries.db"),
+                state_dir=state_dir, agy_command=[sys.executable, fake],
+                history_db_path="", brain_dirs=[],
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                import urllib.request
+                def req(path, body):
+                    r = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode("utf-8"),
+                        method="POST",
+                        headers={
+                            "Authorization": "Basic " + base64.b64encode(b"opencode:pw").decode(),
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        raw = resp.read()
+                        return json.loads(raw) if raw else None
+
+                with mock.patch.dict(os.environ, {"AGY_CONNECTOR_STREAM_JSON": "1"}):
+                    created = req("/api/session", {"location": {"directory": ws_dir}})
+                    sid = created["data"]["id"]
+                    req(f"/api/session/{sid}/prompt", {"text": "eins"})
+                    req(f"/api/experimental/session/{sid}/wait", {})
+                    req(f"/api/session/{sid}/prompt", {"text": "zwei"})
+                    req(f"/api/experimental/session/{sid}/wait", {})
+
+                with open(log, encoding="utf-8") as fh:
+                    invocations = [json.loads(line) for line in fh if line.strip()]
+                self.assertEqual(len(invocations), 1, invocations)
+                self.assertEqual(invocations[0]["argv"].count("--input-format"), 1)
+                self.assertNotIn("--server", invocations[0]["argv"])
+                self.assertIn("--dangerously-skip-permissions", invocations[0]["argv"])
+                self.assertNotIn("--print", invocations[0]["argv"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_print_passes_dangerously_skip_permissions_and_respects_opt_out(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            log = os.path.join(tmp, "argv.jsonl")
+            fake = os.path.join(tmp, "agy")
+            with open(fake, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({log!r}, 'a', encoding='utf-8') as out:\n"
+                    "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}))\n"
+                )
+            os.chmod(fake, 0o755)
+            conv_dir = os.path.join(tmp, "conversations")
+            brain_dir = os.path.join(tmp, "brain")
+            state_dir = os.path.join(tmp, "state")
+            ws_dir = os.path.join(tmp, "ws")
+            os.makedirs(conv_dir, exist_ok=True)
+            os.makedirs(brain_dir, exist_ok=True)
+            os.makedirs(ws_dir, exist_ok=True)
+            summaries_db = os.path.join(tmp, "summaries.db")
+            srv = serve(
+                host="127.0.0.1", port=0, password="pw",
+                conv_dir=conv_dir, summaries_db=summaries_db,
+                state_dir=state_dir, agy_command=[sys.executable, fake],
+                history_db_path="", brain_dirs=[],
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                import urllib.request
+                def req(path, body):
+                    r = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode("utf-8"),
+                        method="POST",
+                        headers={
+                            "Authorization": "Basic " + base64.b64encode(b"opencode:pw").decode(),
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    with urllib.request.urlopen(r, timeout=10) as resp:
+                        raw = resp.read()
+                        return json.loads(raw) if raw else None
+
+                created = req("/api/session", {"location": {"directory": ws_dir}})
+                sid = created["data"]["id"]
+                req(f"/api/session/{sid}/prompt", {"text": "first"})
+                req(f"/api/experimental/session/{sid}/wait", {})
+                with mock.patch.dict(os.environ, {"AGY_CONNECTOR_SKIP_PERMISSIONS": "0"}):
+                    req(f"/api/session/{sid}/prompt", {"text": "second"})
+                    req(f"/api/experimental/session/{sid}/wait", {})
+
+                with open(log, encoding="utf-8") as fh:
+                    invocations = [json.loads(line) for line in fh if line.strip()]
+                self.assertEqual(len(invocations), 2)
+                self.assertIn("--dangerously-skip-permissions", invocations[0])
+                self.assertNotIn("--dangerously-skip-permissions", invocations[1])
+                for inv in invocations:
+                    self.assertNotIn("--server", inv)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_connector_http_server_adopts_inherited_socket(self):
+        import socket as _socket
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(5)
+        port = sock.getsockname()[1]
+        handler = type("DummyHandler", (BaseHTTPRequestHandler,), {
+            "do_GET": lambda self: (self.send_response(200), self.end_headers(), self.wfile.write(b"ok")),
+            "log_message": lambda *a, **kw: None,
+        })
+        srv = server._ConnectorHTTPServer(("127.0.0.1", port), handler, inherited_socket=sock)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read(), b"ok")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
