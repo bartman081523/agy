@@ -187,10 +187,10 @@ auf dem PC laufende Konversation auf dem Tablet öffnen und dort fortsetzen.
 | GET | `/api/experimental/job` | `{location, data:[]}` — kein Job-Runner |
 | POST | `/api/rpc/<plugin>/<method>` | 400 `RpcError` — Plugin-RPC gibt es hier nicht |
 | GET | `/api/fs/list` | Verzeichnisliste unterhalb der Location |
-| GET | `/api/fs/read/<pfad>` | Bytes einer Datei (`application/octet-stream`) |
-| GET | `/api/fs/find` | Dateisuche per Name, bounded |
+| GET/HEAD | `/api/fs/read/<pfad>` | Streamt eine Datei (64-KiB-Chunks, kein 8-MiB-Limit) mit `Content-Type` (inkl. Video/Audio per Endung/Magic), `ETag`, `Last-Modified`, `Accept-Ranges: bytes`. Single-Range → 206 (`Content-Range`), unerfüllbar → 416 (`Content-Range: bytes */N`, `Cache-Control: private, no-store`), `If-None-Match` → 304, `If-Range` wird respektiert; Multi-Range/kaputte Range-Header → 200. Pfad bleibt auf `location.directory` beschränkt; **nur bei bloßem Basename ohne `/`** Fallback auf den Allow-List-Scratch `~/.gemini/antigravity-cli/brain/*/scratch` (Override `AGY_CONNECTOR_SCRATCH_ROOT`, `os.pathsep`-getrennt). |
+| GET | `/api/fs/find` | Dateisuche per Name, bounded; ergänzt bei bloßem Suchbegriff absolute Treffer aus dem Allow-List-Scratch (`brain/*/scratch`), damit `file://`-Medienlinks außerhalb des Workspace auflösbar sind |
 | POST | `/api/experimental/fs/write` | JSON (`{path, content, encoding}` → 204) **oder** Raw-Upload (`Content-Type: application/octet-stream`, Ziel `?path=` unterhalb `location` bzw. `paths.tmp`, z. B. `<tmp>/uploads/<uuid>/<name>` → 200 `{location, data:{path}}`); 403 außerhalb von Location/`tmp`, 413 > 512 MiB |
-| GET | `/api/experimental/media/<sha256>` | Gespeicherter Anhang-Blob aus dem Blob-Store; `ETag` + 304, Inline-`Content-Type` nur für png/jpeg/gif/webp, sonst `application/octet-stream` |
+| GET/HEAD | `/api/experimental/media/<sha256>` | Gespeicherter Anhang-Blob aus dem Blob-Store; `ETag` + 304, `Accept-Ranges: bytes` mit Range/206/416 wie `fs/read`; Inline-`Content-Type` für `image/*` (außer SVG), `video/*` und `audio/*` (inkl. Magic-Erkennung für MP4/MOV/WebM/Ogg/WAV/MP3/FLAC), sonst `application/octet-stream`; CSP `default-src 'none'; img-src 'self'; media-src 'self'; sandbox` |
 | GET | `/api/config/shell` | `[]` — Prompts laufen über `agy`, nicht über ein Terminal |
 | GET | `/api/vcs`, `/api/vcs/status`, `/api/vcs/branch`, `/api/vcs/diff` | read-only `git` im Verzeichnis der Location |
 | GET | `/api/permission/request` | `{location, data:[]}` |

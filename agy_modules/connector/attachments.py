@@ -97,7 +97,7 @@ class AttachmentError(ValueError):
 
 def detect_mime(data: bytes, declared: str = "", name: str = "") -> str:
     """Pick a MIME type: magic bytes first, then declared type / extension."""
-    head = data[:16]
+    head = data[:64]
     magic = ""
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
         magic = "image/png"
@@ -107,8 +107,22 @@ def detect_mime(data: bytes, declared: str = "", name: str = "") -> str:
         magic = "image/gif"
     elif head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         magic = "image/webp"
+    elif head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        magic = "audio/wav"
     elif head.startswith(b"%PDF-"):
         magic = "application/pdf"
+    elif len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        magic = "video/quicktime" if brand == b"qt  " else "video/mp4"
+    elif head.startswith(b"\x1a\x45\xdf\xa3"):
+        # EBML container: WebM is the common browser-playable video form.
+        magic = "video/webm"
+    elif head.startswith(b"OggS"):
+        magic = "video/ogg" if b"theora" in head else "audio/ogg"
+    elif head.startswith(b"ID3") or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        magic = "audio/mpeg"
+    elif head.startswith(b"fLaC"):
+        magic = "audio/flac"
     if magic:
         return magic
     declared = (declared or "").split(";", 1)[0].strip().lower()

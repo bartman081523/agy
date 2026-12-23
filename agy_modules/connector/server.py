@@ -52,6 +52,7 @@ from __future__ import annotations
 import base64
 import copy
 from dataclasses import dataclass, field
+import email.utils
 import hashlib
 import hmac
 import json
@@ -2180,6 +2181,8 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "authorization,content-type,x-opencode-ticket")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
         self.end_headers()
+        if self.command.upper() == "HEAD":
+            return
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
@@ -2265,6 +2268,9 @@ class ConnectorHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._dispatch("HEAD")
 
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
@@ -2451,14 +2457,14 @@ class ConnectorHandler(BaseHTTPRequestHandler):
         if path == "/api/experimental/blob" or path.startswith("/api/experimental/blob/"):
             return self._error("NotFoundError", "Blob not found", 404)
         if path == "/api/experimental/media" or path.startswith("/api/experimental/media/"):
-            return self._handle_experimental_media(path[len("/api/experimental/media/"):])
+            return self._handle_experimental_media(path[len("/api/experimental/media/"):], method)
         if path == "/api/experimental/artifacts":
             return self._handle_authorized_empty_list(query, wrapped=False)
         if path.startswith("/api/experimental/artifacts/"):
             return self._error("NotFoundError", "Artifact not found", 404)
         if path.startswith("/api/rpc/") and method == "POST":
             return self._handle_rpc(path[len("/api/rpc/"):])
-        if path.startswith("/api/fs/read/") and method == "GET":
+        if path.startswith("/api/fs/read/") and method in ("GET", "HEAD"):
             return self._handle_fs_read(path[len("/api/fs/read/"):], query)
         if path == "/api/fs/list" and method == "GET":
             return self._handle_fs_list(query)
@@ -3931,73 +3937,235 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return None
         return resolved
 
+    def _agent_scratch_roots(self) -> List[str]:
+        """Directories the connector may resolve bare filenames from.
+
+        Antigravity sessions write rendered media into their own per-brain
+        scratch directory (`~/.gemini/antigravity-cli/brain/<uuid>/scratch`),
+        which lives outside the session workspace. The OpenCode App resolves a
+        file link with `location=<workspace>` and `path=<basename>`, so the
+        strict workspace-confined read would 404 even though the agent created
+        the file. Resolution is limited to this allow-list and only for plain
+        basenames (no separators, no `..`), so `fs.read` stays confined to the
+        requested location + connector-owned scratch roots.
+        """
+        override = os.environ.get("AGY_CONNECTOR_SCRATCH_ROOT", "").strip()
+        if override:
+            return [os.path.realpath(part) for part in override.split(os.pathsep) if part.strip()]
+        brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        if not brain.is_dir():
+            return []
+        roots: List[str] = []
+        try:
+            for entry in sorted(brain.iterdir(), key=lambda p: p.name):
+                candidate = entry / "scratch"
+                if candidate.is_dir():
+                    roots.append(os.path.realpath(str(candidate)))
+        except OSError:
+            return []
+        return roots
+
+    def _resolve_agent_scratch(self, name: str) -> Optional[str]:
+        """Resolve a bare basename inside the connector's scratch roots.
+
+        Only plain filenames are eligible; path traversal is rejected before
+        any filesystem lookup. When several scratch directories hold the same
+        name, the most recently modified file wins so the latest render is
+        served.
+        """
+        if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+            return None
+        best: Optional[Tuple[float, str]] = None
+        for root in self._agent_scratch_roots():
+            candidate = os.path.join(root, name)
+            try:
+                if not os.path.isfile(candidate):
+                    continue
+                resolved = os.path.realpath(candidate)
+                if not resolved.startswith(root + os.sep):
+                    continue
+                mtime = os.path.getmtime(resolved)
+            except OSError:
+                continue
+            if best is None or mtime > best[0]:
+                best = (mtime, resolved)
+        return best[1] if best else None
+
+    @staticmethod
+    def _parse_range_header(header: str, total: int) -> Optional[Tuple[int, int]]:
+        """Parse a single byte range; None means ignore (plain 200).
+
+        Returns `(-1, -1)` when the range is syntactically valid but not
+        satisfiable (HTTP 416). Multi-range and malformed headers fall back to
+        200, matching the reference OpenCode server.
+        """
+        if total <= 0 or not header or not header.lower().startswith("bytes="):
+            return None
+        spec = header[len("bytes="):].strip()
+        if not spec or "," in spec:
+            return None
+        start_s, sep, end_s = spec.partition("-")
+        start_s, end_s = start_s.strip(), end_s.strip()
+        if not sep:
+            return None
+        try:
+            if not start_s:
+                if not end_s.isdigit():
+                    return None
+                suffix = int(end_s)
+                if suffix <= 0:
+                    return (-1, -1)
+                start = max(0, total - suffix)
+                end = total - 1
+            else:
+                if not start_s.isdigit() or (end_s and not end_s.isdigit()):
+                    return None
+                start = int(start_s)
+                end = int(end_s) if end_s else total - 1
+                if end >= total:
+                    end = total - 1
+        except ValueError:
+            return None
+        if start >= total or start > end:
+            return (-1, -1)
+        return (start, end)
+
+    def _stream_file_range(self, target: str, start: int, end: int, *, head_only: bool) -> None:
+        """Write `[start..end]` from `target` in 64 KiB chunks (never buffered whole)."""
+        if head_only:
+            return
+        try:
+            with open(target, "rb") as handle:
+                handle.seek(start)
+                remaining = end - start + 1
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    @staticmethod
+    def _fs_content_type(target: str, head: bytes = b"") -> str:
+        guessed, _ = mimetypes.guess_type(target)
+        if guessed:
+            return guessed
+        detected = attachment_store.detect_mime(head, "", target)
+        if detected and detected != "application/octet-stream":
+            return detected
+        return "application/octet-stream"
+
+    @staticmethod
+    def _content_disposition(filename: str) -> str:
+        safe = os.path.basename(filename or "file").replace('"', "'")
+        return f"attachment; filename=\"{safe}\"; filename*=UTF-8''{quote(safe, safe='')}"
+
+    def _fs_read_headers(self, target: str, st: os.stat_result, etag: str,
+                         *, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        headers = {
+            "ETag": etag,
+            "Last-Modified": email.utils.formatdate(st.st_mtime, usegmt=True),
+            "Cache-Control": "private, no-cache, no-transform",
+            "Content-Disposition": self._content_disposition(target),
+            "Content-Security-Policy": "default-src 'none'; img-src 'self'; media-src 'self'; sandbox",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Access-Control-Allow-Origin": "*",
+        }
+        if extra:
+            headers.update(extra)
+        return headers
+
     def _handle_fs_read(self, relative: str, query: Dict[str, List[str]]) -> None:
-        """`GET /api/fs/read/<path>` — one file, with ETag/Range/MIME support."""
+        """`GET/HEAD /api/fs/read/<path>` — stream one file with Range/MIME support."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
+        method = self.command.upper()
+        head_only = method == "HEAD"
         root = self._fs_root(query)
-        target = self._fs_resolve(root, unquote(relative))
+        requested = unquote(relative)
+        target = self._fs_resolve(root, requested)
+        if target is None or not os.path.exists(target):
+            # Agent-rendered media lives in per-brain scratch directories, not
+            # in the session workspace. The App addresses it by basename; only
+            # a bare filename may fall back to the connector-owned allow-list.
+            fallback = None
+            bare = not any(sep in requested for sep in ("/", "\\"))
+            if bare and requested not in ("", ".", ".."):
+                fallback = self._resolve_agent_scratch(requested)
+            target = fallback
         if target is None or not os.path.isfile(target):
             return self._error("FileNotFoundError", "File not found", 404)
         try:
             st = os.stat(target)
-            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
-            inm = self.headers.get("If-None-Match")
-            if inm and inm.strip() == etag:
-                self.send_response(HTTPStatus.NOT_MODIFIED)
-                self.send_header("ETag", etag)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                return
-            with open(target, "rb") as handle:
-                body = handle.read(8 * 1024 * 1024)
         except OSError as exc:
             return self._error("FileNotFoundError", f"{type(exc).__name__}: {exc}", 404)
-
-        mime, _ = mimetypes.guess_type(target)
-        ctype = mime or "application/octet-stream"
-        range_hdr = self.headers.get("Range")
-        if range_hdr and range_hdr.startswith("bytes="):
-            spec = range_hdr[len("bytes="):].split(",", 1)[0].strip()
-            start_s, _, end_s = spec.partition("-")
-            total = len(body)
-            try:
-                start = int(start_s) if start_s else max(0, total - int(end_s))
-                end = int(end_s) if (start_s and end_s) else total - 1
-            except ValueError:
-                start, end = 0, total - 1
-            if start < 0 or end >= total or start > end:
-                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self.send_header("Content-Range", f"bytes */{total}")
-                self.send_header("Access-Control-Allow-Origin", "*")
+        total = int(st.st_size)
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        inm = self.headers.get("If-None-Match")
+        if inm:
+            tags = [tag.strip() for tag in inm.split(",")]
+            if any(tag == "*" or tag.removeprefix("W/").removeprefix("w/") == etag for tag in tags):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                for key, value in self._fs_read_headers(target, st, etag).items():
+                    self.send_header(key, value)
                 self.end_headers()
                 return
-            chunk = body[start:end + 1]
-            self.send_response(HTTPStatus.PARTIAL_CONTENT)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", etag)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
-            try:
-                self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
-
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("ETag", etag)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
+        head: bytes = b""
         try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            with open(target, "rb") as handle:
+                head = handle.read(256)
+        except OSError as exc:
+            return self._error("FileNotFoundError", f"{type(exc).__name__}: {exc}", 404)
+        ctype = self._fs_content_type(target, head)
+        range_hdr = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if range_hdr and if_range:
+            candidate = if_range.strip()
+            last_modified = email.utils.formatdate(st.st_mtime, usegmt=True)
+            if candidate not in (etag, etag.strip('"'), last_modified):
+                # A stale If-Range validator means send the full representation.
+                range_hdr = None
+        parsed = self._parse_range_header(range_hdr or "", total)
+        if parsed == (-1, -1):
+            headers = self._fs_read_headers(target, st, etag, extra={
+                "Content-Range": f"bytes */{total}",
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, no-store",
+                "Content-Length": "0",
+            })
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            return
+        if parsed is not None:
+            start, end = parsed
+            headers = self._fs_read_headers(target, st, etag, extra={
+                "Content-Type": ctype,
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(end - start + 1),
+                "Accept-Ranges": "bytes",
+            })
+            self.send_response(HTTPStatus.PARTIAL_CONTENT)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self._stream_file_range(target, start, end, head_only=head_only)
+            return
+        headers = self._fs_read_headers(target, st, etag, extra={
+            "Content-Type": ctype,
+            "Content-Length": str(total),
+            "Accept-Ranges": "bytes",
+        })
+        self.send_response(HTTPStatus.OK)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+        if total > 0:
+            self._stream_file_range(target, 0, total - 1, head_only=head_only)
 
     def _handle_fs_list(self, query: Dict[str, List[str]]) -> None:
         """`GET /api/fs/list` — list any browsable directory, relative to location.
@@ -4117,22 +4285,38 @@ class ConnectorHandler(BaseHTTPRequestHandler):
             return self._error("InvalidRequestError", f"Could not write file: {exc}", 400)
         self._json({"location": {"directory": root}, "data": {"path": target}})
 
-    def _handle_experimental_media(self, raw_hash: str) -> None:
-        """`GET /api/experimental/media/<hash>` — serve a stored attachment blob."""
+    def _handle_experimental_media(self, raw_hash: str, method: str = "GET") -> None:
+        """`GET/HEAD /api/experimental/media/<hash>` — serve a stored attachment blob."""
         if not self._authorized():
             return self._error("UnauthorizedError", "Authentication required", 401)
         blob_hash = unquote(raw_hash or "").strip()
-        data = self.state.attachments.read_blob(blob_hash) if blob_hash else None
-        if data is None:
+        head_only = str(method).upper() == "HEAD"
+        blob_path: Optional[Path] = None
+        if blob_hash:
+            try:
+                candidate = self.state.attachments._blob_path(blob_hash)
+                if candidate.is_file():
+                    blob_path = candidate
+            except attachment_store.AttachmentError:
+                blob_path = None
+        if blob_path is None:
+            return self._error("FileNotFoundError", f"Media blob not found: {blob_hash}", 404)
+        try:
+            st = os.stat(blob_path)
+            total = int(st.st_size)
+            with open(blob_path, "rb") as handle:
+                head = handle.read(256)
+        except OSError:
             return self._error("FileNotFoundError", f"Media blob not found: {blob_hash}", 404)
         etag = f'"{blob_hash}"'
         if_none_match = self.headers.get("If-None-Match") or ""
         cache_headers = {
             "Cache-Control": "private, max-age=31536000, immutable",
             "ETag": etag,
-            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Content-Security-Policy": "default-src 'none'; img-src 'self'; media-src 'self'; sandbox",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
+            "Accept-Ranges": "bytes",
             "Access-Control-Allow-Origin": "*",
         }
         if any(
@@ -4144,18 +4328,43 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                 self.send_header(key, value)
             self.end_headers()
             return
-        mime = attachment_store.detect_mime(data, "", "")
-        inline_mimes = ("image/png", "image/jpeg", "image/gif", "image/webp")
+        mime = attachment_store.detect_mime(head, "", "")
+        # Video/audio blobs must be served inline so <video> can render them.
+        allowed_inline = (
+            mime.startswith("image/") or mime.startswith("video/") or mime.startswith("audio/")
+        ) and mime not in ("image/svg+xml",)
+        ctype = mime if allowed_inline else "application/octet-stream"
+        range_hdr = self.headers.get("Range")
+        parsed = self._parse_range_header(range_hdr or "", total)
+        if parsed == (-1, -1):
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{total}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "private, no-store")
+            for key, value in cache_headers.items():
+                if key != "Cache-Control":
+                    self.send_header(key, value)
+            self.end_headers()
+            return
+        if parsed is not None:
+            start, end = parsed
+            self.send_response(HTTPStatus.PARTIAL_CONTENT)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(end - start + 1))
+            for key, value in cache_headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self._stream_file_range(str(blob_path), start, end, head_only=head_only)
+            return
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", mime if mime in inline_mimes else "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(total))
         for key, value in cache_headers.items():
             self.send_header(key, value)
         self.end_headers()
-        try:
-            self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        if total > 0:
+            self._stream_file_range(str(blob_path), 0, total - 1, head_only=head_only)
 
     def _handle_fs_watch(self, query: Dict[str, List[str]], *, stop: bool) -> None:
         if not self._authorized():
@@ -4215,8 +4424,51 @@ class ConnectorHandler(BaseHTTPRequestHandler):
                     break
             if len(exact) + len(partial) >= limit * 4:
                 break
+
+        # Agent-rendered media lives in per-brain scratch directories outside
+        # the workspace; the App searches by basename here after workspace 404.
+        # Return absolute scratch paths so the App opens them with the scratch
+        # directory as its location.
+        scratch_exact: List[Dict[str, Any]] = []
+        scratch_partial: List[Dict[str, Any]] = []
+        if wanted_type != "directory" and not any(sep in needle for sep in ("/", "\\")):
+            for scratch_root in self._agent_scratch_roots():
+                try:
+                    with os.scandir(scratch_root) as entries:
+                        for item in entries:
+                            lowered = item.name.lower()
+                            if needle not in lowered:
+                                continue
+                            try:
+                                if not item.is_file():
+                                    continue
+                            except OSError:
+                                continue
+                            full = os.path.realpath(item.path)
+                            if not full.startswith(scratch_root + os.sep):
+                                continue
+                            entry = schema.file_entry(full, "file")
+                            if lowered == needle:
+                                scratch_exact.append(entry)
+                            else:
+                                scratch_partial.append(entry)
+                except OSError:
+                    continue
+        combined = [
+            entry for entry in (exact + scratch_exact + partial + scratch_partial)
+            if entry.get("path")
+        ]
+        # Preserve order while dropping duplicate paths.
+        deduped: List[Dict[str, Any]] = []
+        seen_paths: Set[str] = set()
+        for entry in combined:
+            path = entry["path"]
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            deduped.append(entry)
         self._json({"location": {"directory": root},
-                    "data": (exact + partial)[:limit]})
+                    "data": deduped[:limit]})
 
     def _handle_location_reload(self, query: Dict[str, List[str]]) -> None:
         """`POST /api/location/reload` — re-register directory if provided and respond 204."""

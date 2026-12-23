@@ -7518,5 +7518,295 @@ class HeadlessPrintFlagsTests(unittest.TestCase):
             srv.server_close()
 
 
+class TestMediaStreamingAndScratchLinks(unittest.TestCase):
+    """Video playback in the App: Range streaming, video MIME and scratch links.
+
+    The App resolves `file://` links written by the agent (typically inside
+    Antigravity's per-brain scratch directory) to a basename request against
+    the session workspace. These tests pin the streaming contract (Range/206,
+    416, 304, HEAD, >8 MiB offsets) and the allow-listed scratch fallback.
+    """
+
+    AUTH = {"Authorization": "Basic " + b64encode(b"opencode:pw").decode()}
+    MP4_HEADER = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+    VIDEO_BYTES = MP4_HEADER + bytes(range(256)) * 40
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.conv_dir = os.path.join(self.tmp.name, "conversations")
+        self.ws_dir = os.path.join(self.tmp.name, "workspace")
+        self.scratch_dir = os.path.join(self.tmp.name, "scratch")
+        os.makedirs(self.conv_dir)
+        os.makedirs(self.ws_dir)
+        os.makedirs(self.scratch_dir)
+        self.summaries = os.path.join(self.tmp.name, "summaries.db")
+        _rich_steps_db(
+            os.path.join(self.conv_dir, f"{CID}.db"),
+            [
+                (0, 14, _pb_string(1, CID) + _pb_string(5, "Start"),
+                 _pb_timestamp(1_700_000_000)),
+                (1, 15, _pb_string(1, "Bereit"),
+                 _pb_timestamp(1_700_000_001)),
+            ],
+            cid=CID, trajectory_id="traj-stream", workspace=self.ws_dir,
+            last_user_idx=0,
+        )
+        _rich_summaries_db(self.summaries, [
+            _summary_row(
+                CID, "Stream-Test", "Start", 2,
+                "2026-12-13 09:00:00.000000000+00:00",
+                json.dumps([f"file://{self.ws_dir}"]), "proj-stream",
+                last_user_idx=0,
+                raw_summary=_raw_summary_blob(
+                    "Start", 2, "Stream-Test", 0,
+                    workspace=self.ws_dir, project_id="proj-stream"),
+            ),
+        ], _base_fts_rows(
+            CID, "Stream-Test", self.ws_dir, "proj-stream", 2,
+            chunks=[(0, 0, 1, "Start", "Bereit")],
+            header_ns=1_600_000_000_000_000_000,
+        ))
+        self.env_patch = mock.patch.dict(
+            os.environ, {"AGY_CONNECTOR_SCRATCH_ROOT": self.scratch_dir})
+        self.env_patch.start()
+        self.server = serve(
+            port=0, password="pw", conv_dir=self.conv_dir,
+            summaries_db=self.summaries, state_dir=self.state_dir.name,
+            history_db_path="", brain_dirs=[],
+        )
+        self.port = self.server.server_address[1]
+        try:
+            self.server.RequestHandlerClass.log_message = lambda *a, **k: None
+        except Exception:
+            pass
+        threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05}, daemon=True,
+        ).start()
+        time.sleep(0.05)
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+        self.state_dir.cleanup()
+
+    def _raw(self, path, method="GET", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            merged = dict(self.AUTH)
+            merged.update(headers or {})
+            conn.request(method, path, headers=merged)
+            resp = conn.getresponse()
+            body = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, body
+        finally:
+            conn.close()
+
+    def _write(self, directory, name, data):
+        path = os.path.join(directory, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    # -- /api/fs/read video streaming -------------------------------------
+
+    def test_fs_read_serves_video_mime_and_range_contract(self):
+        self._write(self.ws_dir, "clip.mp4", self.VIDEO_BYTES)
+        total = len(self.VIDEO_BYTES)
+        path = f"/api/fs/read/clip.mp4?location[directory]={quote(self.ws_dir)}"
+
+        status, headers, body = self._raw(path)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.VIDEO_BYTES)
+        self.assertEqual(headers.get("content-type"), "video/mp4")
+        self.assertEqual(headers.get("accept-ranges"), "bytes")
+        self.assertEqual(headers.get("content-length"), str(total))
+        self.assertTrue(headers.get("etag"))
+        self.assertTrue(headers.get("last-modified"))
+        self.assertEqual(headers.get("cache-control"), "private, no-cache, no-transform")
+        self.assertIn("media-src 'self'", headers.get("content-security-policy", ""))
+        self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        etag = headers["etag"]
+
+        status, headers, body = self._raw(path, headers={"Range": "bytes=0-15"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("content-range"), f"bytes 0-15/{total}")
+        self.assertEqual(headers.get("content-length"), "16")
+        self.assertEqual(body, self.VIDEO_BYTES[:16])
+
+        status, headers, body = self._raw(path, headers={"Range": "bytes=-16"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("content-range"), f"bytes {total - 16}-{total - 1}/{total}")
+        self.assertEqual(body, self.VIDEO_BYTES[-16:])
+
+        status, headers, body = self._raw(path, headers={"Range": f"bytes={total}-"})
+        self.assertEqual(status, 416)
+        self.assertEqual(headers.get("content-range"), f"bytes */{total}")
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("content-length"), "0")
+        self.assertEqual(headers.get("cache-control"), "private, no-store")
+
+        # Malformed and multi-range headers fall back to a plain 200.
+        for bad in ("bytes=abc", "bytes=0-3,6-9", "items=0-1"):
+            status, headers, body = self._raw(path, headers={"Range": bad})
+            self.assertEqual(status, 200, bad)
+            self.assertEqual(body, self.VIDEO_BYTES, bad)
+
+        status, headers, body = self._raw(path, method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("content-length"), str(total))
+        self.assertEqual(headers.get("accept-ranges"), "bytes")
+        self.assertEqual(headers.get("content-type"), "video/mp4")
+
+        status, headers, body = self._raw(
+            path, method="HEAD", headers={"Range": "bytes=0-15"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("content-length"), "16")
+
+        status, headers, body = self._raw(path, headers={"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+
+        status, headers, body = self._raw(
+            path, headers={"Range": "bytes=0-15", "If-Range": '"stale"'})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.VIDEO_BYTES)
+
+        status, headers, body = self._raw(
+            path, headers={"Range": "bytes=0-15", "If-Range": etag})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.VIDEO_BYTES[:16])
+
+    def test_fs_read_streams_offsets_beyond_8_mib(self):
+        # The old handler read at most 8 MiB and reported that as the file
+        # size, so every later Range request (video seek) returned 416.
+        size = 9 * 1024 * 1024 + 4096
+        target = os.path.join(self.ws_dir, "long.mp4")
+        with open(target, "wb") as handle:
+            handle.truncate(size)
+            handle.seek(9 * 1024 * 1024)
+            handle.write(self.MP4_HEADER)
+            handle.seek(9 * 1024 * 1024 + 2048)
+            handle.write(b"tail-marker")
+        path = f"/api/fs/read/long.mp4?location[directory]={quote(self.ws_dir)}"
+
+        status, headers, body = self._raw(path, method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("content-length"), str(size))
+
+        start = 9 * 1024 * 1024 - 16
+        status, headers, body = self._raw(path, headers={"Range": f"bytes={start}-{start + 31}"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("content-range"), f"bytes {start}-{start + 31}/{size}")
+        self.assertEqual(len(body), 32)
+
+        status, headers, body = self._raw(
+            path, headers={"Range": f"bytes={9 * 1024 * 1024 + 2048}-{9 * 1024 * 1024 + 2058}"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, b"tail-marker")
+
+    def test_fs_read_falls_back_to_allowlisted_scratch_for_bare_basename(self):
+        video = self.MP4_HEADER + b"rows" * 500
+        scratch_path = self._write(self.scratch_dir, "video_rowing_closeup.mp4", video)
+        path = f"/api/fs/read/video_rowing_closeup.mp4?location[directory]={quote(self.ws_dir)}"
+
+        status, headers, body = self._raw(path)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, video)
+        self.assertEqual(headers.get("content-type"), "video/mp4")
+
+        status, headers, body = self._raw(path, headers={"Range": "bytes=0-31"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, video[:32])
+
+        # fs/find surfaces the absolute scratch path so the App can resolve the link.
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/fs/find?location[directory]={quote(self.ws_dir)}"
+            "&query=video_rowing_closeup.mp4&type=file&limit=50",
+            headers=self.AUTH,
+        )
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            payload = json.loads(resp.read().decode())
+        self.assertEqual([e["path"] for e in payload["data"]], [os.path.realpath(scratch_path)])
+
+        # Subpaths and traversal never hit the scratch fallback.
+        for bad in ("../../etc/passwd", "../workspace/x.mp4", "sub/video_rowing_closeup.mp4",
+                    "..", "missing-video.mp4"):
+            status, _, _ = self._raw(f"/api/fs/read/{bad}?location[directory]={quote(self.ws_dir)}")
+            self.assertEqual(status, 404, bad)
+
+        # A file that exists in the workspace still wins over a scratch file.
+        workspace_video = self.MP4_HEADER + b"work"
+        self._write(self.ws_dir, "video_rowing_closeup.mp4", workspace_video)
+        status, _, body = self._raw(path)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, workspace_video)
+
+    # -- /api/experimental/media video blobs --------------------------------
+
+    def test_media_route_streams_video_blob_with_range_and_head(self):
+        sha = self.server.connector_state.attachments.put_blob(self.VIDEO_BYTES)
+        total = len(self.VIDEO_BYTES)
+        path = f"/api/experimental/media/{sha}"
+
+        status, headers, body = self._raw(path)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.VIDEO_BYTES)
+        self.assertEqual(headers.get("content-type"), "video/mp4")
+        self.assertEqual(headers.get("accept-ranges"), "bytes")
+        self.assertEqual(headers.get("etag"), f'"{sha}"')
+        self.assertIn("media-src 'self'", headers.get("content-security-policy", ""))
+
+        status, headers, body = self._raw(path, headers={"Range": "bytes=0-15"})
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("content-range"), f"bytes 0-15/{total}")
+        self.assertEqual(headers.get("content-length"), "16")
+        self.assertEqual(body, self.VIDEO_BYTES[:16])
+
+        status, headers, body = self._raw(path, headers={"Range": "bytes=-8"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.VIDEO_BYTES[-8:])
+
+        status, headers, body = self._raw(path, headers={"Range": f"bytes={total}-"})
+        self.assertEqual(status, 416)
+        self.assertEqual(headers.get("content-range"), f"bytes */{total}")
+        self.assertEqual(body, b"")
+
+        status, headers, body = self._raw(path, method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers.get("content-length"), str(total))
+        self.assertEqual(headers.get("content-type"), "video/mp4")
+
+        status, headers, body = self._raw(path, headers={"If-None-Match": f'"{sha}"'})
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+
+        status, headers, body = self._raw(
+            f"/api/experimental/media/{'0' * 64}")
+        self.assertEqual(status, 404)
+
+    def test_detect_mime_recognizes_video_and_audio_magic(self):
+        from agy_modules.connector.attachments import detect_mime
+        cases = [
+            (self.MP4_HEADER, "video/mp4"),
+            (b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00", "video/quicktime"),
+            (b"\x1a\x45\xdf\xa3" + b"\x00" * 12, "video/webm"),
+            (b"OggS" + b"\x00" * 12 + b"\x80theora", "video/ogg"),
+            (b"OggS" + b"\x00" * 20, "audio/ogg"),
+            (b"RIFF\x10\x00\x00\x00WAVEfmt ", "audio/wav"),
+            (b"ID3\x03\x00\x00\x00", "audio/mpeg"),
+            (b"fLaC\x00\x00\x00\x22", "audio/flac"),
+        ]
+        for head, expected in cases:
+            self.assertEqual(detect_mime(head, "", ""), expected, head)
+
+
 if __name__ == "__main__":
     unittest.main()
